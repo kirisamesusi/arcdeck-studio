@@ -1,0 +1,11 @@
+{
+  "startedAt": "2026-11-27T18:47:17.489Z",
+  "pid": 40820,
+  "currentStage": "stage0_contract",
+  "completedStages": [],
+  "stageResults": {},
+  "notes": [
+    "致命错误: spawn ENAMETOOLONG"
+  ],
+  "updatedAt": "2026-11-27T19:51:57.751Z"
+}

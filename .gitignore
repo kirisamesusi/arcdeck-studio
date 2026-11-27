@@ -6,3 +6,5 @@ release/CurvaStudio-win32-x64/
 release/desktop-*/
 *.zip
 *.log
+.trimind/tmp/
+
