@@ -1,0 +1,261 @@
+"use strict";
+// §6.2 page-level visibility matrix for curva / prime-combo / prime-keys-only /
+// prime-touch-only, checked against the real index.html markup and the
+// renderer's generated SVG <foreignObject> editors.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const Caps = require("../desktop/src/capabilities.js");
+
+const src = path.join(__dirname, "../desktop/src");
+const html = fs.readFileSync(path.join(src, "index.html"), "utf8");
+const renderer = fs.readFileSync(path.join(src, "renderer.js"), "utf8");
+
+// Minimal HTML tree builder: enough for this file's well-formed markup.
+const VOID = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+  "source", "track", "wbr",
+]);
+function parse(text) {
+  const root = { tag: "#root", attrs: {}, children: [], parent: null };
+  let node = root;
+  const body = text.replace(/<!--[\s\S]*?-->/g, "");
+  const re = /<(\/?)([a-zA-Z][\w-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
+  for (let m; (m = re.exec(body)); ) {
+    const [, close, rawTag, rest] = m,
+      tag = rawTag.toLowerCase();
+    if (close) {
+      let n = node;
+      while (n && n.tag !== tag) n = n.parent;
+      if (n) node = n.parent;
+      continue;
+    }
+    const attrs = {};
+    for (const a of rest.matchAll(/([^\s=/]+)(?:\s*=\s*("([^"]*)"|'([^']*)'|[^\s>]+))?/g))
+      attrs[a[1]] = a[3] ?? a[4] ?? a[2] ?? "";
+    const el = { tag, attrs, children: [], parent: node };
+    node.children.push(el);
+    if (!VOID.has(tag) && !/\/\s*$/.test(rest)) node = el;
+  }
+  return root;
+}
+const tree = parse(html);
+function* walk(n) {
+  yield n;
+  for (const c of n.children) yield* walk(c);
+}
+const all = [...walk(tree)];
+const byId = (id) => {
+  const el = all.find((n) => n.attrs.id === id);
+  assert.ok(el, "#" + id + " exists");
+  return el;
+};
+// Effective visibility: the element and all its ancestors pass the matrix.
+function shown(el, caps) {
+  for (let n = el; n; n = n.parent)
+    if ("data-cap" in n.attrs && !Caps.visible(n.attrs["data-cap"], caps))
+      return false;
+  return true;
+}
+const capsOf = (backend) => Caps.capabilities(backend, { desktop: true });
+const BACKENDS = ["curva", "prime-combo", "prime-keys-only", "prime-touch-only"];
+// Expected visibility per §6.2 (true = shown).
+const MATRIX = {
+  // 1. overview
+  calibrate: [true, false, false, false],
+  "prime-optimise": [false, true, false, true],
+  "prime-preset-bar": [false, true, false, true],
+  topology: [true, true, false, true],
+  "key-matrix": [false, false, true, false],
+  "function-keys": [true, true, true, false],
+  // 2. config
+  "threshold-table": [true, true, false, true],
+  "batch-threshold": [true, false, false, false],
+  "prime-batch-gate": [false, true, false, true],
+  "key-config": [true, true, true, false],
+  // 3. lighting
+  "light-color": [true, true, true, false],
+  // 4. advanced
+  "psoc-link-controls": [true, false, false, false],
+  "psoc-format": [true, false, false, false],
+  "prime-advanced-card": [false, true, false, true],
+  "prime-fw-choose": [false, true, false, true],
+  "choose-firmware": [true, true, true, false],
+  "adapt-com": [true, true, false, true],
+  role: [true, true, true, false],
+};
+
+test("every backend resolves to the documented capability set", () => {
+  assert.deepEqual(Caps.BACKENDS, BACKENDS);
+  const has = (b, t) => Caps.capabilities(b).has(t);
+  assert.ok(has("curva", "psoc-link") && has("curva", "touch-curva"));
+  for (const b of ["prime-combo", "prime-keys-only", "prime-touch-only"]) {
+    assert.ok(!has(b, "psoc-link"), b);
+    assert.ok(!has(b, "touch-curva"), b);
+    assert.ok(!has(b, "serial-curva"), b);
+  }
+  assert.ok(has("prime-combo", "touch-prime") && has("prime-combo", "keys"));
+  assert.ok(!has("prime-keys-only", "touch") && has("prime-keys-only", "keys-only"));
+  assert.ok(has("prime-touch-only", "no-keys") && !has("prime-touch-only", "leds"));
+  assert.ok(!has("prime-touch-only", "uf2"));
+  assert.ok(Caps.capabilities("none").has("idle"));
+  assert.ok(Caps.capabilities("curva", { desktop: true }).has("desktop"));
+  assert.ok(Caps.capabilities("curva", {}).has("web"));
+});
+
+test("connection states map onto the four hardware backends", () => {
+  const curvaInfo = { product: "ArcDeck Curva Zero", psocLink: 1 },
+    keysInfo = { product: "ArcDeck Prime Zero Keys", touchSupported: 0, psocLink: 0 };
+  assert.equal(Caps.resolveBackend({ connected: false }), "none");
+  assert.equal(Caps.resolveBackend({ connected: true, backend: "prime-combo" }), "prime-combo");
+  assert.equal(Caps.resolveBackend({ connected: true, info: curvaInfo }), "curva");
+  assert.equal(Caps.resolveBackend({ connected: true, info: keysInfo }), "prime-keys-only");
+  assert.equal(
+    Caps.resolveBackend({ connected: true, info: keysInfo, prime: { connected: true } }),
+    "prime-combo",
+  );
+  assert.equal(
+    Caps.resolveBackend({ connected: true, info: null, prime: { connected: true } }),
+    "prime-touch-only",
+  );
+  // A Curva on the same hub as a PRIME Touch is still a Curva.
+  assert.equal(Caps.declaresPrimeKeys(curvaInfo), false);
+  assert.equal(Caps.declaresPrimeKeys(keysInfo), true);
+});
+
+test("data-cap token rules: any positive token, no negated token", () => {
+  const caps = new Set(["touch", "touch-prime"]);
+  assert.equal(Caps.visible("", caps), true);
+  assert.equal(Caps.visible("touch-curva idle", caps), false);
+  assert.equal(Caps.visible("touch idle", caps), true);
+  assert.equal(Caps.visible("!touch-prime", caps), false);
+  assert.equal(Caps.visible("touch !keys", caps), true);
+});
+
+test("index.html follows the §6.2 isolation matrix for all four backends", () => {
+  for (const [id, expected] of Object.entries(MATRIX))
+    BACKENDS.forEach((backend, k) =>
+      assert.equal(
+        shown(byId(id), capsOf(backend)),
+        expected[k],
+        `#${id} on ${backend}`,
+      ),
+    );
+});
+
+test("threshold table columns: Curva and PRIME columns never coexist", () => {
+  const headers = all.filter((n) => n.tag === "th" && "data-cap" in n.attrs);
+  const curvaCols = headers.filter((h) => /touch-curva/.test(h.attrs["data-cap"])),
+    primeCols = headers.filter((h) => /touch-prime/.test(h.attrs["data-cap"]));
+  assert.equal(curvaCols.length, 2);
+  assert.equal(primeCols.length, 3);
+  for (const backend of BACKENDS) {
+    const caps = capsOf(backend);
+    const c = curvaCols.some((h) => shown(h, caps)),
+      p = primeCols.some((h) => shown(h, caps));
+    assert.ok(!(c && p), backend);
+  }
+  // Generated row cells carry the same tokens as their headers.
+  assert.match(renderer, /2: "touch-curva idle",\s*3: "touch-curva idle",\s*4: "touch-prime",\s*5: "touch-prime",\s*6: "touch-prime"/);
+});
+
+test("SVG <foreignObject> editors are capability-gated and start hidden", () => {
+  const blocks = [...renderer.matchAll(/"foreignObject",\s*\{([\s\S]*?)\}/g)].map((m) => m[1]);
+  assert.equal(blocks.length, 2);
+  const tokens = blocks.map((b) => /"data-cap": "([^"]+)"/.exec(b)?.[1]).sort();
+  assert.deepEqual(tokens, ["touch-curva", "touch-prime"]);
+  for (const b of blocks) assert.match(b, /hidden: ""/);
+  // Neither editor is visible without a connected touch backend.
+  for (const t of tokens) assert.equal(Caps.visible(t, Caps.capabilities("none")), false);
+  assert.equal(Caps.visible("touch-curva", capsOf("prime-combo")), false);
+  assert.equal(Caps.visible("touch-prime", capsOf("curva")), false);
+  assert.equal(Caps.visible("touch-prime", capsOf("prime-keys-only")), false);
+});
+
+test("PWM / FET case-light controls are gone from every page", () => {
+  assert.doesNotMatch(html, /pwm|fet-output|case-light|框体/i);
+  assert.doesNotMatch(renderer, /\bpwm\b|fet_output/i);
+});
+
+test("config file formats are offered per backend only", () => {
+  const select = byId("config-format");
+  const options = select.children.filter((c) => c.tag === "option");
+  const offered = (b) =>
+    options.filter((o) => shown(o, capsOf(b))).map((o) => o.attrs.value);
+  assert.deepEqual(offered("curva"), ["ini", "legacy-ini", "json"]);
+  assert.deepEqual(offered("prime-combo"), ["prime-json"]);
+  assert.deepEqual(offered("prime-touch-only"), ["prime-json"]);
+  assert.deepEqual(offered("prime-keys-only"), ["keys-json"]);
+});
+
+// ---- syncCapabilities on a tiny fake DOM ----
+function fakeDom() {
+  const nodes = [];
+  function el(tag, attrs = {}, parent = null) {
+    const n = {
+      tag,
+      attrs: { ...attrs },
+      parent,
+      disabled: !!attrs.disabled,
+      getAttribute: (k) => (k in n.attrs ? n.attrs[k] : null),
+      hasAttribute: (k) => k in n.attrs,
+      setAttribute: (k, v) => (n.attrs[k] = String(v)),
+      removeAttribute: (k) => delete n.attrs[k],
+      toggleAttribute(k, on) {
+        if (on) n.attrs[k] = "";
+        else delete n.attrs[k];
+      },
+      closest(sel) {
+        assert.equal(sel, "[data-cap][hidden]");
+        for (let p = n; p; p = p.parent)
+          if ("data-cap" in p.attrs && "hidden" in p.attrs) return p;
+        return null;
+      },
+    };
+    nodes.push(n);
+    return n;
+  }
+  const FORM = new Set(["input", "select", "textarea", "button"]);
+  const scope = {
+    querySelectorAll(sel) {
+      if (sel === "[data-cap]") return nodes.filter((n) => "data-cap" in n.attrs);
+      if (sel === "[data-cap-lock]") return nodes.filter((n) => "data-cap-lock" in n.attrs);
+      assert.match(sel, /^\[data-cap\]\[hidden\] :is\(/);
+      return nodes.filter((n) => FORM.has(n.tag) && n.closest("[data-cap][hidden]"));
+    },
+  };
+  return { el, scope };
+}
+
+test("syncCapabilities hides, inerts and force-disables leaked controls", () => {
+  const { el, scope } = fakeDom();
+  const psoc = el("section", { "data-cap": "psoc-link" }),
+    baud = el("select", {}, psoc),
+    fo = el("foreignObject", { "data-cap": "touch-curva" }),
+    input = el("input", {}, fo),
+    keep = el("button", { disabled: "" }, psoc),
+    prime = el("article", { "data-cap": "prime" }),
+    open = el("button", {}, prime);
+  // Prime combo: Curva-only nodes hidden and their controls disabled, even
+  // if a later page update tries to enable them.
+  Caps.syncCapabilities(scope, capsOf("prime-combo"), () => {
+    baud.disabled = false;
+    input.disabled = false;
+  });
+  assert.ok(psoc.hasAttribute("hidden") && psoc.hasAttribute("inert"));
+  assert.ok(fo.hasAttribute("hidden"));
+  assert.equal(baud.disabled, true);
+  assert.equal(input.disabled, true);
+  assert.equal(keep.disabled, true);
+  assert.ok(!prime.hasAttribute("hidden"));
+  assert.equal(open.disabled, false);
+  // Back to Curva: previously enabled controls are restored, disabled stay so.
+  Caps.syncCapabilities(scope, capsOf("curva"));
+  assert.ok(!psoc.hasAttribute("hidden") && !psoc.hasAttribute("inert"));
+  assert.equal(baud.disabled, false);
+  assert.equal(input.disabled, false);
+  assert.equal(keep.disabled, true);
+  assert.ok(prime.hasAttribute("hidden"));
+  assert.equal(open.disabled, true);
+});

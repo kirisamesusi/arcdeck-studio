@@ -112,5 +112,5 @@
 
   const api = { regions, viewBox: "0 0 900 900" };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
-  else root.CurvaTopology = api;
+  else root.ArcDeckTopology = api;
 })(typeof window === "undefined" ? globalThis : window);

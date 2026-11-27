@@ -147,5 +147,5 @@
     validatePreferences,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
-  else root.CurvaUI = api;
+  else root.ArcDeckUI = api;
 })(typeof window === "undefined" ? globalThis : window);

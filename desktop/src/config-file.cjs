@@ -1,8 +1,22 @@
 "use strict";
+// Configuration files, strictly isolated per hardware backend (§6.2):
+//   curva            → arcdeck-curva-v1 JSON / full INI / legacy v0.8b INI
+//   prime-combo,
+//   prime-touch-only → arcdeck-prime-v1 JSON only (never Curva INI)
+//   prime-keys-only  → arcdeck-prime-keys-v1 JSON only
 const { validateConfig } = require("./protocol.cjs");
 const { thresholdDisplay, thresholdRaw } = require("./ui-model.js");
+const { validateParams } = require("./prime-model.js");
 const names = require("./topology.js").regions.map((r) => r.name);
-const PRODUCT = "curva-rp2040-zero-v1";
+const PRODUCT = "arcdeck-curva-v1",
+  PRIME_PRODUCT = "arcdeck-prime-v1",
+  KEYS_PRODUCT = "arcdeck-prime-keys-v1";
+const FORMATS = Object.freeze({
+  curva: ["ini", "legacy-ini", "json"],
+  "prime-combo": ["prime-json"],
+  "prime-touch-only": ["prime-json"],
+  "prime-keys-only": ["keys-json"],
+});
 const version = require("../package.json").version;
 function localDate() {
   const date = new Date();
@@ -59,28 +73,61 @@ function integer(section, key, min, max) {
     throw Error(`配置 ${key} 应为 ${min}～${max} 的整数`);
   return Number(value);
 }
-function parseConfigFile(text, base) {
+const KEY_FIELDS = ["key", "role", "activeHigh", "debounceMs"];
+function keysConfig(doc, base) {
+  const config = structuredClone(validateConfig(base));
+  if (!doc || typeof doc !== "object") throw Error("按键配置内容无效");
+  for (const k of KEY_FIELDS) config[k] = doc[k];
+  return validateConfig(config);
+}
+function parseJson(doc, base, backend) {
+  if (doc?.schema !== 1) throw Error("配置版本不匹配");
+  const expected =
+    backend === "prime-keys-only"
+      ? KEYS_PRODUCT
+      : backend === "prime-combo" || backend === "prime-touch-only"
+        ? PRIME_PRODUCT
+        : PRODUCT;
+  if (doc.product !== expected)
+    throw Error(
+      [PRODUCT, PRIME_PRODUCT, KEYS_PRODUCT].includes(doc.product)
+        ? `该文件属于 ${doc.product}，与当前硬件不符，禁止跨硬件导入`
+        : "配置型号不匹配（旧版 Curva Studio 文件请改用 v0.8b INI）",
+    );
+  if (expected === PRIME_PRODUCT)
+    return {
+      prime: validateParams(doc.prime),
+      format: "prime-json",
+      note: "PRIME 预设已载入，应用后写入触摸板。",
+    };
+  if (expected === KEYS_PRODUCT)
+    return {
+      config: keysConfig(doc.keys, base),
+      format: "keys-json",
+      note: "按键配置已载入，应用参数后生效。",
+    };
+  return {
+    config: validateConfig(doc.config),
+    metadata: metadata(doc.legacy),
+    format: "json",
+    note: "完整配置已载入，应用参数后生效。",
+  };
+}
+function parseConfigFile(text, base, backend = "curva") {
   if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > 32768)
     throw Error("配置文件过大或内容无效");
+  if (!FORMATS[backend]) throw Error("未连接可导入配置的硬件");
   text = text.replace(/^\uFEFF/, "").trim();
-  if (text.startsWith("{")) {
-    const doc = JSON.parse(text);
-    if (doc.product !== PRODUCT || doc.schema !== 1)
-      throw Error("配置型号或版本不匹配");
-    return {
-      config: validateConfig(doc.config),
-      metadata: metadata(doc.legacy),
-      format: "json",
-      note: "完整配置已载入，应用参数后生效。",
-    };
-  }
+  if (text.startsWith("{")) return parseJson(JSON.parse(text), base, backend);
+  if (backend !== "curva")
+    throw Error("当前硬件只支持 ArcDeck JSON 配置，禁止导入 Curva INI");
   const sections = parseIni(text);
   const thresholds = sections.get("thresholds"),
     sheet = sections.get("touchsheet");
   if (thresholds?.size !== 34 || sheet?.size !== 34)
     throw Error("INI 必须包含完整的 34 路 Thresholds 和 TouchSheet");
   const config = structuredClone(validateConfig(base));
-  const extension = sections.get("curva studio");
+  const extension = sections.get("arcdeck studio");
   config.threshold = names.map((name) => {
     const value = integer(thresholds, name, extension ? 0 : 1, 999);
     return value === 0 ? 65535 : thresholdRaw(value);
@@ -134,7 +181,11 @@ function parseConfigFile(text, base) {
     sections.has("device") ||
     sections.has("keys")
   ) {
-    throw Error("扩展参数缺少 Curva Studio 型号和版本标记");
+    throw Error(
+      sections.has("curva studio")
+        ? "旧版 Curva Studio 完整 INI 已不再支持，请重新导出 ArcDeck 配置"
+        : "扩展参数缺少 ArcDeck Studio 型号和版本标记",
+    );
   }
   return {
     config: validateConfig(config),
@@ -145,8 +196,30 @@ function parseConfigFile(text, base) {
       : "旧版灵敏度和映射已载入；延迟仅保留在文件，其他设备参数保持当前值。应用参数后生效。",
   };
 }
-function serializeConfigFile(config, meta, format = "ini") {
+function serializeConfigFile(config, meta, format = "ini", backend = "curva") {
+  if (!FORMATS[backend]?.includes(format))
+    throw Error("当前硬件不支持此配置文件格式");
+  if (format === "prime-json")
+    return (
+      JSON.stringify(
+        { product: PRIME_PRODUCT, schema: 1, prime: validateParams(config) },
+        null,
+        2,
+      ) + "\n"
+    );
   validateConfig(config);
+  if (format === "keys-json")
+    return (
+      JSON.stringify(
+        {
+          product: KEYS_PRODUCT,
+          schema: 1,
+          keys: Object.fromEntries(KEY_FIELDS.map((k) => [k, config[k]])),
+        },
+        null,
+        2,
+      ) + "\n"
+    );
   meta = metadata(meta);
   if (format === "json")
     return (
@@ -182,7 +255,7 @@ function serializeConfigFile(config, meta, format = "ini") {
   if (format === "ini")
     lines.push(
       "",
-      "[Curva Studio]",
+      "[ArcDeck Studio]",
       `Product=${PRODUCT}`,
       "Schema=1",
       `AppVersion=${version}`,
@@ -204,4 +277,12 @@ function serializeConfigFile(config, meta, format = "ini") {
     );
   return lines.join("\r\n") + "\r\n";
 }
-module.exports = { parseConfigFile, serializeConfigFile, metadata };
+module.exports = {
+  parseConfigFile,
+  serializeConfigFile,
+  metadata,
+  FORMATS,
+  PRODUCT,
+  PRIME_PRODUCT,
+  KEYS_PRODUCT,
+};

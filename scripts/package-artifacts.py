@@ -1,46 +1,54 @@
-"""Bundle already-built artifacts without including build tools or node_modules."""
+"""Zip the verified green release and the source tree (no build tools, no node_modules).
+
+Run `node scripts/package-release.mjs` first; this only archives its output:
+  release/ArcDeckStudio-<version>-win64.zip   <- release/ArcDeckStudio-win64/
+  release/ArcDeck-<version>-source.zip
+and appends both to release/SHA256SUMS.txt.
+"""
 import hashlib
 import json
-import re
 import zipfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 release = root / 'release'
 version = json.loads((root / 'desktop/package.json').read_text(encoding='utf-8'))['version']
-windows_zip = release / f'CurvaStudio-{version}-windows-x64.zip'
-source_zip = release / f'CurvaRP2040-{version}-source.zip'
-firmware_version = re.search(r'#define VERSION "([^"]+)"', (root / 'firmware/src/main.c').read_text(encoding='utf-8')).group(1)
-firmware_stem = f'curva-rp2040-zero-v{firmware_version}.uf2'
-firmware_notes = 'alpha' + firmware_version.rsplit('alpha.', 1)[-1] + '升级说明.md'
+green = release / 'ArcDeckStudio-win64'
+if not (green / 'release-manifest.json').is_file():
+    raise SystemExit('release/ArcDeckStudio-win64 is missing; run node scripts/package-release.mjs')
+windows_zip = release / f'ArcDeckStudio-{version}-win64.zip'
+source_zip = release / f'ArcDeck-{version}-source.zip'
+SKIP = {'__pycache__', 'build', 'out', 'bin', 'node_modules'}
+
 
 def add_tree(z, folder, prefix):
     for file in sorted(folder.rglob('*')):
-        if file.is_file() and '__pycache__' not in file.parts and 'build' not in file.relative_to(folder).parts:
-            if folder == root / 'release/firmware':
-                relative = file.relative_to(folder)
-                if relative.parts[0] != 'licenses' and relative.as_posix() not in {firmware_stem,firmware_stem+'.json',firmware_notes}:
-                    continue
+        if file.is_file() and not SKIP.intersection(file.relative_to(folder).parts):
             z.write(file, prefix / file.relative_to(folder))
 
-with zipfile.ZipFile(windows_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-    add_tree(z, release / f'desktop-{version}' / 'CurvaStudio-win32-x64', Path('CurvaStudio'))
-    # Firmware is distributed separately so a desktop update never flashes a board.
-    add_tree(z, root / 'docs', Path('CurvaStudio/docs'))
+
+with zipfile.ZipFile(windows_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    add_tree(z, green, Path('ArcDeckStudio'))
 
 with zipfile.ZipFile(source_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-    for name in ['firmware','desktop/src','desktop/native','scripts','tests','licenses','release/firmware']:
-        add_tree(z, root / name, Path('Curva-RP2040') / name)
-    add_tree(z, root / 'docs', Path('Curva-RP2040/docs'))
-    for name in ['README.md','THIRD_PARTY.md','LICENSE','.gitignore','desktop/package.json','desktop/package-lock.json','desktop/package.mjs','desktop/开始使用.md']:
-        z.write(root / name, 'Curva-RP2040/' + name)
+    for name in ['firmware', 'io', 'host', 'desktop/src', 'desktop/native', 'scripts', 'tests', 'licenses', 'docs']:
+        if (root / name).is_dir():
+            add_tree(z, root / name, Path('ArcDeck') / name)
+    for name in ['README.md', 'THIRD_PARTY.md', 'LICENSE', '.gitignore', 'desktop/package.json',
+                 'desktop/package-lock.json', 'desktop/package.mjs', 'desktop/开始使用.md']:
+        z.write(root / name, 'ArcDeck/' + name)
 
-files = [windows_zip,source_zip,release/'firmware'/firmware_stem,release/f'Curva-RP2040-Zero-{firmware_version}-firmware.zip']
+files = [windows_zip, source_zip]
 checksum_path = release / 'SHA256SUMS.txt'
-current_names = {file.relative_to(release).as_posix() for file in files}
-lines = [line for line in checksum_path.read_text(encoding='utf-8').splitlines() if line.split('  ', 1)[1] not in current_names and (release / line.split('  ', 1)[1]).is_file()] if checksum_path.exists() else []
+current = {f.relative_to(release).as_posix() for f in files}
+lines = []
+if checksum_path.exists():
+    for line in checksum_path.read_text(encoding='utf-8').splitlines():
+        name = line.split('  ', 1)[-1]
+        if name not in current and (release / name).is_file():
+            lines.append(line)
 for file in files:
-    digest=hashlib.sha256(file.read_bytes()).hexdigest()
-    lines.append(digest+'  '+file.relative_to(release).as_posix())
-    print(file.name,file.stat().st_size,digest)
-(release / 'SHA256SUMS.txt').write_text('\n'.join(lines)+'\n',encoding='utf-8')
+    digest = hashlib.sha256(file.read_bytes()).hexdigest()
+    lines.append(digest + '  ' + file.relative_to(release).as_posix())
+    print(file.name, file.stat().st_size, digest)
+checksum_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')

@@ -2,7 +2,8 @@ desktop/node_modules/
 desktop/native/bin/
 firmware/build/
 io/out/
-release/CurvaStudio-win32-x64/
+host/out/
+release/ArcDeckStudio-win64/
 release/desktop-*/
 *.zip
 *.log

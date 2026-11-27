@@ -197,25 +197,51 @@ class Discovery {
     }
     return candidates[0];
   }
-  async bind(board, target) {
-    await this.verifyBinding(board, target);
-    const file = this.bindingPath(board.role);
-    if (target === "auto") {
-      await fs.rm(file, { force: true });
-      return;
-    }
+  async writeBinding(role, serial, prime) {
+    const file = this.bindingPath(role);
     await fs.mkdir(this.directory, { recursive: true });
     const tmp = `${file}.${randomUUID()}.tmp`;
     try {
-      await fs.writeFile(
-        tmp,
-        `serial=${board.serial}\nprime=${target === "psoc" ? "" : target}\n`,
-        { flag: "wx" },
-      );
+      await fs.writeFile(tmp, `serial=${serial}\nprime=${prime}\n`, {
+        flag: "wx",
+      });
       await fs.rename(tmp, file);
     } finally {
       await fs.rm(tmp, { force: true });
     }
+  }
+  async bind(board, target) {
+    await this.verifyBinding(board, target);
+    if (target === "auto") {
+      await fs.rm(this.bindingPath(board.role), { force: true });
+      return;
+    }
+    await this.writeBinding(
+      board.role,
+      board.serial,
+      target === "psoc" ? "" : target,
+    );
+  }
+  // After the dual-1P wizard moved a board to another role, carry its pinned
+  // binding (if any) from p<from>.ini to p<to>.ini. Never overwrites a
+  // different board already pinned to the target role.
+  async migrateRole(serial, from, to) {
+    if (
+      !serialPattern.test(serial || "") ||
+      ![1, 2].includes(from) ||
+      ![1, 2].includes(to) ||
+      from === to
+    )
+      throw Error("无效的角色迁移");
+    const bindings = await this.bindings();
+    const source = bindings[from - 1],
+      target = bindings[to - 1];
+    if (!source || source.invalid || source.serial !== serial) return false;
+    if (target && (target.invalid || target.serial !== serial))
+      throw Error(`${to}P 已绑定其他手台，请先在设置页恢复 ${to}P 自动识别`);
+    await this.writeBinding(to, serial, source.prime);
+    await fs.rm(this.bindingPath(from), { force: true });
+    return true;
   }
 }
 

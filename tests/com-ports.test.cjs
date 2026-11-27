@@ -9,7 +9,10 @@ const {
   prepareDevice,
   ComPorts,
 } = require("../desktop/src/com-ports.cjs");
-const helper = path.join(__dirname, "../desktop/native/bin/CurvaComHelper.exe");
+const helper = path.join(
+  __dirname,
+  "../desktop/native/bin/ArcDeckPortHelper.exe",
+);
 function mock() {
   const calls = [],
     info = { serial: "E6614C311B774631", bootRole: 1 },
@@ -141,7 +144,7 @@ test(
   async () => {
     const service = new ComPorts(
       helper,
-      path.join(os.tmpdir(), "unused-curva-test"),
+      path.join(os.tmpdir(), "unused-arcdeck-test"),
     );
     const inventory = await service.inventory();
     assert.ok(Array.isArray(inventory.ports));

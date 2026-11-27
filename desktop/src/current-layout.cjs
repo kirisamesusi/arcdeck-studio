@@ -31,7 +31,7 @@ async function captureLayouts(win, temp) {
         JSON.stringify(actual),
       );
       await fs.writeFile(
-        path.join(temp, `curva-alpha11-${orientation}-${page}.png`),
+        path.join(temp, `arcdeck-alpha11-${orientation}-${page}.png`),
         (
           await win.webContents.capturePage(undefined, {
             stayHidden: true,
@@ -56,7 +56,7 @@ async function captureLayouts(win, temp) {
           JSON.stringify(bounds),
         );
         await fs.writeFile(
-          path.join(temp, `curva-alpha11-${orientation}-advanced.png`),
+          path.join(temp, `arcdeck-alpha11-${orientation}-advanced.png`),
           (
             await win.webContents.capturePage(undefined, {
               stayHidden: true,
@@ -74,7 +74,7 @@ async function captureLayouts(win, temp) {
           });
           const scale = shot.getSize().width / rect.viewport;
           await fs.writeFile(
-            path.join(temp, "curva-alpha11-settings-detail.png"),
+            path.join(temp, "arcdeck-alpha11-settings-detail.png"),
             shot
               .crop({
                 x: Math.floor(rect.x * scale),

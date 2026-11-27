@@ -53,5 +53,5 @@
   }
   const api = { fromHex, toHex, point };
   if (typeof module === "object" && module.exports) module.exports = api;
-  else root.CurvaColor = api;
+  else root.ArcDeckColor = api;
 })(typeof window === "undefined" ? globalThis : window);

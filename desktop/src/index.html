@@ -10,7 +10,7 @@
     <title>ArcDeck Studio</title>
     <link rel="stylesheet" href="style.css" />
   </head>
-  <body data-page="overview">
+  <body data-page="overview" data-backend="none">
     <header class="app-header">
       <div class="brand">
         <span class="brandmark">A</span>
@@ -25,7 +25,12 @@
         <button data-page="update">固件与更新</button>
       </nav>
       <div class="header-actions">
-        <button id="open-diagnostics" class="text-button">高级诊断 ↗</button
+        <button
+          id="open-diagnostics"
+          class="text-button"
+          data-cap="curva-stats idle"
+        >
+          高级诊断 ↗</button
         ><span class="tag">ALPHA 12</span>
       </div>
       <div class="connection-panel">
@@ -58,6 +63,7 @@
         <button
           id="toggle-maximize"
           class="icon-button"
+          data-cap="desktop"
           title="最大化窗口"
           aria-label="最大化窗口"
           aria-pressed="false"
@@ -82,29 +88,82 @@
           <span id="page-title" class="page-badge">设备概览</span>
           <h1>
             <span id="deck-model">ArcDeck</span>
-            <span class="pill">RP2040</span>
+            <span id="backend-badge" class="pill backend-badge">未连接</span>
           </h1>
           <p id="device-detail">连接设备。</p>
           <p id="deck-status" class="hint" role="status">正在识别设备…</p>
         </div>
       </div>
+      <div id="role-conflict-banner" class="guide-banner" role="alert" hidden>
+        <span class="guide-icon" aria-hidden="true">!</span>
+        <div>
+          <strong id="role-conflict-title">检测到多台手台同为 1P</strong>
+          <p id="role-conflict-detail" class="hint">
+            游戏只能识别其中一台。拍一下要做 2P 的手台按键，一键改为 2P。
+          </p>
+        </div>
+        <button id="open-role-wizard" class="primary">一键切换 2P 向导</button>
+      </div>
+      <div
+        id="pairing-banner"
+        class="guide-banner pairing"
+        role="status"
+        hidden
+      >
+        <span class="guide-icon" aria-hidden="true">?</span>
+        <div>
+          <strong>PRIME 散件需要手动绑定</strong>
+          <p id="pairing-banner-detail" class="hint"></p>
+        </div>
+        <button id="open-pairing-guide">查看绑定引导</button>
+      </div>
       <section id="page-overview" class="page active">
         <div class="overview-layout">
-          <article class="card touch-card">
+          <article class="card touch-card" data-cap="touch idle">
             <div class="touch-toolbar">
               <div>
                 <h2>触摸</h2>
-                <p>
+                <p data-cap="!touch-prime">
                   单选区块，直接修改灵敏度（1～999）。回车或稍停生效；批量修改在“参数与映射”。
+                </p>
+                <p data-cap="touch-prime">
+                  单选区块，直接修改 PRIME 阈值（0～255，作用于整形后
+                  Level）。死区与增益在“参数与映射”。
                 </p>
               </div>
               <div class="row selection-actions">
                 <span id="selection-label">未选择分区</span
                 ><button id="clear-selection">取消选择</button
-                ><button id="calibrate" class="edit" disabled>
-                  全局触摸校准
+                ><button
+                  id="calibrate"
+                  class="edit"
+                  data-cap="touch-curva idle"
+                  disabled
+                >
+                  全局触摸校准</button
+                ><button
+                  id="prime-optimise"
+                  class="primary"
+                  data-cap="touch-prime"
+                  disabled
+                >
+                  一键自动优化 (PRIME)
                 </button>
               </div>
+            </div>
+            <div
+              id="prime-preset-bar"
+              class="preset-bar"
+              data-cap="touch-prime"
+              role="group"
+              aria-label="PRIME 全局难易档位"
+            >
+              <span class="preset-end">难</span>
+              <div id="prime-presets" class="preset-steps"></div>
+              <span class="preset-end">易</span>
+              <span id="prime-preset-status" class="preset-status"
+                >当前：—</span
+              >
             </div>
             <div class="touch-stage">
               <svg
@@ -116,24 +175,46 @@
             <div class="legend">
               <span><i class="legend-selected"></i>选中</span
               ><span><i class="legend-on"></i>触摸触发</span
-              ><span><i class="legend-button"></i>按键按下</span
-              ><span>虚线：已识别按键 · 区域下方：灵敏度 · 上方：实时强度</span>
+              ><span data-cap="keys idle"
+                ><i class="legend-button"></i>按键按下</span
+              ><span data-cap="!touch-prime"
+                >虚线：已识别按键 · 区域下方：灵敏度 · 上方：实时强度</span
+              ><span data-cap="touch-prime"
+                >区域下方：阈值 · 上方：整形后实时 Level（0～255）</span
+              >
             </div>
+          </article>
+          <article class="card keys-test-card" data-cap="keys-only">
+            <div class="card-heading">
+              <div>
+                <h2>纯按键模式</h2>
+                <p class="hint">
+                  已连接 Prime Keys 主控，未配对 PRIME
+                  触摸板。按下手台按键，对应格子会亮起。
+                </p>
+              </div>
+              <span class="pill">14 键测试</span>
+            </div>
+            <div id="key-matrix" class="key-matrix"></div>
           </article>
           <aside class="overview-side">
             <article class="card device-state-card">
               <h2>设备状态</h2>
-              <div class="status-card">
+              <div class="status-card" data-cap="touch idle">
                 <span class="caption">触摸</span
                 ><strong id="stat-link">已断开</strong><small>34 个分区</small>
               </div>
-              <div class="status-card input-count">
+              <div class="status-card input-count" data-cap="keys idle">
                 <span class="caption">按键 / 功能键</span
                 ><strong id="stat-inputs">待识别</strong
                 ><small id="presence-hint">连接后识别</small>
               </div>
+              <p class="hint" data-cap="no-keys">
+                仅连接了 PRIME 触摸板；按键、灯光与 1P/2P 需连接 Prime Keys
+                主控。
+              </p>
             </article>
-            <article class="card function-card">
+            <article class="card function-card" data-cap="keys idle">
               <div class="card-heading">
                 <h2>功能键</h2>
                 <small>点击键名，可监听键盘修改</small>
@@ -144,7 +225,7 @@
         </div>
       </section>
       <section id="page-config" class="page">
-        <article class="card">
+        <article class="card" data-cap="touch idle">
           <div class="card-heading">
             <div>
               <h2>参数与映射</h2>
@@ -160,34 +241,73 @@
             </div>
           </div>
           <div class="config-general">
-            <label
-              >玩家角色<select id="role" class="edit" disabled>
-                <option value="1">1P</option>
-                <option value="2">2P</option></select
-              ><small>保存后重启生效</small></label
-            >
-            <div class="hint">
+            <div class="hint" data-cap="!touch-prime">
               输入已有的物理通道时，自动交换两个分区的映射。<br />灵敏度
               1～999；数值越小越灵敏。
+            </div>
+            <div class="hint" data-cap="touch-prime">
+              PRIME 阈值 0～255 作用于整形后的 Level；死区 0～<span
+                id="prime-gate-max"
+                >60</span
+              >
+              过滤底噪；增益 10～255（10 = 1.0x）放大信号。<br />Level =
+              ((Raw − 死区) × 增益 + 5) ÷ 10。
             </div>
           </div>
           <div class="row batch">
             <span id="table-selection-count">已选 0 个分区</span
             ><button id="select-all">全选</button
-            ><button id="table-clear">取消选择</button
-            ><label
-              >灵敏度
-              <input
-                id="batch-threshold"
-                type="number"
-                min="1"
-                max="999"
-                step="1"
-                value="122" /></label
-            ><button id="batch-selected" class="edit" disabled>应用选中</button
-            ><button id="batch-all" class="edit" disabled>
-              应用到所有分区
-            </button>
+            ><button id="table-clear">取消选择</button>
+            <span class="row" data-cap="touch-curva idle"
+              ><label
+                >灵敏度
+                <input
+                  id="batch-threshold"
+                  type="number"
+                  min="1"
+                  max="999"
+                  step="1"
+                  value="122" /></label
+              ><button id="batch-selected" class="edit" disabled>
+                应用选中</button
+              ><button id="batch-all" class="edit" disabled>
+                应用到所有分区
+              </button></span
+            >
+            <span class="row" data-cap="touch-prime"
+              ><label
+                >阈值
+                <input
+                  id="prime-batch-threshold"
+                  type="number"
+                  min="0"
+                  max="255"
+                  step="1"
+                  placeholder="不变" /></label
+              ><label
+                >死区
+                <input
+                  id="prime-batch-gate"
+                  type="number"
+                  min="0"
+                  max="60"
+                  step="1"
+                  placeholder="不变" /></label
+              ><label
+                >增益
+                <input
+                  id="prime-batch-gain"
+                  type="number"
+                  min="10"
+                  max="255"
+                  step="1"
+                  placeholder="不变" /></label
+              ><button id="prime-batch-selected" class="prime-edit" disabled>
+                修改选中</button
+              ><button id="prime-batch-all" class="prime-edit" disabled>
+                修改所有分区
+              </button></span
+            >
           </div>
           <div class="table-scroll">
             <table>
@@ -195,34 +315,118 @@
                 <tr>
                   <th>选择</th>
                   <th>逻辑分区</th>
-                  <th>物理通道</th>
-                  <th>灵敏度</th>
+                  <th data-cap="touch-curva idle">物理通道</th>
+                  <th data-cap="touch-curva idle">灵敏度</th>
+                  <th data-cap="touch-prime">阈值</th>
+                  <th data-cap="touch-prime">死区</th>
+                  <th data-cap="touch-prime">增益</th>
                   <th>实时强度</th>
                 </tr>
               </thead>
               <tbody id="threshold-table"></tbody>
             </table>
           </div>
+        </article>
+        <article class="card keys-config-card" data-cap="keys">
+          <div class="card-heading">
+            <div>
+              <h2>按键与角色</h2>
+              <p class="hint">
+                14 个按键的 HID 键码、极性与去抖；1P／2P 保存后重启生效。
+              </p>
+              <p id="keys-status" class="hint" role="status">
+                连接设备后读取按键参数。
+              </p>
+            </div>
+            <div class="row">
+              <button id="keys-apply" class="primary edit" disabled>
+                应用按键</button
+              ><button id="keys-save" class="edit" disabled>保存到设备</button>
+            </div>
+          </div>
+          <div class="config-general">
+            <label
+              >玩家角色<select id="role" class="edit" disabled>
+                <option value="1">1P</option>
+                <option value="2">2P</option></select
+              ><small>保存后重启生效</small></label
+            >
+            <label
+              >去抖（ms）<input
+                id="debounce"
+                class="edit"
+                type="number"
+                min="0"
+                max="20"
+                step="1"
+                disabled
+            /></label>
+          </div>
+          <div id="key-config" class="key-config"></div>
+        </article>
+        <article
+          class="card config-file-card"
+          data-cap="config-curva config-prime config-keys"
+        >
           <details class="advanced">
             <summary>配置文件</summary>
             <div class="row">
-              <button id="import-config">导入 INI / JSON</button>
+              <button id="import-config">导入配置</button>
               <select id="config-format" aria-label="导出格式">
-                <option value="ini">新版 INI（完整配置）</option>
-                <option value="legacy-ini">旧版 INI（灵敏度与映射）</option>
-                <option value="json">JSON（完整配置）</option>
+                <option value="ini" data-cap="config-curva">
+                  新版 INI（完整配置）
+                </option>
+                <option value="legacy-ini" data-cap="config-curva">
+                  旧版 INI（灵敏度与映射）
+                </option>
+                <option value="json" data-cap="config-curva">
+                  JSON（完整配置）
+                </option>
+                <option value="prime-json" data-cap="config-prime">
+                  PRIME 预设 JSON（arcdeck-prime-v1）
+                </option>
+                <option value="keys-json" data-cap="config-keys">
+                  按键 JSON（arcdeck-prime-keys-v1）
+                </option>
               </select>
               <button id="export-config" disabled>导出配置</button>
             </div>
-            <p class="hint">
+            <p class="hint" data-cap="config-curva">
               旧版 INI 导入灵敏度和映射；新版 INI
               可完整备份设备参数。旧版延迟仅随文件保留。
+            </p>
+            <p class="hint" data-cap="config-prime config-keys">
+              只接受与当前硬件一致的 ArcDeck JSON；Curva INI
+              与其他硬件的文件会被拒绝。
             </p>
           </details>
         </article>
       </section>
       <section id="page-settings" class="page">
-        <article class="card settings-card">
+        <article id="pairing-guide" class="card settings-card guide-card" hidden>
+          <div class="card-heading">
+            <div>
+              <h2>PRIME 散件绑定引导</h2>
+              <p id="pairing-reason" class="hint"></p>
+            </div>
+            <span class="pill">无内置 Hub</span>
+          </div>
+          <ol class="guide-steps">
+            <li>
+              <strong>选中 Prime Keys：</strong>点击“拍键识别”，然后拍一下要绑定的那台手台的任意按键；也可以在顶部手动选择管理接口。
+              <button id="pairing-identify">拍键识别</button>
+            </li>
+            <li>
+              <strong>选择它的 PRIME 触摸板：</strong>在下方“游戏触摸来源”中选择对应的 PRIME（同一 USB Hub 会标注）。分不清时，先只插一块 PRIME 触摸板并刷新。
+            </li>
+            <li>
+              <strong>保存绑定：</strong>点击“保存游戏绑定”，写入
+              <span class="latin">p1.ini / p2.ini</span>；重启游戏后生效。
+            </li>
+          </ol>
+          <p id="pairing-status" class="hint" role="status"></p>
+        </article>
+        <article class="card settings-card" data-cap="desktop">
           <h2>ArcDeck IO 游戏绑定</h2>
           <p class="hint">
             先在顶部选 RP2040，再选触摸来源。只有确认属于同一套装时才绑定
@@ -237,7 +441,10 @@
           </div>
           <p id="binding-status" class="hint"></p>
         </article>
-        <article class="card settings-card com-card">
+        <article
+          class="card settings-card com-card"
+          data-cap="serial-curva com-prime idle"
+        >
           <div class="card-heading">
             <div>
               <h2>一键适配舞萌 <span class="latin">COM</span> 口</h2>
@@ -247,12 +454,20 @@
           </div>
           <div class="com-targets">
             <div><span>触摸</span><strong id="com-touch">—</strong></div>
-            <div><span>灯光</span><strong id="com-lighting">—</strong></div>
-            <div><span>管理</span><strong id="com-management">—</strong></div>
+            <div data-cap="serial-curva idle">
+              <span>灯光</span><strong id="com-lighting">—</strong>
+            </div>
+            <div data-cap="serial-curva idle">
+              <span>管理</span><strong id="com-management">—</strong>
+            </div>
           </div>
-          <p>
+          <p data-cap="serial-curva idle">
             1P：触摸 COM3、灯光 COM21；2P：触摸 COM4、灯光 COM22。管理接口使用
             COM30 以上的空闲编号。
+          </p>
+          <p data-cap="com-prime">
+            PRIME 触摸板的虚拟串口按 Keys 的角色改号：1P → COM3，2P →
+            COM4（与 Curva 相同的注册表逻辑）。
           </p>
           <p class="hint">
             占用目标编号的其他设备将移到 COM30
@@ -273,7 +488,14 @@
           </details>
         </article>
 
-        <article class="card settings-card lighting-card">
+        <article class="card settings-card" data-cap="no-keys">
+          <h2>灯光</h2>
+          <p class="hint">
+            主键灯由 Prime Keys 主控（RP2040 · GP3）驱动；请连接与此 PRIME
+            触摸板配套的 Keys 主控后再设置灯光。
+          </p>
+        </article>
+        <article class="card settings-card lighting-card" data-cap="leds idle">
           <div class="card-heading">
             <div class="settings-title">
               <span class="settings-icon light-icon" aria-hidden="true"
@@ -401,7 +623,7 @@
             <p id="lighting-note" class="hint">连接设备后读取灯光能力。</p>
           </div>
         </article>
-        <article class="card settings-card advanced-card">
+        <article class="card settings-card advanced-card" data-cap="keys idle">
           <details id="advanced-settings">
             <summary>
               <span class="settings-title"
@@ -447,7 +669,12 @@
               </div>
               <div id="presence-inputs" class="presence-inputs" hidden></div>
             </section>
-            <section class="advanced-section" aria-labelledby="psoc-title">
+            <section
+              id="psoc-format-section"
+              class="advanced-section"
+              aria-labelledby="psoc-title"
+              data-cap="touch-curva idle"
+            >
               <div class="setting-section-heading">
                 <h3 id="psoc-title">触摸数据格式</h3>
                 <span class="setting-tag device-setting-tag">设备参数</span>
@@ -467,7 +694,12 @@
                 </p>
               </div>
             </section>
-            <section id="psoc-link-controls" class="advanced-section" hidden>
+            <section
+              id="psoc-link-controls"
+              class="advanced-section"
+              data-cap="psoc-link"
+              hidden
+            >
               <div class="setting-section-heading">
                 <h3>触摸接收</h3>
                 <span class="setting-tag device-setting-tag">设备参数</span>
@@ -492,6 +724,193 @@
               </div>
             </section>
           </details>
+        </article>
+        <article
+          id="prime-advanced-card"
+          class="card settings-card prime-advanced-card"
+          data-cap="prime"
+        >
+          <div class="card-heading">
+            <div class="settings-title">
+              <span class="settings-icon advanced-icon" aria-hidden="true"
+                ><svg viewBox="0 0 24 24">
+                  <path
+                    d="M4 7h5m4 0h7M4 17h9m4 0h3M9 4v6m4 4v6m0-13h0m4 7v6"
+                  /></svg
+              ></span>
+              <div>
+                <h2>PRIME 高级调参与维护</h2>
+                <p class="hint">
+                  ACC LUT · A 区延迟 · 报点率 · 滤波 · BaseTune · AGC · 固件更新
+                </p>
+              </div>
+            </div>
+            <button id="prime-advanced-open">展开</button>
+          </div>
+          <div id="prime-advanced-warning" class="guard-panel" hidden>
+            <p>
+              这些参数直接影响 PRIME
+              触摸判定与固件，日常调难易请使用概览页的档位条。确认要展开吗？
+            </p>
+            <div class="row">
+              <button id="prime-advanced-cancel">取消</button
+              ><button id="prime-advanced-confirm" class="primary">
+                我了解，展开
+              </button>
+            </div>
+          </div>
+          <div id="prime-advanced-body" hidden>
+            <p id="prime-advanced-fw" class="hint"></p>
+            <section class="advanced-section">
+              <div class="setting-section-heading">
+                <h3>报点率与滤波</h3>
+                <span class="setting-tag device-setting-tag">触摸板参数</span>
+              </div>
+              <div class="settings-grid prime-grid">
+                <label class="setting-field"
+                  >报点率上限（Hz，0 = 不限）<input
+                    id="prime-rate"
+                    class="prime-edit"
+                    type="number"
+                    min="0"
+                    max="1000"
+                    step="1"
+                /></label>
+                <div class="row">
+                  <button id="prime-rate-apply" class="prime-edit">应用</button>
+                </div>
+                <label class="setting-field"
+                  >全局滤波<span class="select-shell"
+                    ><select id="prime-filter" class="prime-edit"></select></span
+                ></label>
+                <label class="setting-check"
+                  ><input id="prime-adaptive" class="prime-edit" type="checkbox" /><span
+                    ><strong>自适应滤波</strong
+                    ><small>根据底噪自动调整平滑强度</small></span
+                  ></label
+                >
+                <div class="row">
+                  <button id="prime-filter-apply" class="prime-edit">
+                    应用滤波
+                  </button>
+                </div>
+              </div>
+              <details class="advanced prime-zone-filter">
+                <summary>单区独立滤波（固件 4.20+）</summary>
+                <div id="prime-zfilter" class="zone-grid"></div>
+                <button id="prime-zfilter-apply" class="prime-edit">
+                  应用单区滤波
+                </button>
+              </details>
+            </section>
+            <section class="advanced-section">
+              <div class="setting-section-heading">
+                <h3>A 区按压延迟</h3>
+                <span class="setting-tag device-setting-tag">0～1000 ms</span>
+              </div>
+              <div id="prime-adelay" class="zone-grid adelay-grid"></div>
+              <p class="hint">
+                显示“未知”的项表示触摸板回包未包含该值，留空不会写入。
+              </p>
+              <button id="prime-adelay-apply" class="prime-edit">
+                应用 A 区延迟
+              </button>
+            </section>
+            <section class="advanced-section">
+              <div class="setting-section-heading">
+                <h3>基线与增益控制</h3>
+                <span class="setting-tag device-setting-tag">BaseTune · AGC</span>
+              </div>
+              <div class="settings-grid prime-grid">
+                <label class="setting-check"
+                  ><input id="prime-baseline" class="prime-edit" type="checkbox" /><span
+                    ><strong>基线动态追踪</strong><small>步进</small></span
+                  ><input
+                    id="prime-baseline-step"
+                    class="prime-edit"
+                    type="number"
+                    min="1"
+                    max="255"
+                /></label>
+                <label class="setting-field"
+                  >空闲除数<input
+                    id="prime-idle-div"
+                    class="prime-edit"
+                    type="number"
+                    min="1"
+                    max="65535"
+                /></label>
+                <label class="setting-field"
+                  >触摸除数<input
+                    id="prime-touch-div"
+                    class="prime-edit"
+                    type="number"
+                    min="1"
+                    max="65535"
+                /></label>
+                <label class="setting-field"
+                  >静默比例（%）<input
+                    id="prime-quiet"
+                    class="prime-edit"
+                    type="number"
+                    min="0"
+                    max="100"
+                /></label>
+                <label class="setting-check"
+                  ><input id="prime-agc" class="prime-edit" type="checkbox" /><span
+                    ><strong>硬件 AGC</strong
+                    ><small>自动增益控制</small></span
+                  ></label
+                >
+                <label class="setting-field"
+                  >触摸芯片灵敏度<span class="select-shell"
+                    ><select id="prime-recipe" class="prime-edit"></select></span
+                ></label>
+              </div>
+              <button id="prime-base-apply" class="prime-edit">
+                应用基线与增益
+              </button>
+            </section>
+            <section class="advanced-section">
+              <div class="setting-section-heading">
+                <h3>分区加速度表 ACC LUT</h3>
+                <span class="setting-tag device-setting-tag">固件 4.28+</span>
+              </div>
+              <details class="advanced">
+                <summary>展开 34 区 lo / hi</summary>
+                <div id="prime-acclut" class="zone-grid acc-grid"></div>
+                <div class="row">
+                  <button id="prime-acclut-default" class="prime-edit">
+                    填入出厂值</button
+                  ><button id="prime-acclut-apply" class="prime-edit">
+                    应用 ACC LUT
+                  </button>
+                </div>
+              </details>
+            </section>
+            <section class="advanced-section danger-zone">
+              <div class="setting-section-heading">
+                <h3>PRIME 固件更新</h3>
+                <span class="setting-tag">MD5 + SHA-256 强校验</span>
+              </div>
+              <p class="hint">
+                仅允许写入与在线清单或内置离线白名单完全一致（大小、MD5、SHA-256）的
+                .bin；写入期间不要拔线。
+              </p>
+              <div class="row">
+                <button id="prime-fw-choose">选择并校验 .bin</button
+                ><button id="prime-fw-flash" class="primary" disabled>
+                  写入固件
+                </button>
+              </div>
+              <pre id="prime-fw-detail" hidden></pre>
+              <p id="prime-fw-verdict" class="fw-verdict" role="status" hidden></p>
+              <progress id="prime-fw-progress" max="100" value="0" hidden></progress>
+            </section>
+            <p class="hint">
+              以上修改只写入 RAM；在“参数与映射”点击“保存到设备”后持久化。
+            </p>
+          </div>
         </article>
         <button id="save-preferences" class="primary">保存软件设置</button>
         <p class="hint">软件偏好保存在此电脑；设备参数使用“保存到设备”。</p>
@@ -525,13 +944,22 @@
         <article class="card"><pre id="diagnostics">等待连接</pre></article>
       </section>
       <section id="page-update" class="page">
-        <article class="card update-card">
+        <article class="card settings-card" data-cap="no-keys">
+          <h2>固件更新</h2>
+          <p class="hint">
+            当前只连接了 PRIME 触摸板，它没有 RP2040 固件。PRIME
+            触摸固件请在“设置 → PRIME 高级调参与维护 → PRIME 固件更新”中写入。
+          </p>
+        </article>
+        <article class="card update-card" data-cap="uf2 idle">
           <div class="card-heading update-heading">
             <div class="update-title">
               <span class="update-icon" aria-hidden="true">↥</span>
               <h2>固件更新</h2>
             </div>
-            <span class="device-tag">Curva RP2040-Zero · 2 MB Flash</span>
+            <span id="update-target" class="device-tag"
+              >ArcDeck RP2040-Zero · 2 MB Flash</span
+            >
           </div>
           <div class="version-line">
             <div>
@@ -543,11 +971,14 @@
               ><strong id="target-version">尚未选择</strong>
             </div>
           </div>
-          <p>选择 UF2 与同名校验清单，进入 BOOTSEL 后选择启动盘写入。</p>
+          <p id="update-rule">
+            选择 ArcDeck UF2：固件内嵌自识别信息，只接受与当前硬件一致的目标，进入
+            BOOTSEL 后选择启动盘写入。
+          </p>
           <ol class="firmware-steps">
             <li id="update-step-1" class="is-current">
               <span class="step-number">1</span
-              ><span class="step-title">选择 UF2 与同名校验清单</span
+              ><span class="step-title">选择 UF2 并校验目标硬件</span
               ><button id="choose-firmware" class="primary">
                 选择并校验固件
               </button>
@@ -574,6 +1005,83 @@
       </footer>
     </main>
     <div id="toast" role="status" hidden></div>
+    <dialog
+      id="prime-optimiser"
+      class="studio-dialog optimiser-dialog"
+      aria-labelledby="opt-title"
+    >
+      <div class="card-heading">
+        <div>
+          <span class="page-badge">ZoneOptimiser</span>
+          <h2 id="opt-title">一键自动优化 (PRIME)</h2>
+        </div>
+        <span id="opt-zone" class="pill">准备</span>
+      </div>
+      <p id="opt-step">
+        先 8 秒静置测噪，再逐区按住约 1
+        秒采集按压信号，按固件同款定点公式求出每区死区与增益（目标 Level
+        100）。在参数页勾选分区可只优化部分区域。
+      </p>
+      <progress id="opt-progress" max="100" value="0"></progress>
+      <pre id="opt-results" class="opt-results" hidden></pre>
+      <div class="dialog-actions">
+        <button id="opt-cancel">取消</button
+        ><button id="opt-skip" hidden>跳过此区</button
+        ><button id="opt-start" class="primary">开始</button
+        ><button id="opt-apply" class="primary" hidden>应用并保存</button>
+      </div>
+    </dialog>
+    <dialog
+      id="role-wizard"
+      class="studio-dialog"
+      aria-labelledby="role-wizard-title"
+    >
+      <div class="card-heading">
+        <div>
+          <span class="page-badge">双台同角色</span>
+          <h2 id="role-wizard-title">一键切换 2P 向导</h2>
+        </div>
+        <span id="role-wizard-target" class="pill">→ 2P</span>
+      </div>
+      <p>
+        点击下方手台，或点“拍键识别”后拍一下要改角色的那台手台的任意按键。确认后写入角色并保存，重新插拔即以新角色（PID
+        <span class="latin">0x52A6</span>）枚举。
+      </p>
+      <div id="role-wizard-list" class="wizard-list" role="listbox"></div>
+      <p id="role-wizard-status" class="hint" role="status" aria-live="polite">
+        请选择要改角色的手台。
+      </p>
+      <div class="dialog-actions">
+        <button id="role-wizard-close">关闭</button
+        ><button id="role-wizard-identify">拍键识别</button
+        ><button id="role-wizard-apply" class="primary" disabled>
+          改为 2P
+        </button>
+      </div>
+    </dialog>
+    <dialog
+      id="prime-flash-confirm"
+      class="studio-dialog"
+      aria-labelledby="prime-flash-title"
+    >
+      <div class="card-heading">
+        <div>
+          <span class="page-badge">二次确认</span>
+          <h2 id="prime-flash-title">写入 PRIME 触摸固件</h2>
+        </div>
+      </div>
+      <pre id="prime-flash-summary" class="conflict-list"></pre>
+      <label class="setting-check"
+        ><input id="prime-flash-ack" type="checkbox" /><span
+          ><strong>我已确认写入期间不会拔线或断电</strong
+          ><small>触摸板会先重启进入 Bootloader，完成后自动回到正常模式</small></span
+        ></label
+      >
+      <div class="dialog-actions">
+        <button id="prime-flash-cancel" autofocus>取消</button
+        ><button id="prime-flash-go" class="primary" disabled>开始写入</button>
+      </div>
+    </dialog>
     <script src="topology.js"></script>
 
     <dialog
@@ -656,6 +1164,10 @@
     </dialog>
     <script src="ui-model.js"></script>
     <script src="color-model.js"></script>
+    <script src="prime-model.js"></script>
+    <script src="capabilities.js"></script>
+    <script src="deck-model.js"></script>
+    <script src="transport.js"></script>
     <script src="renderer.js"></script>
   </body>
 </html>

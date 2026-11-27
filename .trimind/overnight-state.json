@@ -1,10 +1,11 @@
 {
   "startedAt": "2026-11-27T18:47:17.489Z",
   "pid": 40820,
-  "currentStage": "stage2_native_webview2",
+  "currentStage": "stage3_frontend_release",
   "completedStages": [
     "stage0_contract",
-    "stage1_firmware"
+    "stage1_firmware",
+    "stage2_native_webview2"
   ],
   "stageResults": {
     "stage0_contract": {
@@ -14,10 +15,14 @@
     "stage1_firmware": {
       "ok": false,
       "summary": "状态=ESCALATE (共 3 轮) | 报告: .trimind\\runs\\run-20261128-035631.md"
+    },
+    "stage2_native_webview2": {
+      "ok": false,
+      "summary": "状态=ESCALATE (共 3 轮) | 报告: .trimind\\runs\\run-20261128-035631.md"
     }
   },
   "notes": [
     "致命错误: spawn ENAMETOOLONG"
   ],
-  "updatedAt": "2026-11-27T19:56:31.977Z"
+  "updatedAt": "2026-11-27T19:56:32.611Z"
 }

@@ -75,7 +75,7 @@ async function captureLayouts(win, temp) {
           await fs.writeFile(
             path.join(
               temp,
-              `curva-layout-${layout}-${orientation}-${page}.png`,
+              `arcdeck-layout-${layout}-${orientation}-${page}.png`,
             ),
             (
               await win.webContents.capturePage(undefined, {

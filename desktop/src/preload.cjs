@@ -1,3 +1,5 @@
+// Electron compatibility bridge. The renderer never uses this directly: it is
+// wrapped by the "electron" adapter in transport.js (window.arcdeckHost).
 const { contextBridge, ipcRenderer } = require("electron");
 const allowed = new Set([
   "ports",
@@ -19,6 +21,7 @@ const allowed = new Set([
   "com-current",
   "com-preview",
   "com-apply",
+  "migrate-binding",
 ]);
 const events = new Set([
   "snapshot",
@@ -29,9 +32,9 @@ const events = new Set([
   "com-status",
   "lighting-status",
 ]);
-contextBridge.exposeInMainWorld("curva", {
+contextBridge.exposeInMainWorld("arcdeckHost", {
   call: (name, ...args) => {
-    if (!allowed.has(name)) return Promise.reject(Error("未知操作"));
+    if (!allowed.has(name)) return Promise.reject(Error("当前宿主不支持此操作"));
     return ipcRenderer.invoke(name, ...args);
   },
   on: (name, fn) => {

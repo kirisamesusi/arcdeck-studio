@@ -7,6 +7,10 @@ const { thresholdDisplay } = require("../desktop/src/ui-model.js");
 const {
   parseConfigFile,
   serializeConfigFile,
+  FORMATS,
+  PRODUCT,
+  PRIME_PRODUCT,
+  KEYS_PRODUCT,
 } = require("../desktop/src/config-file.cjs");
 const ini = fs.readFileSync(
   path.join(__dirname, "fixtures/curva-v08b.ini"),
@@ -80,15 +84,79 @@ test("INI import rejects duplicate/missing mappings and malformed or conflicting
     assert.throws(() => parseConfigFile(text, defaults()));
 });
 
-test("existing schema-1 JSON remains supported and wrong products are rejected", () => {
+test("schema-1 ArcDeck Curva JSON is supported; legacy and foreign products are rejected", () => {
   const config = defaults();
+  assert.equal(PRODUCT, "arcdeck-curva-v1");
   assert.deepEqual(
-    parseConfigFile(
-      JSON.stringify({ product: "curva-rp2040-zero-v1", schema: 1, config }),
-    ).config,
+    parseConfigFile(JSON.stringify({ product: PRODUCT, schema: 1, config }))
+      .config,
     config,
   );
-  assert.throws(() =>
-    parseConfigFile(JSON.stringify({ product: "other", schema: 1, config })),
+  for (const product of ["curva-rp2040-zero-v1", "other"])
+    assert.throws(() =>
+      parseConfigFile(JSON.stringify({ product, schema: 1, config })),
+    );
+  assert.match(serializeConfigFile(config, null, "ini"), /\[ArcDeck Studio\]/);
+  assert.doesNotMatch(serializeConfigFile(config, null, "ini"), /Curva Studio/);
+});
+
+test("configuration files are isolated per backend (§6.2)", () => {
+  const P = require("../desktop/src/prime-model.js");
+  const prime = {
+    thresholds: [...P.FACTORY.thresholds],
+    gates: [...P.FACTORY.gates],
+    gains: [...P.FACTORY.gains],
+  };
+  assert.deepEqual(FORMATS.curva, ["ini", "legacy-ini", "json"]);
+  for (const backend of ["prime-combo", "prime-touch-only"]) {
+    assert.deepEqual(FORMATS[backend], ["prime-json"]);
+    const text = serializeConfigFile(prime, null, "prime-json", backend);
+    assert.equal(JSON.parse(text).product, PRIME_PRODUCT);
+    assert.deepEqual(parseConfigFile(text, defaults(), backend).prime, prime);
+    // Curva INI (v0.8b or full) and Curva JSON are refused on PRIME touch.
+    assert.throws(() => parseConfigFile(ini, defaults(), backend), /禁止导入 Curva INI/);
+    assert.throws(
+      () =>
+        parseConfigFile(
+          serializeConfigFile(defaults(), null, "json"),
+          defaults(),
+          backend,
+        ),
+      /禁止跨硬件导入/,
+    );
+    assert.throws(() => serializeConfigFile(defaults(), null, "ini", backend));
+  }
+  // PRIME files never load into a Curva or a Prime-Keys board.
+  const primeText = serializeConfigFile(prime, null, "prime-json", "prime-combo");
+  assert.throws(() => parseConfigFile(primeText, defaults()), /禁止跨硬件导入/);
+  assert.throws(
+    () => parseConfigFile(primeText, defaults(), "prime-keys-only"),
+    /禁止跨硬件导入/,
   );
+  // Prime-Keys JSON carries only key fields; touch config stays untouched.
+  const keys = defaults();
+  keys.role = 2;
+  keys.debounceMs = 6;
+  keys.threshold[0] = 1234;
+  const keysText = serializeConfigFile(keys, null, "keys-json", "prime-keys-only");
+  const doc = JSON.parse(keysText);
+  assert.equal(doc.product, KEYS_PRODUCT);
+  assert.deepEqual(Object.keys(doc.keys), ["key", "role", "activeHigh", "debounceMs"]);
+  const parsed = parseConfigFile(keysText, defaults(), "prime-keys-only");
+  assert.equal(parsed.config.role, 2);
+  assert.equal(parsed.config.debounceMs, 6);
+  assert.deepEqual(parsed.config.threshold, defaults().threshold);
+  assert.throws(() => parseConfigFile(ini, defaults(), "prime-keys-only"));
+  assert.throws(() => parseConfigFile(keysText, defaults(), "curva"), /禁止跨硬件导入/);
+  // Invalid PRIME values are rejected on import.
+  const bad = structuredClone(prime);
+  bad.gains[0] = 5;
+  assert.throws(() =>
+    parseConfigFile(
+      JSON.stringify({ product: PRIME_PRODUCT, schema: 1, prime: bad }),
+      defaults(),
+      "prime-touch-only",
+    ),
+  );
+  assert.throws(() => parseConfigFile("{}", defaults(), "none"), /未连接/);
 });

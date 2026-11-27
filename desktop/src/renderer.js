@@ -1,9 +1,32 @@
 "use strict";
 const $ = (id) => document.getElementById(id),
-  api = window.curva,
-  M = window.CurvaUI,
-  C = window.CurvaColor;
-const names = window.CurvaTopology.regions.map((r) => r.name);
+  api = window.ArcDeckTransport.create(),
+  M = window.ArcDeckUI,
+  C = window.ArcDeckColor,
+  P = window.ArcDeckPrime,
+  Caps = window.ArcDeckCaps,
+  Deck = window.ArcDeckDeck;
+const names = window.ArcDeckTopology.regions.map((r) => r.name);
+// Active hardware profile (capabilities.js): none | curva | prime-combo |
+// prime-keys-only | prime-touch-only. Every backend-specific control is
+// shown/hidden from `caps`, never by ad-hoc checks on raw backend strings.
+let backend = "none",
+  caps = Caps.capabilities("none", {});
+let prime = null, // last PRIME params read back from the touch board
+  primeDraft = null,
+  primeReceived = 0,
+  primeStreaming = false,
+  primeStreamWanted = false,
+  primeAdvanced = null,
+  primeImage = null,
+  primeLevels = null, // last 0xC1 stream frame: { levels[34], active[34] }
+  lastInteraction = Date.now();
+let imageKind = null,
+  wizard = null,
+  optimiser = null,
+  pairing = { needed: false };
+const pendingPrime = new Map();
+let primeInlineTimer;
 let connected = false,
   sim = false,
   config = null,
@@ -22,7 +45,6 @@ let comEpoch = 0;
 let psocLinkReady = false;
 let inventory = { boards: [], primes: [] },
   connectPath = "",
-  connectedBackend = null,
   lastBoard = null,
   refreshing = false;
 let lightingStatus = null,
@@ -66,33 +88,80 @@ async function run(fn) {
     controls();
   }
 }
+// Visibility comes only from the capability matrix; this function decides
+// which visible controls are usable right now (Caps forces hidden ones off).
 function controls() {
+  Caps.syncCapabilities(document, caps, updateControls);
+}
+function updateControls() {
+  const rp = connected && !!draft,
+    curva = backend === "curva",
+    primeLinked = connected && caps.has("prime") && !primeFlashing,
+    primeReady = primeLinked && !!primeDraft,
+    touchPrime = caps.has("touch-prime"),
+    features = P.features(prime?.fw);
   document
     .querySelectorAll(".edit")
-    .forEach((el) => (el.disabled = !connected || busy));
+    .forEach((el) => (el.disabled = !rp || busy));
   document
     .querySelectorAll(".key-bind")
-    .forEach((el) => (el.disabled = !connected || busy));
-  for (const id of ["read-config", "export-config"])
-    $(id).disabled = !connected || busy;
-  $("import-config").disabled = !connected || busy;
+    .forEach((el) => (el.disabled = !rp || busy));
+  document
+    .querySelectorAll(".prime-edit")
+    .forEach((el) => (el.disabled = !primeReady || busy));
+  document
+    .querySelectorAll("#prime-advanced-body .prime-edit")
+    .forEach((el) => (el.disabled ||= !primeAdvanced));
+  document
+    .querySelectorAll("#prime-zfilter .prime-edit, #prime-zfilter-apply")
+    .forEach((el) => (el.disabled ||= !features.zoneFilter));
+  document
+    .querySelectorAll(
+      "#prime-acclut .prime-edit, #prime-acclut-default, #prime-acclut-apply",
+    )
+    .forEach((el) => (el.disabled ||= !features.accLut));
+  // The shared read/apply/save row edits PRIME params on Prime touch backends
+  // and the RP2040 config on Curva; Prime Keys use the key card's buttons.
+  $("read-config").disabled = busy || !(touchPrime ? primeLinked : rp);
+  $("apply-config").disabled = $("save-config").disabled =
+    busy || !(touchPrime ? primeReady : rp);
+  const primeFile = caps.has("config-prime");
+  $("import-config").disabled = $("export-config").disabled =
+    busy || !(primeFile ? primeReady : rp);
   $("connect").hidden = connected;
   $("disconnect").hidden = !connected;
   $("connect").disabled = busy || !$("ports").value;
   $("ports").disabled = connected || busy;
   $("refresh").disabled = busy;
   $("disconnect").disabled = busy;
-  const prime = connectedBackend === "prime";
-  $("adapt-com").disabled = !connected || sim || busy || !comAvailable || prime;
+  $("adapt-com").disabled =
+    !connected ||
+    sim ||
+    busy ||
+    !comAvailable ||
+    !(caps.has("serial-curva") || caps.has("com-prime"));
   $("psoc-baud").disabled = $("apply-psoc-baud").disabled =
     !connected || busy || !psocLinkReady;
-  $("batch-selected").disabled = !connected || busy || !selected.size || prime;
+  $("batch-selected").disabled = !rp || busy || !selected.size || !curva;
+  $("prime-batch-selected").disabled = !primeReady || busy || !selected.size;
   const board = selectedBoard();
   $("bind-board").disabled =
     connected || busy || !board?.path || !board.serial || board.live >= 0;
   for (const id of ["calibrate", "batch-all", "batch-threshold", "psoc-format"])
-    $(id).disabled = !connected || busy || prime;
-  $("enter-boot").disabled = !connected || sim || !imageReady || busy;
+    $(id).disabled = !rp || busy || !curva;
+  $("prime-optimise").disabled = !primeReady || busy;
+  document
+    .querySelectorAll("#prime-presets button")
+    .forEach((b) => (b.disabled = !primeReady || busy));
+  $("prime-advanced-open").disabled = !primeLinked;
+  // Flashing does not need readable touch params (e.g. a half-updated board).
+  $("prime-fw-choose").disabled = !primeLinked || busy;
+  $("prime-fw-flash").disabled = !primeLinked || busy || !primeImage?.ok;
+  $("open-role-wizard").disabled = busy;
+  $("pairing-identify").disabled = busy || !pairing.needed;
+  $("choose-firmware").disabled = busy;
+  $("enter-boot").disabled =
+    !connected || sim || !imageReady || busy || !caps.has("uf2");
   $("install-firmware").disabled = connected || !imageReady || busy;
   for (let i = 1; i <= 3; i++) {
     const current =
@@ -107,27 +176,76 @@ function controls() {
   }
   document
     .querySelectorAll(".zone-threshold, [id^=threshold-].edit, [id^=map-].edit")
-    .forEach((el) => (el.disabled = !connected || busy || prime));
+    .forEach((el) => (el.disabled = !rp || busy || !curva));
+  document
+    .querySelectorAll(".zone-prime-threshold")
+    .forEach((el) => (el.disabled = !primeReady || busy));
 }
 function activeMask() {
   return M.presence(reportedPresence, observedPresence, prefs);
 }
+// Clears stale RP2040 live state. PRIME touch display has its own source
+// (prime-levels) and is redrawn by renderPrimeLevels().
 function clearLive() {
   document
     .querySelectorAll(".sensor")
-    .forEach((el) => el.classList.remove("touch-on", "button-on"));
+    .forEach((el) => el.classList.remove("button-on"));
+  document
+    .querySelectorAll(".function-key, .key-test")
+    .forEach((el) => el.classList.remove("on"));
+  if (caps.has("touch-prime")) {
+    renderPrimeLevels();
+    return;
+  }
+  document
+    .querySelectorAll(".sensor")
+    .forEach((el) => el.classList.remove("touch-on"));
   for (let i = 0; i < 34; i++) {
     text("sensor-intensity-" + i, "—");
     text("delta-" + i, "—");
     $("strength-" + i).value = 0;
   }
-  document
-    .querySelectorAll(".function-key")
-    .forEach((el) => el.classList.remove("on"));
-  text(
-    "stat-link",
-    connectedBackend === "prime" ? "由 ArcDeck IO 读取" : "已断开",
-  );
+  text("stat-link", "已断开");
+}
+// PRIME HID stream (0x46) runs only while live data is on screen; it is
+// released when the user leaves the overview/config pages, goes idle, hides
+// the window or the host reports a game session (§5.4 mutual exclusion).
+const PRIME_IDLE_MS = 60000,
+  PRIME_RETRY_MS = 10000;
+let primeStreamFailed = 0;
+function updatePrimeStream() {
+  const want =
+    connected &&
+    caps.has("touch-prime") &&
+    !!primeDraft &&
+    !optimiser &&
+    !primeFlashing &&
+    !last?.game &&
+    !document.hidden &&
+    (page === "overview" || page === "config") &&
+    Date.now() - lastInteraction < PRIME_IDLE_MS &&
+    Date.now() - primeStreamFailed > PRIME_RETRY_MS;
+  if (want === primeStreamWanted) return;
+  primeStreamWanted = want;
+  const epoch = editEpoch;
+  api
+    .call("prime-stream", want)
+    .then(() => {
+      if (epoch !== editEpoch) return;
+      primeStreaming = want && primeStreamWanted;
+      if (!primeStreaming) {
+        primeLevels = null;
+        clearLive();
+      }
+    })
+    .catch((e) => {
+      if (epoch !== editEpoch) return;
+      primeStreamWanted = primeStreaming = false;
+      if (want) {
+        primeStreamFailed = Date.now();
+        toast(e.message, true);
+      }
+    });
 }
 function choosePage(name) {
   document.body.dataset.page = name;
@@ -153,6 +271,7 @@ function choosePage(name) {
     }[name],
   );
   if (name === "wave") draw();
+  updatePrimeStream();
 }
 function addSVG(tag, attrs, parent) {
   const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -170,10 +289,121 @@ function buttonDivider(i) {
       .join(" ");
   return "M " + point(-82 + i * 45) + " A 380 380 0 0 1 " + point(-53 + i * 45);
 }
+function makePrimeInlineEditor(group, index, x, y) {
+  const slot = addSVG(
+    "foreignObject",
+    {
+      x: x - 29,
+      y: y + 6,
+      width: 58,
+      height: 28,
+      class: "threshold-editor",
+      "data-cap": "touch-prime",
+      hidden: "",
+    },
+    group,
+  );
+  const input = document.createElementNS(
+    "http://www.w3.org/1999/xhtml",
+    "input",
+  );
+  Object.assign(input, {
+    type: "number",
+    min: "0",
+    max: "255",
+    step: "1",
+    className: "zone-prime-threshold",
+    id: "zone-prime-" + index,
+    disabled: true,
+  });
+  input.setAttribute("aria-label", names[index] + " PRIME 阈值");
+  input.setAttribute("inputmode", "numeric");
+  slot.append(input);
+  for (const event of ["click", "pointerdown"])
+    input.addEventListener(event, (e) => e.stopPropagation());
+  const reset = () => {
+    pendingPrime.delete(index);
+    input.value = primeDraft ? primeDraft.thresholds[index] : "";
+  };
+  input.addEventListener("input", () => {
+    if (input.value !== "" && input.checkValidity())
+      pendingPrime.set(index, Number(input.value));
+    else pendingPrime.delete(index);
+    schedulePrimeInline();
+  });
+  input.addEventListener("keydown", (event) => {
+    event.stopPropagation();
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (input.value === "" || !input.checkValidity())
+        toast("请输入 0～255 的整数", true);
+      else flushPrimeInline();
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      reset();
+      input.blur();
+    }
+  });
+  input.addEventListener("blur", () => {
+    if (!connected || !primeDraft) return;
+    if (input.value === "" || !input.checkValidity()) {
+      reset();
+      toast("请输入 0～255 的整数", true);
+    }
+    schedulePrimeInline();
+  });
+}
+function schedulePrimeInline(delay = 400) {
+  clearTimeout(primeInlineTimer);
+  if (pendingPrime.size && connected)
+    primeInlineTimer = setTimeout(flushPrimeInline, delay);
+}
+async function flushPrimeInline() {
+  clearTimeout(primeInlineTimer);
+  if (!connected || !pendingPrime.size || !primeDraft) return;
+  if (busy) {
+    schedulePrimeInline(100);
+    return;
+  }
+  const edits = new Map(pendingPrime),
+    epoch = editEpoch;
+  await run(async () => {
+    try {
+      const zones = [...edits].map(([index, threshold]) => ({
+        index,
+        threshold,
+      }));
+      const actual = await api.call("prime-zone-apply", {
+        zones: P.validateZones(zones, prime.fw),
+        save: false,
+      });
+      if (epoch !== editEpoch) return;
+      for (const [index] of edits)
+        primeDraft.thresholds[index] = actual.thresholds[index];
+      prime = actual;
+      toast("阈值已生效；保存到设备后断电保留。");
+    } finally {
+      if (epoch === editEpoch) {
+        for (const [index, value] of edits)
+          if (pendingPrime.get(index) === value) pendingPrime.delete(index);
+        renderPrime();
+      }
+    }
+  });
+}
 function makeInlineEditor(group, index, x, y) {
   const slot = addSVG(
     "foreignObject",
-    { x: x - 29, y: y + 6, width: 58, height: 28, class: "threshold-editor" },
+    {
+      x: x - 29,
+      y: y + 6,
+      width: 58,
+      height: 28,
+      class: "threshold-editor",
+      "data-cap": "touch-curva",
+      hidden: "",
+    },
     group,
   );
   const input = document.createElementNS(
@@ -269,9 +499,9 @@ async function flushInline() {
 }
 function makeUI() {
   const svg = $("topology");
-  svg.setAttribute("viewBox", window.CurvaTopology.viewBox);
+  svg.setAttribute("viewBox", window.ArcDeckTopology.viewBox);
   svg.addEventListener("click", (event) => {
-    if (event.target.closest(".zone-threshold")) return;
+    if (event.target.closest(".zone-threshold, .zone-prime-threshold")) return;
     const matrix = svg.getScreenCTM();
     if (!matrix) return;
     const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(
@@ -305,7 +535,7 @@ function makeUI() {
     },
     svg,
   );
-  for (const r of window.CurvaTopology.regions) {
+  for (const r of window.ArcDeckTopology.regions) {
     const i = r.index,
       [x, y] = r.label,
       g = addSVG(
@@ -335,6 +565,7 @@ function makeUI() {
     addSVG("text", { x, y: y - 5, class: "sensor-name" }, g).textContent =
       r.name;
     makeInlineEditor(g, i, x, y);
+    makePrimeInlineEditor(g, i, x, y);
     addSVG(
       "text",
       { x, y: y + 20, class: "sensor-value", id: "sensor-value-" + i },
@@ -375,7 +606,7 @@ function makeUI() {
     button.title = "监听键盘，修改此功能键";
     button.addEventListener("click", () => {
       if (!connected || busy) return;
-      listening = i;
+      listening = i + 8;
       renderFunctionKeys();
       toast("请按要绑定的单个按键，Esc 取消");
     });
@@ -449,9 +680,42 @@ function makeUI() {
         renderThresholds();
       }
     });
-    const cells = [check, names[i], mapping, threshold, "—"];
+    const primeCell = (field, min, max, label) => {
+      const input = document.createElement("input");
+      Object.assign(input, {
+        type: "number",
+        min: String(min),
+        max: String(max),
+        step: "1",
+        className: "prime-edit",
+        id: `prime-${field}-${i}`,
+        placeholder: "—",
+        disabled: true,
+      });
+      input.setAttribute("aria-label", names[i] + " " + label);
+      input.addEventListener("change", () => editPrimeCell(i, field, input));
+      return input;
+    };
+    const cells = [
+      check,
+      names[i],
+      mapping,
+      threshold,
+      primeCell("thresholds", 0, 255, "PRIME 阈值"),
+      primeCell("gates", 0, P.GATE_MAX, "死区"),
+      primeCell("gains", P.GAIN_MIN, P.GAIN_MAX, "增益"),
+      "—",
+    ];
+    const cellCaps = {
+      2: "touch-curva idle",
+      3: "touch-curva idle",
+      4: "touch-prime",
+      5: "touch-prime",
+      6: "touch-prime",
+    };
     cells.forEach((v, k) => {
       const td = document.createElement("td");
+      if (cellCaps[k]) td.dataset.cap = cellCaps[k];
       if (k === 1) {
         td.className = "logical-zone";
         const dot = document.createElement("span");
@@ -461,7 +725,7 @@ function makeUI() {
         td.append(dot, document.createTextNode(v));
       } else if (typeof v === "string") td.textContent = v;
       else td.append(v);
-      if (k === 4) {
+      if (k === 7) {
         td.textContent = "";
         const meter = document.createElement("meter"),
           value = document.createElement("span");
@@ -499,6 +763,133 @@ function makeUI() {
     );
     $("presence-inputs").append(label);
   }
+  makeKeyPanels();
+  makePrimePanels();
+}
+const keyLabel = (k) => (k < 8 ? "按键 " + (k + 1) : "功能 " + (k - 7));
+function makeKeyPanels() {
+  for (let k = 0; k < 14; k++) {
+    const tile = document.createElement("div");
+    tile.className = "key-test";
+    tile.id = "key-test-" + k;
+    tile.textContent = keyLabel(k);
+    $("key-matrix").append(tile);
+    const row = document.createElement("div");
+    row.className = "key-row";
+    const name = document.createElement("span");
+    name.textContent = keyLabel(k);
+    const usage = document.createElement("button");
+    Object.assign(usage, {
+      className: "key-bind",
+      id: "key-usage-" + k,
+      textContent: "—",
+      disabled: true,
+      title: "监听键盘，修改此按键的 HID 键码",
+    });
+    usage.addEventListener("click", () => {
+      if (!connected || busy) return;
+      listening = k;
+      renderFunctionKeys();
+      toast("请按要绑定的单个按键，Esc 取消");
+    });
+    const polarity = document.createElement("label");
+    polarity.className = "key-polarity";
+    const high = document.createElement("input");
+    Object.assign(high, {
+      type: "checkbox",
+      className: "edit",
+      id: "key-active-" + k,
+      disabled: true,
+    });
+    high.addEventListener("change", () => {
+      if (!draft) return;
+      draft.activeHigh = high.checked
+        ? draft.activeHigh | (1 << k)
+        : draft.activeHigh & ~(1 << k);
+    });
+    polarity.append(high, document.createTextNode("高电平有效"));
+    row.append(name, usage, polarity);
+    $("key-config").append(row);
+  }
+  $("debounce").addEventListener("change", () => {
+    const v = Number($("debounce").value);
+    if (!draft) return;
+    if (!Number.isInteger(v) || v < 0 || v > 20) {
+      toast("去抖应为 0～20 ms 的整数", true);
+      $("debounce").value = draft.debounceMs;
+      return;
+    }
+    draft.debounceMs = v;
+  });
+}
+function renderKeys() {
+  for (let k = 0; k < 14; k++) {
+    text(
+      "key-usage-" + k,
+      listening === k ? "请按键…" : draft ? M.keyName(draft.key[k]) : "—",
+    );
+    $("key-active-" + k).checked = !!(draft && draft.activeHigh & (1 << k));
+  }
+  if (draft) $("debounce").value = draft.debounceMs;
+}
+function makePrimePanels() {
+  for (let level = -5; level <= 5; level++) {
+    const b = document.createElement("button");
+    b.dataset.level = level;
+    b.textContent = level > 0 ? "+" + level : String(level);
+    b.disabled = true;
+    b.setAttribute("aria-pressed", "false");
+    b.title =
+      level === 0
+        ? "出厂基础档"
+        : `阈值 ${level < 0 ? "+" : "−"}${Math.abs(level) * 10}%（${level < 0 ? "更难" : "更易"}）`;
+    b.addEventListener("click", () => run(() => applyPreset(level)));
+    $("prime-presets").append(b);
+  }
+  for (const [value, label] of P.FILTER_LEVELS)
+    $("prime-filter").add(new Option(label, value));
+  for (const [value, label] of P.RECIPE_LEVELS)
+    $("prime-recipe").add(new Option(label, value));
+  for (let i = 0; i < 34; i++) {
+    const cell = document.createElement("label");
+    cell.className = "zone-cell";
+    const select = document.createElement("select");
+    Object.assign(select, { id: "prime-zf-" + i, className: "prime-edit" });
+    for (const [value, label] of P.FILTER_LEVELS)
+      select.add(new Option(label, value));
+    cell.append(document.createTextNode(names[i]), select);
+    $("prime-zfilter").append(cell);
+    const acc = document.createElement("label");
+    acc.className = "zone-cell";
+    acc.append(document.createTextNode(names[i]));
+    for (const side of ["lo", "hi"]) {
+      const input = document.createElement("input");
+      Object.assign(input, {
+        type: "number",
+        min: "0",
+        max: "255",
+        id: `prime-acc-${side}-${i}`,
+        className: "prime-edit",
+      });
+      input.setAttribute("aria-label", `${names[i]} ACC ${side}`);
+      acc.append(input);
+    }
+    $("prime-acclut").append(acc);
+  }
+  for (let i = 0; i < 8; i++) {
+    const cell = document.createElement("label");
+    cell.className = "zone-cell";
+    const input = document.createElement("input");
+    Object.assign(input, {
+      type: "number",
+      min: "0",
+      max: String(P.A_DELAY_MAX),
+      id: "prime-ad-" + i,
+      className: "prime-edit",
+    });
+    cell.append(document.createTextNode("A" + (i + 1)), input);
+    $("prime-adelay").append(cell);
+  }
 }
 function renderMapping() {
   if (!draft) return;
@@ -523,12 +914,24 @@ function renderFunctionKeys() {
     const tile = $("function-" + i);
     tile.classList.toggle("absent", !(mask & (1 << (i + 8))));
     tile.classList.toggle("on", !!(fresh && last.buttons & (1 << (i + 8))));
-    tile.classList.toggle("listening", listening === i);
+    tile.classList.toggle("listening", listening === i + 8);
     text(
       "bind-" + i,
-      listening === i ? "请按键…" : draft ? M.keyName(draft.key[i + 8]) : "—",
+      listening === i + 8
+        ? "请按键…"
+        : draft
+          ? M.keyName(draft.key[i + 8])
+          : "—",
     );
   }
+  for (let k = 0; k < 14; k++) {
+    $("key-test-" + k).classList.toggle("absent", !(mask & (1 << k)));
+    $("key-test-" + k).classList.toggle(
+      "on",
+      !!(fresh && last.buttons & (1 << k)),
+    );
+  }
+  renderKeys();
 }
 function renderPresence() {
   const mask = activeMask();
@@ -585,7 +988,10 @@ function selectTouch(i) {
   touchSelection = i;
   refreshSelection();
   if (connected && page === "overview") {
-    const editor = $("zone-threshold-" + i);
+    const editor = $(
+      (caps.has("touch-prime") ? "zone-prime-" : "zone-threshold-") + i,
+    );
+    if (editor.disabled) return;
     editor.focus({ preventScroll: true });
     editor.select();
   }
@@ -600,9 +1006,831 @@ function fill(c) {
   renderComTargets();
   $("psoc-format").value = c.psocFormat;
   renderMapping();
-  renderThresholds();
+  if (backend === "curva") renderThresholds();
   renderFunctionKeys();
   refreshSelection();
+}
+
+// ---------- PRIME touch parameters (§5.3, CMD 0x41/0x43/0x48/0x44) ----------
+const PRIME_FIELDS = ["thresholds", "gates", "gains"];
+const primeParams = (p) => ({
+  thresholds: [...p.thresholds],
+  gates: [...p.gates],
+  gains: [...p.gains],
+});
+let primeFlashing = false;
+// Structural check of a host read-back (write limits are enforced separately
+// by P.validateZones against the firmware's own gate limit).
+function checkPrime(value) {
+  if (
+    !value ||
+    !PRIME_FIELDS.every(
+      (f) =>
+        Array.isArray(value[f]) &&
+        value[f].length === 34 &&
+        value[f].every((v) => Number.isInteger(v) && v >= 0 && v <= 255),
+    )
+  )
+    throw Error("PRIME 参数回包无效");
+}
+function setPrime(value) {
+  checkPrime(value);
+  prime = structuredClone(value);
+  primeDraft = structuredClone(value);
+  pendingPrime.clear();
+  clearTimeout(primeInlineTimer);
+  const gateMax = P.gateMax(prime.fw);
+  text("prime-gate-max", gateMax);
+  $("prime-batch-gate").max = gateMax;
+  for (let i = 0; i < 34; i++) $("prime-gates-" + i).max = gateMax;
+  renderPrime();
+  controls();
+  updatePrimeStream();
+}
+// Adopts a host read-back for `indices` only, keeping other unapplied edits.
+function adoptPrime(actual, indices) {
+  checkPrime(actual);
+  prime = structuredClone(actual);
+  primeDraft ||= structuredClone(actual);
+  for (const i of indices)
+    for (const f of PRIME_FIELDS) primeDraft[f][i] = actual[f][i];
+  primeDraft.fw = actual.fw;
+  primeDraft.dirty = actual.dirty;
+  renderPrime();
+}
+async function loadPrime() {
+  const epoch = editEpoch;
+  const value = await api.call("prime-read");
+  if (epoch === editEpoch && connected && caps.has("touch-prime"))
+    setPrime(value);
+}
+// Draft → zone list for prime-zone-apply (gate and gain always travel together).
+function primeChanges() {
+  const zones = [];
+  if (!prime || !primeDraft) return zones;
+  for (let i = 0; i < 34; i++) {
+    const z = { index: i };
+    if (primeDraft.thresholds[i] !== prime.thresholds[i])
+      z.threshold = primeDraft.thresholds[i];
+    if (
+      primeDraft.gates[i] !== prime.gates[i] ||
+      primeDraft.gains[i] !== prime.gains[i]
+    ) {
+      z.gate = primeDraft.gates[i];
+      z.gain = primeDraft.gains[i];
+    }
+    if (Object.keys(z).length > 1) zones.push(z);
+  }
+  return zones;
+}
+function readBackMismatch(zones, actual) {
+  return zones.filter(
+    (z) =>
+      (z.threshold !== undefined &&
+        actual.thresholds[z.index] !== z.threshold) ||
+      (z.gate !== undefined &&
+        (actual.gates[z.index] !== z.gate ||
+          actual.gains[z.index] !== z.gain)),
+  ).length;
+}
+async function writePrimeZones(zones, save) {
+  const actual = await api.call("prime-zone-apply", {
+    zones: P.validateZones(zones, prime.fw),
+    save,
+  });
+  const bad = readBackMismatch(zones, actual);
+  if (bad) toast(`${bad} 个分区读回与写入值不一致，请检查触摸板`, true);
+  return { actual, bad };
+}
+const factoryGates = (fw) =>
+  P.FACTORY.gates.map((g) => Math.min(g, P.gateMax(fw)));
+// Which -5..+5 preset the device currently matches (null = custom).
+function presetLevel(p) {
+  if (!p) return null;
+  const gates = factoryGates(p.fw);
+  if (
+    p.gates.some((g, i) => g !== gates[i]) ||
+    p.gains.some((g, i) => g !== P.FACTORY.gains[i])
+  )
+    return null;
+  for (let level = -5; level <= 5; level++)
+    if (P.presetThresholds(level).every((v, i) => v === p.thresholds[i]))
+      return level;
+  return null;
+}
+const levelText = (level) => (level > 0 ? "+" + level : String(level));
+function renderPrime() {
+  const d = primeDraft,
+    touch = caps.has("touch-prime");
+  for (let i = 0; i < 34; i++) {
+    for (const f of PRIME_FIELDS) {
+      const el = $(`prime-${f}-${i}`);
+      if (document.activeElement !== el) el.value = d ? d[f][i] : "";
+      el.classList.toggle(
+        "changed",
+        !!(d && prime && d[f][i] !== prime[f][i]),
+      );
+    }
+    const editor = $("zone-prime-" + i);
+    if (!pendingPrime.has(i) && document.activeElement !== editor)
+      editor.value = d ? d.thresholds[i] : "";
+    if (touch) text("sensor-value-" + i, d ? String(d.thresholds[i]) : "—");
+  }
+  const level = presetLevel(prime);
+  document
+    .querySelectorAll("#prime-presets button")
+    .forEach((b) =>
+      b.setAttribute(
+        "aria-pressed",
+        String(level !== null && Number(b.dataset.level) === level),
+      ),
+    );
+  text(
+    "prime-preset-status",
+    !prime
+      ? "当前：—"
+      : level === null
+        ? "当前：自定义"
+        : "当前：" + (level === 0 ? "基础档" : levelText(level)),
+  );
+  if (touch)
+    text(
+      "config-status",
+      !prime
+        ? "读取触摸板参数后可编辑。"
+        : primeChanges().length
+          ? "有未应用的修改；应用后写入触摸板 RAM。"
+          : prime.dirty
+            ? "触摸板中有未保存参数，保存后断电保留。"
+            : "参数已保存到触摸板。",
+    );
+}
+function editPrimeCell(i, field, input) {
+  if (!primeDraft) return;
+  const [lo, hi] = {
+    thresholds: [0, 255],
+    gates: [0, P.gateMax(prime.fw)],
+    gains: [P.GAIN_MIN, P.GAIN_MAX],
+  }[field];
+  const v = Number(input.value);
+  if (input.value === "" || !Number.isInteger(v) || v < lo || v > hi) {
+    input.value = primeDraft[field][i];
+    toast(`应为 ${lo}～${hi} 的整数`, true);
+  } else primeDraft[field][i] = v;
+  renderPrime();
+}
+// Overview -5..+5 bar: thresholds = round(base × (1 + factor)) with the
+// factory gate/gain table, written with 0x43/0x48 then saved with 0x44.
+async function applyPreset(level) {
+  if (!primeDraft) throw Error("请先连接 PRIME 触摸板");
+  const gates = factoryGates(prime.fw);
+  const custom =
+    prime.gates.some((g, i) => g !== gates[i]) ||
+    prime.gains.some((g, i) => g !== P.FACTORY.gains[i]);
+  if (
+    custom &&
+    !window.confirm(
+      "难易档位使用出厂死区与增益，会覆盖当前（含自动优化得到的）死区与增益。继续吗？",
+    )
+  )
+    return;
+  const zones = P.presetThresholds(level).map((threshold, index) => ({
+    index,
+    threshold,
+    gate: gates[index],
+    gain: P.FACTORY.gains[index],
+  }));
+  const { actual } = await writePrimeZones(zones, true);
+  setPrime(actual);
+  toast(
+    `已应用难易档位 ${level === 0 ? "基础档" : levelText(level)} 并保存到触摸板`,
+  );
+}
+function primeBatchValues() {
+  const read = (id, lo, hi, label) => {
+    const el = $(id);
+    if (el.value === "") return undefined;
+    const v = Number(el.value);
+    if (!Number.isInteger(v) || v < lo || v > hi)
+      throw Error(`${label}应为 ${lo}～${hi} 的整数`);
+    return v;
+  };
+  const values = {
+    threshold: read("prime-batch-threshold", 0, 255, "阈值"),
+    gate: read("prime-batch-gate", 0, P.gateMax(prime.fw), "死区"),
+    gain: read("prime-batch-gain", P.GAIN_MIN, P.GAIN_MAX, "增益"),
+  };
+  if (Object.values(values).every((v) => v === undefined))
+    throw Error("请至少填写阈值、死区或增益之一");
+  return values;
+}
+async function applyPrimeBatch(indices) {
+  if (!indices.length) throw Error("请先选择至少一个分区");
+  const v = primeBatchValues();
+  const zones = indices.map((index) => {
+    const z = { index };
+    if (v.threshold !== undefined) z.threshold = v.threshold;
+    if (v.gate !== undefined || v.gain !== undefined) {
+      z.gate = v.gate ?? prime.gates[index];
+      z.gain = v.gain ?? prime.gains[index];
+    }
+    return z;
+  });
+  const { actual } = await writePrimeZones(zones, false);
+  adoptPrime(actual, indices);
+  toast("已修改 " + indices.length + " 个分区；保存到设备后断电保留。");
+}
+function onPrimeLevels(frame) {
+  if (!connected || !caps.has("touch-prime") || !primeStreamWanted) return;
+  if (!Array.isArray(frame?.levels) || frame.levels.length !== 34) return;
+  const wasFresh = !!primeLevels && Date.now() - primeReceived < 500;
+  primeLevels = frame;
+  primeReceived = Date.now();
+  renderPrimeLevels();
+  if (!wasFresh) renderDeck();
+}
+function renderPrimeLevels() {
+  const fresh = !!primeLevels && Date.now() - primeReceived < 500;
+  text(
+    "stat-link",
+    fresh ? "实时流" : primeStreamWanted ? "等待实时流" : "实时流已暂停",
+  );
+  document.querySelectorAll(".sensor").forEach((el, i) => {
+    el.classList.toggle("touch-on", fresh && !!primeLevels.active?.[i]);
+    const v = fresh ? primeLevels.levels[i] : null;
+    text("sensor-intensity-" + i, v ?? "—");
+    text("delta-" + i, v ?? "—");
+    $("strength-" + i).value = v ?? 0;
+  });
+}
+
+// ---------- ZoneOptimiser: 8 s idle noise + per-zone held press ----------
+const OPT_POLL_MS = 40,
+  OPT_PRESS_TIMEOUT_MS = 15000,
+  OPT_RELEASE_MS = 3000;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const simulate = (kind, data) => {
+  if (api.kind === "mock") api.hint(kind, data);
+};
+function openOptimiser() {
+  if (!primeDraft) throw Error("请先连接 PRIME 触摸板");
+  if (primeChanges().length)
+    throw Error("还有未应用的 PRIME 参数修改，请先应用或从设备读取");
+  const zones = selected.size
+    ? [...selected].sort((a, b) => a - b)
+    : Array.from({ length: 34 }, (_, i) => i);
+  optimiser = { zones, results: new Map(), cancelled: false, running: false };
+  updatePrimeStream(); // raw sampling (0x47) never overlaps the 0x46 stream
+  text(
+    "opt-zone",
+    zones.length === 34 ? "全部 34 区" : zones.length + " 个分区",
+  );
+  text(
+    "opt-step",
+    `先 ${P.OPT_IDLE_SECONDS} 秒静置测噪：请让手离开面板。随后按提示逐区按住约 1 秒，按固件同款定点公式求出每区死区与增益（目标 Level ${P.UNIFORM_TARGET_OUT}）。在参数页勾选分区可只优化部分区域。`,
+  );
+  $("opt-progress").value = 0;
+  $("opt-results").hidden = true;
+  $("opt-apply").hidden = true;
+  $("opt-skip").hidden = true;
+  $("opt-start").hidden = false;
+  text("opt-start", "开始");
+  $("prime-optimiser").showModal();
+}
+function stopOptimiser() {
+  if (!optimiser) return;
+  optimiser.cancelled = true;
+  optimiser = null;
+  simulate("press", null);
+  touchSelection = null;
+  refreshSelection();
+  if ($("prime-optimiser").open) $("prime-optimiser").close();
+  updatePrimeStream();
+}
+function optimiserAlive(run) {
+  if (optimiser !== run || run.cancelled)
+    throw Object.assign(Error("已取消自动优化"), { cancelled: true });
+}
+async function readRaw(run) {
+  optimiserAlive(run);
+  const value = await api.call("prime-raw");
+  optimiserAlive(run);
+  if (!Array.isArray(value?.raw) || value.raw.length !== 34)
+    throw Error("PRIME 原始数据无效");
+  return value.raw;
+}
+async function runOptimiser() {
+  const run = optimiser;
+  if (!run || run.running) return;
+  run.running = true;
+  run.results = new Map();
+  $("opt-start").hidden = true;
+  $("opt-apply").hidden = true;
+  $("opt-results").hidden = true;
+  const gateMax = P.gateMax(prime.fw);
+  const idle = Array.from({ length: 34 }, () => []),
+    idleMs = P.OPT_IDLE_SECONDS * 1000,
+    t0 = Date.now();
+  text("opt-step", "静置测噪中：请不要触摸面板…");
+  while (Date.now() - t0 < idleMs) {
+    (await readRaw(run)).forEach((v, i) => idle[i].push(v));
+    const elapsed = Date.now() - t0;
+    $("opt-progress").value = Math.min(30, (elapsed / idleMs) * 30);
+    text(
+      "opt-zone",
+      `测噪 ${(Math.max(0, idleMs - elapsed) / 1000).toFixed(1)} s`,
+    );
+    await sleep(OPT_POLL_MS);
+  }
+  for (const [n, z] of run.zones.entries()) {
+    optimiserAlive(run);
+    // A press must stay clearly above this zone's idle noise floor.
+    const onLevel = Math.max(...idle[z]) + 4;
+    touchSelection = z;
+    refreshSelection();
+    text("opt-zone", `${names[z]} · ${n + 1}/${run.zones.length}`);
+    text(
+      "opt-step",
+      `请按住 ${names[z]} 约 1 秒，直到切换到下一区；按不到可点“跳过此区”。`,
+    );
+    $("opt-skip").hidden = false;
+    run.skip = false;
+    simulate("press", z);
+    const samples = [],
+      start = Date.now();
+    let press = null;
+    while (!press && !run.skip && Date.now() - start < OPT_PRESS_TIMEOUT_MS) {
+      samples.push({ t: Date.now(), v: (await readRaw(run))[z] });
+      press = P.pressWindow(samples, onLevel);
+      if (!press) await sleep(OPT_POLL_MS);
+    }
+    simulate("press", null);
+    const result = press
+      ? P.solve(idle[z], press, {
+          gateMax,
+          targetOut: P.UNIFORM_TARGET_OUT,
+          idleMargin: P.UNIFORM_IDLE_MARGIN,
+        })
+      : null;
+    run.results.set(
+      z,
+      result || {
+        failed: press
+          ? "信号余量不足"
+          : run.skip
+            ? "已跳过"
+            : "未检测到稳定按压",
+      },
+    );
+    $("opt-progress").value = 30 + ((n + 1) / run.zones.length) * 70;
+    if (press) {
+      text("opt-step", `已采集 ${names[z]}，请松开…`);
+      for (const until = Date.now() + OPT_RELEASE_MS; Date.now() < until; ) {
+        if ((await readRaw(run))[z] <= onLevel) break;
+        await sleep(OPT_POLL_MS);
+      }
+    }
+  }
+  optimiserAlive(run);
+  showOptimiserResults(run);
+}
+function showOptimiserResults(run) {
+  const lines = [];
+  let ok = 0;
+  for (const z of run.zones) {
+    const r = run.results.get(z),
+      name = names[z].padEnd(3);
+    if (!r || r.failed) {
+      lines.push(`${name}  ${r?.failed || "未采集"}`);
+      continue;
+    }
+    ok++;
+    lines.push(
+      `${name}  死区 ${prime.gates[z]}→${r.gate}  增益 ${prime.gains[z]}→${r.gain}  按压 Level ${r.info.pressOut} / 静置 ${r.info.idleOut}`,
+    );
+  }
+  text("opt-results", lines.join("\n"));
+  $("opt-results").hidden = false;
+  $("opt-skip").hidden = true;
+  $("opt-progress").value = 100;
+  text("opt-zone", `完成 ${ok}/${run.zones.length}`);
+  text(
+    "opt-step",
+    ok
+      ? "确认结果后点“应用并保存”：写入触摸板并保存到 Flash（只改死区与增益，阈值不变）。"
+      : "没有可用结果；请检查接线与按压后重新开始。",
+  );
+  $("opt-apply").hidden = !ok;
+  $("opt-start").hidden = false;
+  text("opt-start", "重新开始");
+  run.running = false;
+  touchSelection = null;
+  refreshSelection();
+}
+async function applyOptimiser() {
+  const run = optimiser;
+  if (!run || run.running) return;
+  const zones = run.zones
+    .filter((z) => run.results.get(z) && !run.results.get(z).failed)
+    .map((z) => ({
+      index: z,
+      gate: run.results.get(z).gate,
+      gain: run.results.get(z).gain,
+    }));
+  if (!zones.length) throw Error("没有可应用的优化结果");
+  const { actual } = await writePrimeZones(zones, true);
+  stopOptimiser();
+  setPrime(actual);
+  toast(`已优化并保存 ${zones.length} 个分区的死区与增益`);
+}
+
+// ---------- PRIME advanced drawer (second click to open) ----------
+function closePrimeAdvanced() {
+  $("prime-advanced-warning").hidden = true;
+  $("prime-advanced-body").hidden = true;
+  text("prime-advanced-open", "展开");
+}
+function togglePrimeAdvanced() {
+  if (!$("prime-advanced-body").hidden) closePrimeAdvanced();
+  else $("prime-advanced-warning").hidden = !$("prime-advanced-warning").hidden;
+}
+async function openPrimeAdvanced() {
+  $("prime-advanced-warning").hidden = true;
+  $("prime-advanced-body").hidden = false;
+  text("prime-advanced-open", "收起");
+  primeAdvanced = null;
+  renderAdvanced();
+  if (!primeDraft) return;
+  const epoch = editEpoch,
+    value = await api.call("prime-advanced-read");
+  if (epoch === editEpoch) {
+    primeAdvanced = value;
+    renderAdvanced();
+  }
+}
+function renderAdvanced() {
+  const a = primeAdvanced,
+    f = P.features(prime?.fw);
+  const set = (id, v) => ($(id).value = v ?? "");
+  text(
+    "prime-advanced-fw",
+    !prime
+      ? "连接 PRIME 触摸板后读取。"
+      : `PRIME 固件 ${prime.fw} · 死区上限 ${f.gateMax} · 单区滤波${f.zoneFilter ? "可用" : "需 4.20+"} · ACC LUT ${f.accLut ? "可用" : "需 4.28+"}`,
+  );
+  set("prime-rate", a?.reportRateHz);
+  set("prime-filter", a?.filterShift);
+  $("prime-adaptive").checked = !!a?.adaptive;
+  for (let i = 0; i < 34; i++) {
+    set("prime-zf-" + i, a?.zoneFilter?.[i]);
+    set("prime-acc-lo-" + i, a?.accLut?.[i]?.[0]);
+    set("prime-acc-hi-" + i, a?.accLut?.[i]?.[1]);
+  }
+  for (let i = 0; i < 8; i++) {
+    set("prime-ad-" + i, a?.aDelay?.[i]);
+    $("prime-ad-" + i).placeholder = a && a.aDelay?.[i] === null ? "未知" : "—";
+  }
+  $("prime-baseline").checked = !!a?.baseline?.enabled;
+  set("prime-baseline-step", a?.baseline?.step);
+  set("prime-idle-div", a?.baseTune?.idleDiv);
+  set("prime-touch-div", a?.baseTune?.touchDiv);
+  set("prime-quiet", a?.baseTune?.quietPct);
+  $("prime-agc").checked = !!a?.agc;
+  set("prime-recipe", a?.recipe);
+  controls();
+}
+function intOf(id, label) {
+  const el = $(id),
+    v = Number(el.value);
+  if (el.value === "" || !Number.isInteger(v)) throw Error(label + "应为整数");
+  return v;
+}
+// Validates every entry before writing any of them.
+async function applyAdvanced(entries) {
+  if (!primeAdvanced) throw Error("请先读取 PRIME 高级参数");
+  for (const [key, value] of entries) P.validateAdvanced(key, value, prime.fw);
+  for (const [key, value] of entries)
+    primeAdvanced = await api.call("prime-advanced-apply", { key, value });
+  prime.dirty = primeDraft.dirty = true;
+  renderAdvanced();
+  renderPrime();
+  toast("已写入触摸板 RAM；在“参数与映射”点“保存到设备”后断电保留。");
+}
+
+// ---------- PRIME firmware (.bin) with MD5 + SHA-256 whitelist (§5.5) ----------
+function resetPrimeFirmware() {
+  primeImage = null;
+  primeFlashing = false;
+  $("prime-fw-detail").hidden = true;
+  $("prime-fw-verdict").hidden = true;
+  $("prime-fw-progress").hidden = true;
+}
+function showPrimeVerdict(message, ok) {
+  $("prime-fw-verdict").hidden = false;
+  $("prime-fw-verdict").classList.toggle("ok", ok === true);
+  $("prime-fw-verdict").classList.toggle("error", ok === false);
+  text("prime-fw-verdict", message);
+}
+async function choosePrimeFirmware() {
+  resetPrimeFirmware();
+  const file = await api.call("prime-firmware-choose");
+  if (!file) return;
+  // Online manifest first (host fetches the official endpoint with a short
+  // timeout); the compiled-in whitelist is always the fallback.
+  const manifests = [];
+  let note = "";
+  try {
+    manifests.push(P.validateManifest(await api.call("prime-manifest-fetch")));
+  } catch (e) {
+    note = "（在线清单不可用：" + e.message + "，已使用内置白名单）";
+  }
+  manifests.push(P.BUILTIN_MANIFEST);
+  const verdict = P.verifyFirmware(file, manifests);
+  primeImage = { ...file, ...verdict };
+  $("prime-fw-detail").hidden = false;
+  text(
+    "prime-fw-detail",
+    `${file.name}\n${file.size} 字节\nMD5     ${file.md5}\nSHA-256 ${file.sha256}`,
+  );
+  if (!verdict.ok) {
+    showPrimeVerdict(`${verdict.message}（${verdict.reason}）`, false);
+    throw Error(verdict.message);
+  }
+  const source = manifests.find((m) => m.releases.includes(verdict.release));
+  showPrimeVerdict(
+    `校验通过：PrimeTouch ${verdict.release.version}（内部 ${verdict.release.internalVer ?? "—"}）· 依据${source === P.BUILTIN_MANIFEST ? "内置离线白名单" : "在线清单"}${note}`,
+    true,
+  );
+}
+function confirmPrimeFlash() {
+  const dialog = $("prime-flash-confirm");
+  text(
+    "prime-flash-summary",
+    `${primeImage.name}\nPrimeTouch ${primeImage.release.version} · ${primeImage.size} 字节\nMD5 ${primeImage.md5}\n\n流程：进入 Bootloader → 校验 BL 标记 0x77 → 擦除 → 分块写入 → 累加和校验 → 回到正常模式。`,
+  );
+  $("prime-flash-ack").checked = false;
+  $("prime-flash-go").disabled = true;
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise((resolve) =>
+    dialog.addEventListener(
+      "close",
+      () => resolve(dialog.returnValue === "go"),
+      { once: true },
+    ),
+  );
+}
+async function flashPrime() {
+  if (!primeImage?.ok) throw Error(P.FIRMWARE_BLOCKED);
+  if (!(await confirmPrimeFlash())) return;
+  const image = primeImage;
+  if (!image?.ok) throw Error(P.FIRMWARE_BLOCKED);
+  primeFlashing = true;
+  updatePrimeStream();
+  $("prime-fw-progress").hidden = false;
+  $("prime-fw-progress").value = 0;
+  showPrimeVerdict("正在写入…请勿拔线或断电", null);
+  try {
+    // The host re-hashes the very bytes it will write and refuses on mismatch.
+    await api.call("prime-firmware-flash", {
+      token: image.token,
+      size: image.size,
+      md5: image.md5,
+      sha256: image.sha256,
+    });
+  } catch (e) {
+    primeFlashing = false;
+    showPrimeVerdict("写入未开始：" + e.message, false);
+    throw e;
+  }
+}
+function onPrimeFlashProgress(p) {
+  if (!p) return;
+  const labels = {
+    isp: "进入 Bootloader",
+    erase: "擦除",
+    write: "写入",
+    verify: "校验",
+    reboot: "重启",
+  };
+  $("prime-fw-progress").hidden = false;
+  if (Number.isFinite(p.percent)) $("prime-fw-progress").value = p.percent;
+  if (p.stage === "done") {
+    primeFlashing = false;
+    primeImage = null;
+    showPrimeVerdict("固件写入完成，触摸板已回到正常模式。", true);
+    toast("PRIME 固件写入完成");
+    if (connected && caps.has("touch-prime"))
+      loadPrime().catch((e) => toast(e.message, true));
+  } else if (p.stage === "error") {
+    primeFlashing = false;
+    showPrimeVerdict("写入失败：" + (p.message || "未知错误"), false);
+    toast("PRIME 固件写入失败：" + (p.message || "未知错误"), true);
+  } else
+    showPrimeVerdict(
+      `${labels[p.stage] || p.stage}… ${Math.round(p.percent ?? 0)}%`,
+      null,
+    );
+  controls();
+}
+
+// ---------- RP2040 UF2 target (embedded ArcDeckFwMeta, §4.5) ----------
+function renderUpdateTarget() {
+  const kind = Caps.UF2_KIND[backend];
+  text(
+    "update-target",
+    kind === 1
+      ? "Curva 主控 · RP2040-Zero · target_kind 1"
+      : kind === 2
+        ? "Prime Zero Keys · RP2040-Zero · target_kind 2"
+        : "ArcDeck RP2040-Zero · 2 MB Flash",
+  );
+  text(
+    "update-rule",
+    kind
+      ? `只接受内嵌自识别 target_kind = ${kind}（${kind === 1 ? "CURVA_RP2040_MAIN" : "PRIME_RP2040_KEYS"}）的 UF2；其他硬件的固件会被直接拒绝，不提供强制写入。`
+      : "选择 ArcDeck UF2：固件内嵌自识别信息，只接受与当前硬件一致的目标，进入 BOOTSEL 后选择启动盘写入。",
+  );
+}
+function resetFirmwareImage(message = "") {
+  imageReady = false;
+  imageKind = null;
+  text("target-version", "尚未选择");
+  $("firmware-detail").hidden = !message;
+  $("firmware-detail").classList.toggle("error", !!message);
+  text("firmware-detail", message);
+}
+function selectFormat() {
+  const select = $("config-format");
+  const options = [...select.options].filter((o) =>
+    Caps.visible(o.dataset.cap, caps),
+  );
+  if (!options.some((o) => o.value === select.value))
+    select.value = options[0]?.value ?? "";
+}
+
+// ---------- Two boards on the same role → one-click 2P wizard (§6.4) ----------
+function renderRoleBanner() {
+  const group = Deck.roleConflicts(inventory)[0];
+  $("role-conflict-banner").hidden = !group;
+  if (group) {
+    text(
+      "role-conflict-title",
+      `检测到 ${group.boards.length} 台手台同为 ${group.role}P`,
+    );
+    text(
+      "role-conflict-detail",
+      `游戏只能识别其中一台。拍一下要改为 ${3 - group.role}P 的手台按键，一键切换并保存。`,
+    );
+    text("open-role-wizard", `一键切换 ${3 - group.role}P 向导`);
+  }
+}
+function openRoleWizard() {
+  const group = Deck.roleConflicts(inventory)[0];
+  if (!group) throw Error("没有检测到角色冲突");
+  wizard = {
+    role: group.role,
+    target: 3 - group.role,
+    boards: group.boards,
+    pick: null,
+    running: false,
+    cancelled: false,
+    done: false,
+  };
+  text("role-wizard-target", "→ " + wizard.target + "P");
+  text("role-wizard-apply", "改为 " + wizard.target + "P");
+  text("role-wizard-status", "请选择要改角色的手台，或点“拍键识别”。");
+  renderWizard();
+  $("role-wizard").showModal();
+}
+function renderWizard() {
+  if (!wizard) return;
+  const list = $("role-wizard-list");
+  list.replaceChildren();
+  for (const board of wizard.boards) {
+    const item = document.createElement("button");
+    item.className = "wizard-item";
+    item.setAttribute("role", "option");
+    item.setAttribute(
+      "aria-selected",
+      String(wizard.pick?.serial === board.serial),
+    );
+    item.disabled = wizard.running || wizard.done;
+    item.textContent = `${board.label || board.path} · 序列号 ${board.serial}`;
+    item.addEventListener("click", () => {
+      wizard.pick = board;
+      renderWizard();
+    });
+    list.append(item);
+  }
+  $("role-wizard-apply").disabled =
+    wizard.running || wizard.done || !wizard.pick;
+  $("role-wizard-identify").disabled = wizard.running || wizard.done;
+}
+async function wizardIdentify() {
+  const w = wizard;
+  if (!w || w.running) return;
+  w.running = true;
+  renderWizard();
+  try {
+    if (connected) await api.call("disconnect");
+    const found = await Deck.identifyBoard(api, w.boards, {
+      cancelled: () => w.cancelled,
+      onProbe: (b) =>
+        text(
+          "role-wizard-status",
+          `正在监听 ${b.path}：请拍一下要改为 ${w.target}P 的那台手台的任意按键…`,
+        ),
+    });
+    if (w.cancelled) return;
+    if (found) w.pick = found;
+    text(
+      "role-wizard-status",
+      found
+        ? `已识别：${found.path}（序列号 ${found.serial}）。确认后点“改为 ${w.target}P”。`
+        : "没有检测到按键。请重试，或直接在列表中点选。",
+    );
+  } finally {
+    w.running = false;
+    renderWizard();
+  }
+}
+async function wizardApply() {
+  const w = wizard;
+  if (!w?.pick || w.running) return;
+  w.running = true;
+  renderWizard();
+  const steps = {
+    write: "正在写入角色并保存到设备…",
+    replug: `已保存，等待手台以 ${w.target}P（PID ${w.target === 2 ? "0x52A6" : "0x52A5"}）重新出现；若长时间未出现请重新插拔…`,
+    migrate: "正在迁移游戏绑定…",
+  };
+  try {
+    if (connected) await api.call("disconnect");
+    const result = await Deck.switchRole(api, w.pick, w.target, {
+      cancelled: () => w.cancelled,
+      onState: (s) => steps[s.step] && text("role-wizard-status", steps[s.step]),
+    });
+    w.done = true;
+    text(
+      "role-wizard-status",
+      `已切换为 ${w.target}P${result.migrated ? `，游戏绑定已迁移到 p${w.target}.ini` : ""}。重启游戏后生效。`,
+    );
+    toast(`手台已切换为 ${w.target}P`);
+  } catch (e) {
+    if (!w.cancelled) text("role-wizard-status", e.message);
+    throw e;
+  } finally {
+    w.running = false;
+    renderWizard();
+    await refresh().catch(() => {});
+  }
+}
+function closeRoleWizard() {
+  if (wizard) wizard.cancelled = true;
+  wizard = null;
+}
+
+// ---------- DIY loose parts: PRIME Touch ↔ Prime Keys binding guide ----------
+function renderPairing() {
+  pairing = Deck.pairingGuide(inventory);
+  $("pairing-banner").hidden = !pairing.needed;
+  $("pairing-guide").hidden = !pairing.needed;
+  text(
+    "pairing-banner-detail",
+    pairing.needed
+      ? pairing.reason + "；每台 Prime Keys 需要与它的 PRIME 触摸板绑定一次。"
+      : "",
+  );
+  text("pairing-reason", pairing.reason || "");
+}
+async function pairingIdentify() {
+  if (!pairing.needed) return;
+  if (connected) await api.call("disconnect");
+  const found = await Deck.identifyBoard(api, pairing.keys, {
+    onProbe: (b) =>
+      text(
+        "pairing-status",
+        `正在监听 ${b.path}：请拍一下要绑定的那台手台的任意按键…`,
+      ),
+  });
+  if (!found) {
+    text(
+      "pairing-status",
+      "没有检测到按键。请重试，或在顶部手动选择管理接口。",
+    );
+    return;
+  }
+  await refresh();
+  if ([...$("ports").options].some((o) => o.value === found.path))
+    $("ports").value = found.path;
+  lastBoard = inventory.boards.find((b) => b.path === found.path) || found;
+  renderBindingChoices();
+  renderDeck();
+  text(
+    "pairing-status",
+    `已选中 ${found.path}（序列号 ${found.serial}）。请在下方“游戏触摸来源”选择它的 PRIME 触摸板，再点“保存游戏绑定”。`,
+  );
 }
 function onConnection(s) {
   clearTimeout(inlineTimer);
@@ -610,12 +1838,35 @@ function onConnection(s) {
   editEpoch++;
   connected = s.connected;
   connectPath = s.path || "";
-  connectedBackend = connected ? s.backend || "psoc" : null;
+  backend = Caps.resolveBackend(s);
+  caps = Caps.capabilities(backend, api.capabilities);
+  // Curva firmware older than the PSoC link commands has no rate setting.
+  if (backend === "curva" && s.info?.psocLink !== 1) caps.delete("psoc-link");
+  document.body.dataset.backend = backend;
+  text("backend-badge", connected ? Caps.LABELS[backend] : "未连接");
   comEpoch++;
   psocLinkReady = false;
-  $("psoc-link-controls").hidden =
-    !connected || s.info?.psocLink !== 1 || connectedBackend === "prime";
-  if (!$("psoc-link-controls").hidden) {
+  // Drop every piece of state that belongs to the other hardware family.
+  config = draft = null;
+  prime = primeDraft = primeAdvanced = null;
+  primeImage = null;
+  pendingPrime.clear();
+  clearTimeout(primeInlineTimer);
+  primeStreamWanted = primeStreaming = false;
+  primeLevels = null;
+  primeReceived = 0;
+  primeStreamFailed = 0;
+  if (optimiser) stopOptimiser();
+  for (let i = 0; i < 34; i++)
+    $("strength-" + i).max = caps.has("touch-prime") ? 255 : 999;
+  closePrimeAdvanced();
+  resetPrimeFirmware();
+  if (imageKind && Caps.UF2_KIND[backend] !== imageKind && backend !== "none")
+    resetFirmwareImage();
+  if (page === "wave" && connected && !caps.has("curva-stats"))
+    choosePage("overview");
+  selectFormat();
+  if (caps.has("psoc-link")) {
     text(
       "firmware-capabilities",
       (s.info.touchModel === 161 ? "触摸：v1.6.1 判定" : "触摸：当前固件") +
@@ -635,13 +1886,12 @@ function onConnection(s) {
         if (connected && epoch === comEpoch) toast(error.message, true);
       });
   }
-  lightingStatus = connected
-    ? { supported: s.info.lightingPolicy === 1 }
-    : null;
+  lightingStatus =
+    connected && s.info ? { supported: s.info.lightingPolicy === 1 } : null;
   currentCom = null;
   sim = !!s.sim;
   reportedPresence =
-    connected && Number.isInteger(s.info.inputPresenceMask)
+    connected && Number.isInteger(s.info?.inputPresenceMask)
       ? s.info.inputPresenceMask
       : null;
   observedPresence = 0;
@@ -654,17 +1904,28 @@ function onConnection(s) {
   $("connection").className = connected ? "connected" : "";
   text("connection", connected ? "已连接" : "未连接");
   if (connected) {
-    fill(s.config);
+    if (s.config) fill(s.config);
     text(
       "device-detail",
-      s.info.serial + " · " + s.info.version + " · " + s.info.bootRole + "P",
+      [
+        s.info &&
+          s.info.serial + " · " + s.info.version + " · " + s.info.bootRole + "P",
+        s.prime && "PRIME " + (s.prime.fw ? "固件 " + s.prime.fw : "触摸板"),
+      ]
+        .filter(Boolean)
+        .join(" ｜ "),
     );
-    text("current-version", s.info.version);
+    text("current-version", s.info?.version || "无 RP2040");
     text("footer-message", "设备已连接");
+    renderUpdateTarget();
+    renderPrime();
+    if (caps.has("touch-prime")) loadPrime().catch((e) => toast(e.message, true));
   } else {
     text("device-detail", "连接设备。");
     text("current-version", "未连接");
     text("footer-message", "等待连接");
+    renderUpdateTarget();
+    renderPrime();
     clearLive();
     text("diagnostics", "设备已断开");
   }
@@ -674,11 +1935,16 @@ function onConnection(s) {
   renderLightingNote();
   renderDeck();
   controls();
-  if (connected && !sim) refreshCurrentCom().catch(() => {});
+  if (
+    connected &&
+    !sim &&
+    (caps.has("serial-curva") || caps.has("com-prime"))
+  )
+    refreshCurrentCom().catch(() => {});
 }
 function renderComTargets() {
   const role = currentCom?.role || config?.role;
-  text("com-role", connected ? role + "P" : "待连接");
+  text("com-role", !connected ? "待连接" : role ? role + "P" : "—");
   for (const [kind, id] of [
     ["touch", "com-touch"],
     ["lighting", "com-lighting"],
@@ -747,18 +2013,26 @@ function renderLightingNote() {
             : "灯光策略由设备执行；关闭上位机后仍按已保存的设置运行。",
   );
 }
+// RP2040 management snapshot. Touch fields are only meaningful on Curva (PSoC);
+// on Prime Keys they are zero and the overview uses the PRIME stream instead.
 function render(s) {
   if (!config) return;
-  const prime = connectedBackend === "prime";
+  const curva = caps.has("touch-curva");
   const fresh =
-    connected && !prime && Date.now() - received < 500 && s.psocOnline;
+    connected && curva && Date.now() - received < 500 && s.psocOnline;
   observedPresence |= s.buttons;
-  text("stat-link", prime ? "由 ArcDeck IO 读取" : fresh ? "已连接" : "已断开");
+  if (curva) text("stat-link", fresh ? "已连接" : "已断开");
   text("stat-frames", s.frames);
   text("stat-errors", s.errors + " / " + s.overflow);
+  text(
+    "keys-status",
+    s.dirty
+      ? "设备中有未保存的按键或角色参数，保存后断电保留。"
+      : "按键参数已保存或正在使用默认值。",
+  );
   const mask = activeMask();
   document.querySelectorAll(".sensor").forEach((el, i) => {
-    el.classList.toggle("touch-on", fresh && s.active[i]);
+    if (curva) el.classList.toggle("touch-on", fresh && s.active[i]);
     el.classList.toggle(
       "button-on",
       connected &&
@@ -767,6 +2041,7 @@ function render(s) {
         !!(mask & (1 << i)) &&
         !!(s.buttons & (1 << i)),
     );
+    if (!curva) return;
     const source = config.map[i],
       value = M.intensity(s.raw[source], s.baseline[source]);
     text("sensor-intensity-" + i, fresh ? value : "—");
@@ -774,6 +2049,7 @@ function render(s) {
     $("strength-" + i).value = fresh ? value : 0;
   });
   renderPresence();
+  if (!curva) return;
   text(
     "diagnostics",
     "运行时间      " +
@@ -802,11 +2078,14 @@ function render(s) {
 }
 function snapshot(s) {
   if (!connected) return;
+  const gameChanged = !!s.game !== !!last?.game;
   received = Date.now();
   last = s;
   render(s);
   renderDeck();
-  if (!paused && connectedBackend !== "prime") {
+  // A game session owns the PRIME board: release the 0x46 stream (§5.4).
+  if (gameChanged) updatePrimeStream();
+  if (!paused && caps.has("curva-stats")) {
     if (rows.length === 3000) rows.shift();
     rows.push([s.uptime, ...s.raw, ...s.baseline]);
     text("capture-count", rows.length + " / 3000 帧");
@@ -1124,14 +2403,16 @@ function selectedBoard() {
 }
 function renderDeck() {
   const board = selectedBoard();
-  const backend = connectedBackend || board?.backend;
-  const model =
-    backend === "prime"
-      ? "Prime Zero"
-      : backend === "psoc"
-        ? "Curva Zero"
-        : "ArcDeck";
-  text("deck-model", model);
+  const primeFamily = connected
+    ? backend.startsWith("prime")
+    : board?.backend === "prime";
+  const curvaFamily = connected
+    ? backend === "curva"
+    : board?.backend === "psoc";
+  text(
+    "deck-model",
+    primeFamily ? "Prime Zero" : curvaFamily ? "Curva Zero" : "ArcDeck",
+  );
   if (!board && !connected) {
     text(
       "deck-status",
@@ -1145,17 +2426,25 @@ function renderDeck() {
     );
   } else {
     const recent = !!(connected && received && Date.now() - received < 500);
-    const keys = board?.offline
-      ? "离线"
-      : recent || (board?.live >= 0 && board.live & 1)
-        ? "在线"
-        : board?.live >= 0
-          ? "无输入帧"
-          : board || connected
-            ? "已发现，未验证输入"
-            : "未发现";
+    const keys =
+      connected && !caps.has("keys")
+        ? "未连接 Prime Keys"
+        : board?.offline
+          ? "离线"
+          : recent || (board?.live >= 0 && board.live & 1)
+            ? "在线"
+            : board?.live >= 0
+              ? "无输入帧"
+              : board || connected
+                ? "已发现，未验证输入"
+                : "未发现";
+    const primeLive = !!primeLevels && Date.now() - primeReceived < 500;
     const touch =
-      backend === "prime"
+      connected && caps.has("touch-prime")
+        ? primeLive
+          ? "PRIME 在线（实时流）"
+          : "PRIME 已连接"
+        : primeFamily
         ? board?.pairNeeded || !board?.primeLocation
           ? "待绑定 PRIME"
           : !board?.primePort
@@ -1217,12 +2506,24 @@ async function refresh() {
     const picker = $("ports");
     const before = connectPath || picker.value;
     const identity = selectedBoard();
-    inventory = await api.call("inventory");
+    const next = await api.call("inventory");
+    inventory = { ...next, boards: next?.boards || [], primes: next?.primes || [] };
     const ports = inventory.boards.filter((board) => board.path);
+    // PRIME Touch boards the host can open on their own (no Prime Keys).
+    const touchOnly = inventory.primes.filter((p) => p.path);
     picker.replaceChildren(
-      new Option(ports.length ? "选择管理接口" : "未发现 RP2040 管理接口", ""),
+      new Option(
+        ports.length || touchOnly.length
+          ? "选择管理接口"
+          : "未发现 RP2040 管理接口",
+        "",
+      ),
     );
     for (const port of ports) picker.add(new Option(port.label, port.path));
+    for (const p of touchOnly)
+      picker.add(
+        new Option(`${p.port || "HID"} · PRIME 触摸板（单独连接）`, p.path),
+      );
     const same = identity?.serial
       ? ports.filter(
           (port) =>
@@ -1232,14 +2533,19 @@ async function refresh() {
     if (same.length === 1) picker.value = same[0].path;
     else if (!identity?.serial) {
       const eligible = ports.filter((port) => port.selected === true);
-      if (
+      if (touchOnly.some((p) => p.path === before)) picker.value = before;
+      else if (
         eligible.length === 1 ||
         (inventory.unavailable && ports.length === 1)
       )
         picker.value = (eligible[0] || ports[0]).path;
+      else if (!ports.length && touchOnly.length === 1)
+        picker.value = touchOnly[0].path;
     }
     lastBoard = ports.find((port) => port.path === picker.value) || lastBoard;
     renderBindingChoices();
+    renderRoleBanner();
+    renderPairing();
     renderDeck();
     controls();
   } finally {
@@ -1288,7 +2594,7 @@ bind("bind-board", async () => {
 });
 bind("adapt-com", async () => {
   if (pendingInline.size) throw Error("请等待灵敏度修改完成后再适配端口");
-  if (Number($("role").value) !== config.role)
+  if (config && Number($("role").value) !== config.role)
     throw Error("1P／2P 还有未应用的编辑，请先应用参数、保存并复位设备");
   $("com-restart").hidden = true;
   $("com-details").hidden = true;
@@ -1397,15 +2703,22 @@ bind("batch-all", () =>
     ensureInput("batch-threshold"),
   ),
 );
+// The read/apply/save row on the config card edits PRIME touch params when a
+// PRIME board provides the touch, otherwise the RP2040 configuration.
 bind("read-config", async () => {
+  if (caps.has("touch-prime")) {
+    setPrime(await api.call("prime-read"));
+    toast("PRIME 参数已读取");
+    return;
+  }
   fill(await api.call("action", "read"));
   toast("参数已读取");
 });
-bind("apply-config", async () => {
+async function applyRp2040() {
   fill(await api.call("action", "apply", currentDraft()));
   toast("参数已应用并读回核对；保存后断电保留。");
-});
-bind("save-config", async () => {
+}
+async function saveRp2040() {
   const c = currentDraft(),
     actual = await api.call("action", "read");
   if (
@@ -1416,20 +2729,54 @@ bind("save-config", async () => {
     throw Error("还有未应用的编辑，请先应用参数");
   await api.call("action", "save");
   toast("设备参数已保存");
+}
+bind("apply-config", async () => {
+  if (!caps.has("touch-prime")) return applyRp2040();
+  const zones = primeChanges();
+  if (!zones.length) {
+    toast("没有需要应用的修改");
+    return;
+  }
+  const { actual, bad } = await writePrimeZones(zones, false);
+  setPrime(actual);
+  if (!bad)
+    toast(`已应用 ${zones.length} 个分区并读回核对；保存后断电保留。`);
 });
+bind("save-config", async () => {
+  if (!caps.has("touch-prime")) return saveRp2040();
+  if (primeChanges().length) throw Error("还有未应用的编辑，请先应用参数");
+  await api.call("prime-save");
+  prime.dirty = primeDraft.dirty = false;
+  renderPrime();
+  toast("PRIME 参数已保存到触摸板 Flash");
+});
+bind("keys-apply", applyRp2040);
+bind("keys-save", saveRp2040);
 bind("export-config", async () => {
-  if (
-    await api.call(
-      "export-config",
-      currentDraft(),
-      fileMetadata,
-      $("config-format").value,
-    )
-  )
+  const format = $("config-format").value;
+  if (!format) throw Error("当前硬件没有可导出的配置格式");
+  const payload =
+    format === "prime-json" ? primeParams(primeDraft) : currentDraft();
+  if (await api.call("export-config", payload, fileMetadata, format))
     toast("配置已导出");
 });
 bind("import-config", async () => {
-  const imported = await api.call("import-config", currentDraft());
+  const imported = await api.call(
+    "import-config",
+    draft ? currentDraft() : null,
+  );
+  if (imported?.prime) {
+    // Only PRIME presets (arcdeck-prime-v1) reach here; the host rejects
+    // Curva INI/JSON for Prime hardware before parsing.
+    if (!caps.has("config-prime") || !primeDraft)
+      throw Error("当前硬件不能导入 PRIME 预设");
+    const p = P.validateParams(imported.prime, prime.fw);
+    primeDraft = { ...primeDraft, ...primeParams(p) };
+    renderPrime();
+    controls();
+    toast(imported.note || "PRIME 预设已载入，应用后写入触摸板。");
+    return;
+  }
   if (imported) {
     clearTimeout(inlineTimer);
     pendingInline.clear();
@@ -1466,21 +2813,18 @@ window.addEventListener(
       toast("此按键暂不支持，请换一个按键", true);
       return;
     }
+    // `listening` is the key index 0..13 (8 main keys, then 6 function keys).
     const index = listening;
     listening = null;
     run(async () => {
       const next = structuredClone(config);
-      next.key[8 + index] = usage;
+      next.key[index] = usage;
       const actual = await api.call("action", "apply", next);
       config = structuredClone(actual);
-      draft.key[8 + index] = actual.key[8 + index];
+      draft.key[index] = actual.key[index];
       renderFunctionKeys();
       toast(
-        "功能 " +
-          (index + 1) +
-          " 已绑定 " +
-          M.keyName(usage) +
-          "；保存后断电保留。",
+        keyLabel(index) + " 已绑定 " + M.keyName(usage) + "；保存后断电保留。",
       );
     });
   },
@@ -1494,7 +2838,9 @@ $("light-brightness").addEventListener("input", () =>
   text("brightness-value", $("light-brightness").value + "%"),
 );
 bind("save-preferences", async () => {
-  prefs = await api.call("save-preferences", collectPreferences());
+  prefs = M.validatePreferences(
+    await api.call("save-preferences", M.validatePreferences(collectPreferences())),
+  );
   showPreferences();
   renderPresence();
   renderLightingNote();
@@ -1514,23 +2860,35 @@ bind("export-csv", async () => {
   if (await api.call("export-csv", rows)) toast("CSV 已导出");
 });
 $("wave-channel").addEventListener("change", draw);
+// UF2 identity comes from the embedded ArcDeckFwMeta (host-validated); the
+// page re-checks target_kind against the connected hardware and offers no
+// override when they differ (decision D1).
 bind("choose-firmware", async () => {
-  const image = await api.call("choose-firmware");
-  if (image) {
-    imageReady = true;
-    text("target-version", image.version);
-    $("firmware-detail").hidden = false;
-    text(
-      "firmware-detail",
-      image.name +
-        "\n" +
-        image.bytes +
-        " 字节\nSHA-256 " +
-        image.sha256 +
-        "\n校验通过，尚未写入。",
-    );
-    toast("固件校验通过");
+  resetFirmwareImage();
+  let image;
+  try {
+    image = await api.call("choose-firmware");
+  } catch (e) {
+    resetFirmwareImage("校验未通过，禁止写入：\n" + e.message);
+    throw e;
   }
+  if (!image) return;
+  const expect = Caps.UF2_KIND[backend];
+  if (connected && image.targetKind !== expect) {
+    resetFirmwareImage(
+      `${image.name}\n固件目标 ${image.targetKindName || image.targetKind}，与当前硬件（${Caps.LABELS[backend]}）不符；禁止跨硬件刷写。`,
+    );
+    throw Error("固件目标与当前硬件不符，已禁止刷写");
+  }
+  imageReady = true;
+  imageKind = image.targetKind;
+  text("target-version", image.version);
+  $("firmware-detail").hidden = false;
+  text(
+    "firmware-detail",
+    `${image.name}\n${image.target} · ${image.targetKindName} (target_kind ${image.targetKind})\n${image.bytes} 字节\nSHA-256 ${image.sha256}\n自识别校验通过，尚未写入。`,
+  );
+  toast("固件自识别校验通过");
 });
 bind("enter-boot", async () => {
   await api.call("enter-boot");
@@ -1540,6 +2898,146 @@ bind("install-firmware", async () => {
   const result = await api.call("install-firmware");
   if (result) toast(result.message);
 });
+// ---- PRIME: batch edit, presets, optimiser, advanced drawer, firmware ----
+bind("prime-batch-selected", () => applyPrimeBatch([...selected]));
+bind("prime-batch-all", () =>
+  applyPrimeBatch(Array.from({ length: 34 }, (_, i) => i)),
+);
+bind("prime-optimise", async () => openOptimiser());
+$("opt-start").addEventListener("click", () =>
+  run(async () => {
+    try {
+      await runOptimiser();
+    } catch (e) {
+      if (e.cancelled) return;
+      if (optimiser) {
+        optimiser.running = false;
+        $("opt-skip").hidden = true;
+        $("opt-start").hidden = false;
+        text("opt-start", "重新开始");
+        text("opt-step", "采集失败：" + e.message);
+      }
+      throw e;
+    }
+  }),
+);
+$("opt-skip").addEventListener("click", () => {
+  if (optimiser) optimiser.skip = true;
+});
+$("opt-apply").addEventListener("click", () => run(applyOptimiser));
+$("opt-cancel").addEventListener("click", stopOptimiser);
+$("prime-optimiser").addEventListener("close", stopOptimiser);
+$("prime-advanced-open").addEventListener("click", togglePrimeAdvanced);
+$("prime-advanced-cancel").addEventListener("click", closePrimeAdvanced);
+bind("prime-advanced-confirm", openPrimeAdvanced);
+bind("prime-rate-apply", () =>
+  applyAdvanced([["reportRateHz", intOf("prime-rate", "报点率")]]),
+);
+bind("prime-filter-apply", () =>
+  applyAdvanced([
+    ["filterShift", Number($("prime-filter").value)],
+    ["adaptive", $("prime-adaptive").checked],
+  ]),
+);
+bind("prime-zfilter-apply", () =>
+  applyAdvanced([
+    [
+      "zoneFilter",
+      Array.from({ length: 34 }, (_, i) => Number($("prime-zf-" + i).value)),
+    ],
+  ]),
+);
+bind("prime-adelay-apply", () =>
+  applyAdvanced([
+    [
+      "aDelay",
+      // Blank = unknown / not written (0x5B may report only 7 of 8 values).
+      Array.from({ length: 8 }, (_, i) =>
+        $("prime-ad-" + i).value === ""
+          ? null
+          : intOf("prime-ad-" + i, "A" + (i + 1) + " 延迟"),
+      ),
+    ],
+  ]),
+);
+bind("prime-base-apply", () =>
+  applyAdvanced([
+    [
+      "baseline",
+      {
+        enabled: $("prime-baseline").checked,
+        step: intOf("prime-baseline-step", "基线步进"),
+      },
+    ],
+    [
+      "baseTune",
+      {
+        idleDiv: intOf("prime-idle-div", "空闲除数"),
+        touchDiv: intOf("prime-touch-div", "触摸除数"),
+        quietPct: intOf("prime-quiet", "静默比例"),
+      },
+    ],
+    ["agc", $("prime-agc").checked],
+    ["recipe", Number($("prime-recipe").value)],
+  ]),
+);
+$("prime-acclut-default").addEventListener("click", () => {
+  P.FACTORY.accLut.forEach(([lo, hi], i) => {
+    $("prime-acc-lo-" + i).value = lo;
+    $("prime-acc-hi-" + i).value = hi;
+  });
+  toast("已填入出厂 ACC LUT；点击“应用 ACC LUT”写入。");
+});
+bind("prime-acclut-apply", () =>
+  applyAdvanced([
+    [
+      "accLut",
+      Array.from({ length: 34 }, (_, i) => [
+        intOf("prime-acc-lo-" + i, names[i] + " ACC lo"),
+        intOf("prime-acc-hi-" + i, names[i] + " ACC hi"),
+      ]),
+    ],
+  ]),
+);
+bind("prime-fw-choose", choosePrimeFirmware);
+bind("prime-fw-flash", flashPrime);
+$("prime-flash-ack").addEventListener(
+  "change",
+  () => ($("prime-flash-go").disabled = !$("prime-flash-ack").checked),
+);
+$("prime-flash-cancel").addEventListener("click", () =>
+  $("prime-flash-confirm").close("cancel"),
+);
+$("prime-flash-go").addEventListener("click", () =>
+  $("prime-flash-confirm").close("go"),
+);
+// ---- multi-controller guidance ----
+bind("open-role-wizard", async () => openRoleWizard());
+$("role-wizard-close").addEventListener("click", () =>
+  $("role-wizard").close(),
+);
+$("role-wizard").addEventListener("close", closeRoleWizard);
+$("role-wizard-identify").addEventListener("click", () => run(wizardIdentify));
+$("role-wizard-apply").addEventListener("click", () => run(wizardApply));
+$("open-pairing-guide").addEventListener("click", () => {
+  choosePage("settings");
+  $("pairing-guide").scrollIntoView({ block: "start" });
+});
+bind("pairing-identify", pairingIdentify);
+// User activity keeps the PRIME stream alive; idling releases it (§5.4).
+for (const type of ["pointerdown", "keydown", "wheel"])
+  window.addEventListener(
+    type,
+    () => {
+      lastInteraction = Date.now();
+      if (!primeStreamWanted) updatePrimeStream();
+    },
+    { capture: true, passive: true },
+  );
+document.addEventListener("visibilitychange", updatePrimeStream);
+setInterval(updatePrimeStream, 5000);
+api.on("prime-levels", onPrimeLevels);
+api.on("prime-flash-progress", onPrimeFlashProgress);
 api.on("connection", onConnection);
 api.on("snapshot", snapshot);
 api.on("fault", (message) => toast(message, true));
@@ -1578,6 +3076,11 @@ api.on("window-state", (state) => {
 });
 setInterval(() => {
   if (connected && received && Date.now() - received > 500) clearLive();
+  if (primeLevels && Date.now() - primeReceived > 500) {
+    primeLevels = null;
+    renderPrimeLevels();
+    renderDeck();
+  }
 }, 250);
 setInterval(() => {
   if (
@@ -1599,8 +3102,20 @@ refreshSelection();
 renderPresence();
 draw();
 run(async () => {
-  comAvailable = (await api.call("com-capabilities")).available;
-  prefs = await api.call("load-preferences");
+  // Host capabilities (desktop vs. future Web tuning page) decide which
+  // desktop-only cards exist even before a device is connected.
+  await api.ready;
+  caps = Caps.capabilities(backend, api.capabilities);
+  controls();
+  comAvailable = !!(await api.call("com-capabilities"))?.available;
+  // Hosts may return null (nothing stored yet) or a stale/invalid file; the
+  // page always ends up with validated preferences.
+  const stored = await api.call("load-preferences");
+  try {
+    prefs = stored ? M.validatePreferences(stored) : M.preferences();
+  } catch {
+    prefs = M.preferences();
+  }
   showPreferences();
   await refresh();
 });

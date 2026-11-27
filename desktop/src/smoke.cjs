@@ -49,7 +49,7 @@ async function runSmoke(win, device, temp) {
   }
   async function mouseRegion(i, side = 0) {
     const point = await js(`(() => {
-      const r=window.CurvaTopology.regions[${i}], svg=document.getElementById('topology');
+      const r=window.ArcDeckTopology.regions[${i}], svg=document.getElementById('topology');
       const path=document.querySelector('[data-index="${i}"] path.zone');
       const box=path.getBBox(), candidates=[];
       for(let y=box.y+8;y<box.y+box.height-8;y+=6) for(let x=box.x+8;x<box.x+box.width-8;x+=6) {
@@ -113,7 +113,7 @@ async function runSmoke(win, device, temp) {
       await js("document.documentElement.scrollWidth <= window.innerWidth"),
     );
     await fs.writeFile(
-      path.join(temp, "curva-studio-design-" + page + ".png"),
+      path.join(temp, "arcdeck-studio-design-" + page + ".png"),
       (
         await win.webContents.capturePage(undefined, {
           stayHidden: true,
@@ -151,7 +151,7 @@ async function runSmoke(win, device, temp) {
     assert.ok(Math.abs(afterScroll - actual.y) < 1);
     if (width === 1080 && zoom === 1) {
       await fs.writeFile(
-        path.join(temp, "curva-studio-design-portrait.png"),
+        path.join(temp, "arcdeck-studio-design-portrait.png"),
         (
           await win.webContents.capturePage(undefined, {
             stayHidden: true,
@@ -180,7 +180,7 @@ async function runSmoke(win, device, temp) {
   assert.ok(Math.abs(aligned.y * 0.75 + 31 - 1351.25) < 1);
   assert.ok(Math.abs(aligned.d * 0.75 - 1057.5) < 1);
   await fs.writeFile(
-    path.join(temp, "curva-studio-design-portrait.png"),
+    path.join(temp, "arcdeck-studio-design-portrait.png"),
     (
       await win.webContents.capturePage(undefined, {
         stayHidden: true,
@@ -202,7 +202,7 @@ async function runSmoke(win, device, temp) {
   }
   win.setContentSize(1440, 1300);
   await nav("overview");
-  await js("window.curva.call('connect','SIMULATOR')");
+  await js("window.arcdeckHost.call('connect','SIMULATOR')");
   await wait(700);
   assert.equal(await js("document.getElementById('psoc-link-controls').hidden"), false);
   await nav("settings");
@@ -211,7 +211,7 @@ async function runSmoke(win, device, temp) {
   await js("document.getElementById('psoc-baud').value='222222'");
   await click("apply-psoc-baud");
   assert.equal(device.transport.savedPsocBaud,222222);
-  await captureDialog("advanced-settings", "curva-alpha11-link-settings.png");
+  await captureDialog("advanced-settings", "arcdeck-alpha11-link-settings.png");
   await js("document.getElementById('psoc-baud').value='230400'");
   await click("apply-psoc-baud");
   assert.equal(device.transport.savedPsocBaud,230400);
@@ -231,7 +231,7 @@ async function runSmoke(win, device, temp) {
     "—",
   );
   await assert.rejects(
-    () => js("window.curva.call('com-apply','invalid')"),
+    () => js("window.arcdeckHost.call('com-apply','invalid')"),
     /不执行系统端口改号/,
   );
   win.webContents.send("com-status", {
@@ -302,7 +302,7 @@ async function runSmoke(win, device, temp) {
     await js("document.getElementById('com-touch').textContent"),
     "COM20",
   );
-  await captureDialog("com-confirm", "curva-alpha11-com-confirm.png");
+  await captureDialog("com-confirm", "arcdeck-alpha11-com-confirm.png");
   await click("com-confirm-cancel");
   assert.equal(await js("window._choice"), false);
   await js("void confirmCom(window._review).then(v=>window._choice=v)");
@@ -318,7 +318,7 @@ async function runSmoke(win, device, temp) {
     ),
     true,
   );
-  await captureDialog("com-confirm", "curva-alpha11-com-confirm-portrait.png");
+  await captureDialog("com-confirm", "arcdeck-alpha11-com-confirm-portrait.png");
   await click("com-confirm-cancel");
   win.webContents.setZoomFactor(1);
   win.setContentSize(1440, 1300);
@@ -382,7 +382,7 @@ async function runSmoke(win, device, temp) {
     "document.getElementById('color-hex').value='#12ab34';document.getElementById('color-hex').dispatchEvent(new Event('input'))",
   );
   assert.equal(await js("document.getElementById('color-r').value"), "18");
-  await captureDialog("color-picker", "curva-alpha11-color-picker.png");
+  await captureDialog("color-picker", "arcdeck-alpha11-color-picker.png");
   win.webContents.setZoomFactor(0.75);
   win.setContentSize(1080, 1849);
   await wait();
@@ -394,7 +394,7 @@ async function runSmoke(win, device, temp) {
   );
   await captureDialog(
     "color-picker",
-    "curva-alpha11-color-picker-portrait.png",
+    "arcdeck-alpha11-color-picker-portrait.png",
   );
   win.webContents.setZoomFactor(1);
   win.setContentSize(1050, 760);
@@ -448,7 +448,7 @@ async function runSmoke(win, device, temp) {
   assert.deepEqual(
     await js(`(() => {
       const ctx = document.createElement('canvas').getContext('2d');
-      const regions = window.CurvaTopology.regions;
+      const regions = window.ArcDeckTopology.regions;
       const paths = regions.map(r => new Path2D(r.path));
       const misses = regions.filter((r,i) => !ctx.isPointInPath(paths[i], ...r.label)).map(r => r.name);
       for (let y=50; y<=850; y+=4) for (let x=50; x<=850; x+=4) {
@@ -652,8 +652,8 @@ async function runSmoke(win, device, temp) {
   const { parseConfigFile, serializeConfigFile } = require("./config-file.cjs");
   const openDialog = dialog.showOpenDialog,
     saveDialog = dialog.showSaveDialog;
-  const importPath = path.join(temp, "curva-smoke-import.ini");
-  const exportPath = path.join(temp, "curva-smoke-export.ini");
+  const importPath = path.join(temp, "arcdeck-smoke-import.ini");
+  const exportPath = path.join(temp, "arcdeck-smoke-export.ini");
   const importedConfig = structuredClone(await device.action("read"));
   importedConfig.map.reverse();
   importedConfig.threshold[0] = M.thresholdRaw(78);
@@ -696,7 +696,7 @@ async function runSmoke(win, device, temp) {
   await js("document.getElementById('light-timeout').value='5'");
   await click("save-preferences");
   assert.equal(
-    (await js("window.curva.call('load-preferences')")).lightIdleMinutes,
+    (await js("window.arcdeckHost.call('load-preferences')")).lightIdleMinutes,
     5,
   );
   await js(
@@ -734,7 +734,7 @@ async function runSmoke(win, device, temp) {
     await js("document.getElementById('toast').hidden=true");
     await wait();
     await fs.writeFile(
-      path.join(temp, "curva-studio-" + page + ".png"),
+      path.join(temp, "arcdeck-studio-" + page + ".png"),
       (
         await win.webContents.capturePage(undefined, {
           stayHidden: true,
@@ -751,7 +751,7 @@ async function runSmoke(win, device, temp) {
         "(()=>{const r=document.getElementById('topology').getBoundingClientRect();return{x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height)}})()",
       );
       await fs.writeFile(
-        path.join(temp, "curva-studio-topology.png"),
+        path.join(temp, "arcdeck-studio-topology.png"),
         (
           await win.webContents.capturePage(rect, {
             stayHidden: true,
@@ -787,7 +787,7 @@ async function runSmoke(win, device, temp) {
     "(()=>{const r=document.getElementById('topology').getBoundingClientRect();return{x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height)}})()",
   );
   await fs.writeFile(
-    path.join(temp, "curva-studio-topology-neutral.png"),
+    path.join(temp, "arcdeck-studio-topology-neutral.png"),
     (
       await win.webContents.capturePage(neutralRect, {
         stayHidden: true,

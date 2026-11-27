@@ -2,6 +2,14 @@
 
 Windows x64 开发预览：ArcDeck Studio `0.1.0-alpha.12` / ArcDeck IO `0x0102`。先阅读 [ArcDeck 开发预览：使用、构建与实机清单](docs/ARCDECK_ALPHA12.md)。本仓库的历史 Curva 资料与协议仍保留，下文版本信息是旧版基线。
 
+## M2B：WebView2 绿色版前端与打包
+
+- 前端只通过 `desktop/src/transport.js` 与宿主通信（WebView2 `window.chrome.webview` JSON 信封，兼容 Electron 旧桥，预留 WebSerial/WebHID 适配器注册口）；协议见 [docs/TRANSPORT.md](docs/TRANSPORT.md)。
+- 页面控件按 `data-cap` 严格显隐（`curva` / `prime-combo` / `prime-keys-only` / `prime-touch-only`），由 `desktop/src/capabilities.js` 统一控制。
+- 不接硬件预览各后端：用浏览器打开 `desktop/src/index.html?transport=mock&backend=prime-combo`（可选 `&scenario=dual-1p` 或 `&scenario=bad-md5`）。
+- 测试：`cd desktop && npm test`（即 `node --test ../tests/*.test.cjs`）。
+- 打包：`node scripts/package-release.mjs [--build] [--subset-noto]`，输出 `release/ArcDeckStudio-win64/`，并强制检查双目标 UF2、可爱字体逐字节一致、无 `curva-*` 旧命名、总体积 < 15 MB。
+
 ## Curva RP2040-Zero / Curva Studio（历史基线）
 
 版本：上位机 0.1.0-alpha.11 / 固件 0.1.0-alpha.4，2026-10-26。

@@ -15,7 +15,8 @@ const { Device } = require("./device.cjs");
 const { Discovery } = require("./discovery.cjs");
 const { validateConfig } = require("./protocol.cjs");
 const { parseConfigFile, serializeConfigFile } = require("./config-file.cjs");
-const { validateUF2, validateBootInfo } = require("./uf2.cjs");
+const { validateUF2, validateBootInfo, KIND_NAMES } = require("./uf2.cjs");
+const { UF2_KIND } = require("./capabilities.js");
 const { preferences, validatePreferences } = require("./ui-model.js");
 const {
   ComPorts,
@@ -90,7 +91,7 @@ let comAdapting = false;
 if (process.argv.includes("--smoke-test"))
   app.setPath(
     "userData",
-    path.join(app.getPath("temp"), "curva-studio-smoke-" + process.pid),
+    path.join(app.getPath("temp"), "arcdeck-studio-smoke-" + process.pid),
   );
 let win,
   image = null,
@@ -156,6 +157,7 @@ handle("bind-board", async (port, target) => {
   const board = (await device.inventory()).boards.find(
     (entry) => entry.path === port,
   );
+  if (!board) throw Error("RP2040 已变化，请刷新后重试");
   const prime = await discovery.verifyBinding(board, target);
   const detail = prime
     ? `PRIME ${prime.port}\n${prime.location}\n${board.hub && board.hub === prime.hub ? "与 RP2040 位于同一非根 USB Hub。请确认这是套装内的实际接线。" : "未确认同一内置 Hub；只有确认接线属于同一套装时才继续。"}`
@@ -176,6 +178,11 @@ handle("bind-board", async (port, target) => {
   await discovery.bind(board, target);
   return true;
 });
+handle("migrate-binding", async (request) => {
+  if (device.transport) throw Error("请先断开 Studio 的管理连接");
+  const { serial, from, to } = request || {};
+  return discovery.migrateRole(serial, from, to);
+});
 handle("connect", (p) => {
   if (p === "SIMULATOR" && !process.argv.includes("--smoke-test"))
     throw Error("端口无效");
@@ -194,8 +201,8 @@ handle("com-capabilities", () => ({
 }));
 function comBackend() {
   const helper = app.isPackaged
-    ? path.join(process.resourcesPath, "CurvaComHelper.exe")
-    : path.join(__dirname, "../native/bin/CurvaComHelper.exe");
+    ? path.join(process.resourcesPath, "ArcDeckPortHelper.exe")
+    : path.join(__dirname, "../native/bin/ArcDeckPortHelper.exe");
   return new ComPorts(
     helper,
     path.join(app.getPath("userData"), "com-port-backups"),
@@ -211,7 +218,8 @@ handle("com-current", async () => {
 handle("com-preview", async () => {
   if (process.argv.includes("--smoke-test"))
     throw Error("自动检查不执行系统端口改号");
-  if (device.backend === "prime") throw Error("Prime Zero 不需要旧版 COM 适配");
+  if (device.backend !== "curva")
+    throw Error("Prime 端口改号需要 WebView2 版 ArcDeck Studio");
   const prepared = await prepareDevice({ device, backend: comBackend() });
   const token = randomUUID();
   reviewedCom = { token, prepared, expires: Date.now() + 120000 };
@@ -222,7 +230,8 @@ handle("com-apply", async (token) => {
     throw Error("COM 适配仅支持 Windows x64");
   if (process.argv.includes("--smoke-test"))
     throw Error("自动检查不执行系统端口改号");
-  if (device.backend === "prime") throw Error("Prime Zero 不需要旧版 COM 适配");
+  if (device.backend !== "curva")
+    throw Error("Prime 端口改号需要 WebView2 版 ArcDeck Studio");
   const reviewed = reviewedCom;
   reviewedCom = null;
   if (!reviewed || token !== reviewed.token || Date.now() > reviewed.expires)
@@ -265,28 +274,46 @@ handle("save-preferences", async (value) => {
   await syncLighting(clean);
   return clean;
 });
+const EXPORT_NAMES = {
+  ini: "arcdeck-curva.ini",
+  "legacy-ini": "arcdeck-curva-legacy.ini",
+  json: "arcdeck-curva.json",
+  "prime-json": "arcdeck-prime.json",
+  "keys-json": "arcdeck-prime-keys.json",
+};
 handle("export-config", async (config, metadata, format = "ini") => {
-  const content = serializeConfigFile(config, metadata, format);
-  const extension = format === "json" ? "json" : "ini";
+  if (!device.backend) throw Error("请先连接设备");
+  const content = serializeConfigFile(config, metadata, format, device.backend);
+  const extension = format.endsWith("ini") ? "ini" : "json";
   const result = await dialog.showSaveDialog(win, {
-    defaultPath:
-      format === "legacy-ini" ? "curva-legacy.ini" : "curva." + extension,
-    filters: [{ name: "Curva 配置", extensions: [extension] }],
+    defaultPath: EXPORT_NAMES[format],
+    filters: [{ name: "ArcDeck 配置", extensions: [extension] }],
   });
   if (result.canceled) return false;
   await fs.writeFile(result.filePath, content, "utf8");
   return true;
 });
 handle("import-config", async (base) => {
+  if (!device.backend) throw Error("请先连接设备");
   validateConfig(base);
+  const curva = device.backend === "curva";
   const result = await dialog.showOpenDialog(win, {
     properties: ["openFile"],
-    filters: [{ name: "Curva 配置", extensions: ["ini", "json"] }],
+    filters: [
+      {
+        name: "ArcDeck 配置",
+        extensions: curva ? ["ini", "json"] : ["json"],
+      },
+    ],
   });
   if (result.canceled) return null;
   if ((await fs.stat(result.filePaths[0])).size > 32768)
     throw Error("配置文件过大");
-  return parseConfigFile(await fs.readFile(result.filePaths[0], "utf8"), base);
+  return parseConfigFile(
+    await fs.readFile(result.filePaths[0], "utf8"),
+    base,
+    device.backend,
+  );
 });
 handle("export-csv", async (rows) => {
   if (
@@ -301,7 +328,7 @@ handle("export-csv", async (rows) => {
   )
     throw Error("采样数据无效");
   const result = await dialog.showSaveDialog(win, {
-    defaultPath: "curva-capture.csv",
+    defaultPath: "arcdeck-capture.csv",
     filters: [{ name: "CSV", extensions: ["csv"] }],
   });
   if (result.canceled) return false;
@@ -318,23 +345,35 @@ handle("export-csv", async (rows) => {
   return true;
 });
 handle("choose-firmware", async () => {
+  image = null;
   const result = await dialog.showOpenDialog(win, {
     properties: ["openFile"],
-    filters: [{ name: "Curva UF2", extensions: ["uf2"] }],
+    filters: [{ name: "ArcDeck RP2040 UF2", extensions: ["uf2"] }],
   });
   if (result.canceled) return null;
   const file = result.filePaths[0];
   if ((await fs.stat(file)).size > 4 * 1024 * 1024) throw Error("UF2 文件过大");
-  const bytes = await fs.readFile(file),
+  const bytes = await fs.readFile(file);
+  let manifest = null;
+  try {
     manifest = JSON.parse(await fs.readFile(file + ".json", "utf8"));
-  const details = validateUF2(bytes, manifest);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw Error("同名 .uf2.json 清单无法解析");
+  }
+  // Identity comes from the embedded ArcDeckFwMeta; when a board is connected
+  // the image must target exactly that hardware.
+  const expectKind = device.backend ? UF2_KIND[device.backend] : undefined;
+  if (device.backend && !expectKind) throw Error("当前硬件没有 RP2040 固件");
+  const details = validateUF2(bytes, manifest, { expectKind });
   image = { bytes, details };
   return { ...details, name: path.basename(file) };
 });
 handle("install-firmware", async () => {
-  if (!image) throw Error("请先选择并校验 UF2 和同名 .json 清单");
+  if (!image) throw Error("请先选择并校验 UF2 固件");
   if (device.transport)
     throw Error("请进入 BOOTSEL 并等待设备断开后再选择启动盘");
+  if (expectedUpdate && expectedUpdate.kind !== image.details.targetKind)
+    throw Error("所选固件与进入 BOOTSEL 的硬件不符，禁止跨硬件刷写");
   const result = await dialog.showOpenDialog(win, {
     title: "选择 RP2040 BOOTSEL 启动盘根目录",
     properties: ["openDirectory"],
@@ -351,12 +390,17 @@ handle("install-firmware", async () => {
     defaultId: 0,
     cancelId: 0,
     title: "确认更新",
-    message: `将 ${image.details.version} 写入 ${root}`,
+    message: `将 ${image.details.version}（${KIND_NAMES[image.details.targetKind]}）写入 ${root}`,
     detail:
+      (expectedUpdate
+        ? ""
+        : "未从已连接设备进入 BOOTSEL：请确认这块板就是 " +
+          (image.details.targetKind === 1 ? "Curva 主控" : "Prime Zero Keys") +
+          "，固件类型必须与硬件一致。\n") +
       "启动盘本身不提供应用序列号。请仅连接要升级的这一块 RP2040-Zero；写入会替换它的现有固件。",
   });
   if (confirm.response !== 1) return false;
-  await fs.writeFile(path.join(root, "CURVA.UF2"), image.bytes);
+  await fs.writeFile(path.join(root, "ARCDECK.UF2"), image.bytes);
   return {
     copied: true,
     message:
@@ -366,9 +410,12 @@ handle("install-firmware", async () => {
 handle("enter-boot", async () => {
   if (!image) throw Error("请先校验固件");
   if (device.sim || !device.info) throw Error("请连接真实设备");
+  if (UF2_KIND[device.backend] !== image.details.targetKind)
+    throw Error("所选固件与当前硬件不符，禁止跨硬件刷写");
   expectedUpdate = {
     serial: device.info.serial,
     version: image.details.version,
+    kind: image.details.targetKind,
   };
   await device.action("bootsel");
   return true;

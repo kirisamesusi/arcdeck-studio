@@ -95,7 +95,7 @@ public static class Planner {
         }
         plan.management=Number(manager.port)>=30 && inv.ports.Count(p=>p.port==manager.port)==1 ? manager.port : allocate();
         foreach(var pair in new[]{Tuple.Create(manager,plan.management,"management","管理"),Tuple.Create(game,plan.touch,"touch","触摸"),Tuple.Create(light,plan.lighting,"lighting","灯光")}) {
-            var friendly="Curva "+r.role+"P "+pair.Item4+" ("+pair.Item2+")";
+            var friendly="ArcDeck "+r.role+"P "+pair.Item4+" ("+pair.Item2+")";
             if(pair.Item1.port!=pair.Item2 || pair.Item1.friendly!=friendly)
                 plan.changes.Add(new Change {id=pair.Item1.id,from=pair.Item1.port,to=pair.Item2,label=pair.Item1.label,kind=pair.Item3,friendly=friendly});
         }
@@ -288,7 +288,7 @@ public static class Program {
                 } catch(Win32Exception e){if(e.NativeErrorCode==1223)throw new Exception("已取消管理员授权，端口未修改");throw;}
             }
             if(!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))throw new Exception("修改 COM 口需要 Windows 管理员权限");
-            using(var mutex=new Mutex(false,@"Global\CurvaStudioComAdapt")) {
+            using(var mutex=new Mutex(false,@"Global\ArcDeckStudioComAdapt")) {
                 if(!mutex.WaitOne(5000))throw new Exception("另一个 COM 适配任务正在运行");
                 try {
                     var request=json.Deserialize<Request>(Encoding.UTF8.GetString(bytes));

@@ -18,15 +18,15 @@ const paths = await packager({
   asar: { unpack: "**/*.node" },
   ignore: [/^\/package\.mjs$/, /^\/native$/],
   win32metadata: {
-    CompanyName: "Curva DIY",
+    CompanyName: "ArcDeck DIY",
     FileDescription: "ArcDeck Studio",
     ProductName: "ArcDeck Studio",
   },
 });
 for (const dir of paths) {
   await fs.copyFile(
-    "native/bin/CurvaComHelper.exe",
-    path.join(dir, "resources/CurvaComHelper.exe"),
+    "native/bin/ArcDeckPortHelper.exe",
+    path.join(dir, "resources/ArcDeckPortHelper.exe"),
   );
   await fs.copyFile(
     "native/bin/ArcDeckDiscover.exe",

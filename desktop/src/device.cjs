@@ -11,6 +11,14 @@ const {
 const { Simulator } = require("./simulator.cjs");
 const { psocOnline } = require("./discovery.cjs");
 const { encodeLighting, decodeLighting } = require("./lighting-wire.cjs");
+const { declaresPrimeKeys } = require("./capabilities.js");
+// Firmware identities accepted on the management CDC. alpha.4 builds report
+// the legacy product string for both variants; M1 builds report ArcDeck names.
+const PRODUCTS = new Set([
+  "Curva RP2040-Zero",
+  "ArcDeck Curva Zero",
+  "ArcDeck Prime Zero Keys",
+]);
 const errors = [
   "",
   "不支持的命令",
@@ -134,7 +142,7 @@ class Device extends EventEmitter {
     try {
       this.info = JSON.parse((await this.request(1)).toString());
       if (
-        this.info.product !== "Curva RP2040-Zero" ||
+        !PRODUCTS.has(this.info.product) ||
         this.info.protocol !== 1 ||
         this.info.schema !== 1
       )
@@ -145,10 +153,12 @@ class Device extends EventEmitter {
           board.role !== this.info.bootRole)
       )
         throw Error("RP2040 管理序列号或角色与 USB 身份不一致，请刷新后重试");
+      // This host cannot open PRIME HID, so a Prime-Keys board is always
+      // "prime-keys-only" here; the WebView2 host reports prime-combo.
       this.backend =
-        board?.backend === "prime" || this.info.touchBackend === "prime"
-          ? "prime"
-          : "psoc";
+        board?.backend === "prime" || declaresPrimeKeys(this.info)
+          ? "prime-keys-only"
+          : "curva";
       const config = decodeConfig(await this.request(3));
       await this.request(9, [1]);
       this.keepalive = setInterval(
@@ -230,10 +240,10 @@ class Device extends EventEmitter {
   }
   async action(name, arg) {
     if (
-      this.backend === "prime" &&
-      (name === "calibrate" || name === "psoc-link-apply")
+      this.backend !== "curva" &&
+      ["calibrate", "psoc-link-read", "psoc-link-apply"].includes(name)
     )
-      throw Error("Prime Zero 的触摸由原厂板管理，不能在这里修改");
+      throw Error("Prime Keys 没有 PSoC 触摸链路，不能执行此操作");
     switch (name) {
       case "maintenance":
         await this.request(10, [arg ? 1 : 0]);
@@ -243,14 +253,14 @@ class Device extends EventEmitter {
       case "apply": {
         const bytes = encodeConfig(arg);
         return this.edit(async () => {
-          if (this.backend === "prime") {
+          if (this.backend !== "curva") {
             const current = await this.request(3);
             if (
               !bytes.subarray(0, 102).equals(current.subarray(0, 102)) ||
               bytes[120] !== current[120]
             )
               throw Error(
-                "Prime Zero 不支持在这里修改触摸阈值、映射或数据格式",
+                "Prime Keys 不支持在这里修改触摸阈值、映射或数据格式",
               );
           }
           await this.request(4, bytes);
@@ -337,4 +347,4 @@ class Device extends EventEmitter {
     }
   }
 }
-module.exports = { Device };
+module.exports = { Device, PRODUCTS };
