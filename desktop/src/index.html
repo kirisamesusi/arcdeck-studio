@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>ArcDeck Studio</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body data-page="overview">
+    <header class="app-header">
+      <div class="brand">
+        <span class="brandmark">A</span>
+        <div>ArcDeck Studio<span>触摸与按键控制台</span></div>
+      </div>
+      <nav aria-label="主导航">
+        <button data-page="overview" class="selected" aria-current="page">
+          设备概览
+        </button>
+        <button data-page="config">参数与映射</button>
+        <button data-page="settings">设置</button>
+        <button data-page="update">固件与更新</button>
+      </nav>
+      <div class="header-actions">
+        <button id="open-diagnostics" class="text-button">高级诊断 ↗</button
+        ><span class="tag">ALPHA 12</span>
+      </div>
+      <div class="connection-panel">
+        <span id="connection">未连接</span>
+        <select id="ports" aria-label="管理接口">
+          <option value="">选择管理接口</option>
+        </select>
+        <button id="connect" class="primary">连接</button>
+        <button id="disconnect" hidden>断开</button>
+        <button
+          id="refresh"
+          title="刷新设备"
+          aria-label="刷新设备"
+          class="icon-button"
+        >
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M20 12a8 8 0 1 1-2.3-5.7 M20 4v5h-5" />
+          </svg>
+        </button>
+        <button
+          id="toggle-maximize"
+          class="icon-button"
+          title="最大化窗口"
+          aria-label="最大化窗口"
+          aria-pressed="false"
+        >
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            aria-hidden="true"
+          >
+            <rect x="4" y="4" width="16" height="16" rx="2" />
+          </svg>
+        </button>
+      </div>
+    </header>
+    <main class="content">
+      <div class="page-heading">
+        <div class="page-identity">
+          <span id="page-title" class="page-badge">设备概览</span>
+          <h1>
+            <span id="deck-model">ArcDeck</span>
+            <span class="pill">RP2040</span>
+          </h1>
+          <p id="device-detail">连接设备。</p>
+          <p id="deck-status" class="hint" role="status">正在识别设备…</p>
+        </div>
+      </div>
+      <section id="page-overview" class="page active">
+        <div class="overview-layout">
+          <article class="card touch-card">
+            <div class="touch-toolbar">
+              <div>
+                <h2>触摸</h2>
+                <p>
+                  单选区块，直接修改灵敏度（1～999）。回车或稍停生效；批量修改在“参数与映射”。
+                </p>
+              </div>
+              <div class="row selection-actions">
+                <span id="selection-label">未选择分区</span
+                ><button id="clear-selection">取消选择</button
+                ><button id="calibrate" class="edit" disabled>
+                  全局触摸校准
+                </button>
+              </div>
+            </div>
+            <div class="touch-stage">
+              <svg
+                id="topology"
+                viewBox="0 0 900 900"
+                aria-label="34 路游戏触摸分区"
+              ></svg>
+            </div>
+            <div class="legend">
+              <span><i class="legend-selected"></i>选中</span
+              ><span><i class="legend-on"></i>触摸触发</span
+              ><span><i class="legend-button"></i>按键按下</span
+              ><span>虚线：已识别按键 · 区域下方：灵敏度 · 上方：实时强度</span>
+            </div>
+          </article>
+          <aside class="overview-side">
+            <article class="card device-state-card">
+              <h2>设备状态</h2>
+              <div class="status-card">
+                <span class="caption">触摸</span
+                ><strong id="stat-link">已断开</strong><small>34 个分区</small>
+              </div>
+              <div class="status-card input-count">
+                <span class="caption">按键 / 功能键</span
+                ><strong id="stat-inputs">待识别</strong
+                ><small id="presence-hint">连接后识别</small>
+              </div>
+            </article>
+            <article class="card function-card">
+              <div class="card-heading">
+                <h2>功能键</h2>
+                <small>点击键名，可监听键盘修改</small>
+              </div>
+              <div id="function-keys" class="function-keys"></div>
+            </article>
+          </aside>
+        </div>
+      </section>
+      <section id="page-config" class="page">
+        <article class="card">
+          <div class="card-heading">
+            <div>
+              <h2>参数与映射</h2>
+              <p id="config-status">读取设备参数后可编辑。</p>
+            </div>
+            <div class="row">
+              <button id="read-config" disabled>从设备读取</button
+              ><button id="apply-config" class="primary edit" disabled>
+                应用参数</button
+              ><button id="save-config" class="edit" disabled>
+                保存到设备
+              </button>
+            </div>
+          </div>
+          <div class="config-general">
+            <label
+              >玩家角色<select id="role" class="edit" disabled>
+                <option value="1">1P</option>
+                <option value="2">2P</option></select
+              ><small>保存后重启生效</small></label
+            >
+            <div class="hint">
+              输入已有的物理通道时，自动交换两个分区的映射。<br />灵敏度
+              1～999；数值越小越灵敏。
+            </div>
+          </div>
+          <div class="row batch">
+            <span id="table-selection-count">已选 0 个分区</span
+            ><button id="select-all">全选</button
+            ><button id="table-clear">取消选择</button
+            ><label
+              >灵敏度
+              <input
+                id="batch-threshold"
+                type="number"
+                min="1"
+                max="999"
+                step="1"
+                value="122" /></label
+            ><button id="batch-selected" class="edit" disabled>应用选中</button
+            ><button id="batch-all" class="edit" disabled>
+              应用到所有分区
+            </button>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>选择</th>
+                  <th>逻辑分区</th>
+                  <th>物理通道</th>
+                  <th>灵敏度</th>
+                  <th>实时强度</th>
+                </tr>
+              </thead>
+              <tbody id="threshold-table"></tbody>
+            </table>
+          </div>
+          <details class="advanced">
+            <summary>配置文件</summary>
+            <div class="row">
+              <button id="import-config">导入 INI / JSON</button>
+              <select id="config-format" aria-label="导出格式">
+                <option value="ini">新版 INI（完整配置）</option>
+                <option value="legacy-ini">旧版 INI（灵敏度与映射）</option>
+                <option value="json">JSON（完整配置）</option>
+              </select>
+              <button id="export-config" disabled>导出配置</button>
+            </div>
+            <p class="hint">
+              旧版 INI 导入灵敏度和映射；新版 INI
+              可完整备份设备参数。旧版延迟仅随文件保留。
+            </p>
+          </details>
+        </article>
+      </section>
+      <section id="page-settings" class="page">
+        <article class="card settings-card">
+          <h2>ArcDeck IO 游戏绑定</h2>
+          <p class="hint">
+            先在顶部选 RP2040，再选触摸来源。只有确认属于同一套装时才绑定
+            PRIME；保存后重启游戏。普通扫描不会打开 PRIME 串口。
+          </p>
+          <div class="row">
+            <select id="deck-binding" aria-label="游戏触摸来源">
+              <option value="auto">恢复自动识别</option>
+              <option value="psoc">固定此 RP2040（不绑定 PRIME）</option>
+            </select>
+            <button id="bind-board" disabled>保存游戏绑定</button>
+          </div>
+          <p id="binding-status" class="hint"></p>
+        </article>
+        <article class="card settings-card com-card">
+          <div class="card-heading">
+            <div>
+              <h2>一键适配舞萌 <span class="latin">COM</span> 口</h2>
+              <p>显示当前设备的端口；应用前可确认全部改动。</p>
+            </div>
+            <span id="com-role" class="pill">待连接</span>
+          </div>
+          <div class="com-targets">
+            <div><span>触摸</span><strong id="com-touch">—</strong></div>
+            <div><span>灯光</span><strong id="com-lighting">—</strong></div>
+            <div><span>管理</span><strong id="com-management">—</strong></div>
+          </div>
+          <p>
+            1P：触摸 COM3、灯光 COM21；2P：触摸 COM4、灯光 COM22。管理接口使用
+            COM30 以上的空闲编号。
+          </p>
+          <p class="hint">
+            占用目标编号的其他设备将移到 COM30
+            以上，包括未连接设备保留的编号。请先关闭游戏和串口工具；应用时需要
+            Windows 管理员授权。
+          </p>
+          <div class="row">
+            <button id="adapt-com" class="primary" disabled>应用适配</button
+            ><small>只调整 Windows 端口，无需重新刷固件。</small>
+          </div>
+          <p id="com-progress" role="status" aria-live="polite">
+            连接设备后可应用。
+          </p>
+          <p id="com-restart" hidden>适配后建议手动重启电脑，再打开游戏。</p>
+          <details id="com-details" hidden>
+            <summary>端口调整记录</summary>
+            <pre id="com-log"></pre>
+          </details>
+        </article>
+
+        <article class="card settings-card lighting-card">
+          <div class="card-heading">
+            <div class="settings-title">
+              <span class="settings-icon light-icon" aria-hidden="true"
+                ><svg viewBox="0 0 24 24">
+                  <path
+                    d="M9 18h6m-5 3h4M8 14a6 6 0 1 1 8 0c-1 .8-1 1.5-1 2H9c0-.5 0-1.2-1-2ZM12 1v1M3 5l1 1m16-1-1 1M1 11h2m18 0h2"
+                  /></svg
+              ></span>
+              <div>
+                <h2>灯光</h2>
+                <p>游戏灯控优先；检测与待机共用颜色和亮度。</p>
+              </div>
+            </div>
+            <span id="lighting-support" class="pill">未连接</span>
+          </div>
+          <div class="lighting-layout">
+            <section
+              class="setting-panel light-common"
+              aria-labelledby="light-common-title"
+            >
+              <h3 id="light-common-title" class="setting-panel-title">
+                <span class="setting-dot"></span>颜色与亮度
+              </h3>
+              <div class="setting-field">
+                <label for="open-color">检测与待机颜色</label
+                ><input id="light-color" type="hidden" value="#579bff" /><button
+                  id="open-color"
+                  class="color-trigger"
+                  aria-label="选择检测与待机颜色"
+                >
+                  <span id="light-swatch"></span
+                  ><span id="light-color-text">#579BFF</span>
+                  <svg
+                    class="control-chevron"
+                    viewBox="0 0 16 16"
+                    aria-hidden="true"
+                  >
+                    <path d="m6 3 5 5-5 5" />
+                  </svg>
+                </button>
+              </div>
+              <div class="setting-field brightness-field">
+                <div class="field-label">
+                  <label for="light-brightness">亮度</label
+                  ><output id="brightness-value" for="light-brightness"
+                    >8%</output
+                  >
+                </div>
+                <input
+                  id="light-brightness"
+                  type="range"
+                  min="1"
+                  max="20"
+                  value="8"
+                />
+              </div>
+              <label class="setting-check detection-check"
+                ><input id="light-on-connect" type="checkbox" checked /><span
+                  ><strong>连接检测</strong
+                  ><small>连接上位机时，启用低亮单色检测</small></span
+                ></label
+              >
+            </section>
+            <section
+              class="setting-panel light-idle"
+              aria-labelledby="light-idle-title"
+            >
+              <h3 id="light-idle-title" class="setting-panel-title">
+                <span class="setting-dot"></span>空闲策略
+              </h3>
+              <label class="setting-check idle-check"
+                ><input id="light-keep-on" type="checkbox" /><span
+                  ><strong>没有控制信号时不休眠</strong
+                  ><small>空闲时播放下方选定的灯效</small></span
+                ></label
+              >
+              <div
+                id="idle-effect-tabs"
+                class="effect-tabs"
+                role="group"
+                aria-label="待机灯效"
+              >
+                <button data-effect="solid" aria-pressed="false">
+                  <span
+                    class="effect-symbol solid-symbol"
+                    aria-hidden="true"
+                  ></span
+                  >单色
+                </button>
+                <button data-effect="breathe" aria-pressed="false">
+                  <svg
+                    class="effect-symbol"
+                    viewBox="0 0 20 20"
+                    aria-hidden="true"
+                  >
+                    <path d="M2 11c4-11 5-11 8 0s4 8 8-2" /></svg
+                  >呼吸
+                </button>
+                <button data-effect="gradient" aria-pressed="false">
+                  <span
+                    class="effect-symbol gradient-symbol"
+                    aria-hidden="true"
+                  ></span
+                  >渐变
+                </button>
+              </div>
+              <div id="sleep-setting" class="setting-field sleep-field">
+                <label for="light-timeout">关闭游戏后休眠</label
+                ><span class="select-shell"
+                  ><select id="light-timeout">
+                    <option value="1">1 分钟</option>
+                    <option value="3">3 分钟</option>
+                    <option value="5">5 分钟</option>
+                    <option value="10">10 分钟</option>
+                    <option value="30">30 分钟</option>
+                  </select></span
+                >
+              </div>
+            </section>
+          </div>
+          <div class="lighting-status">
+            <p id="idle-effect-note" class="hint">
+              未启用待机灯效；关闭游戏后按所选时间休眠。
+            </p>
+            <p id="lighting-note" class="hint">连接设备后读取灯光能力。</p>
+          </div>
+        </article>
+        <article class="card settings-card advanced-card">
+          <details id="advanced-settings">
+            <summary>
+              <span class="settings-title"
+                ><span class="settings-icon advanced-icon" aria-hidden="true"
+                  ><svg viewBox="0 0 24 24">
+                    <path
+                      d="M4 7h5m4 0h7M4 17h9m4 0h3M9 4v6m4 4v6m0-13h0m4 7v6"
+                    /></svg></span
+                ><span
+                  ><span class="advanced-title">高级设置</span
+                  ><small>按键识别与触摸数据格式</small></span
+                ></span
+              >
+              <span class="advanced-toggle"
+                ><span class="when-closed">展开</span
+                ><span class="when-open">收起</span
+                ><svg
+                  class="control-chevron"
+                  viewBox="0 0 16 16"
+                  aria-hidden="true"
+                >
+                  <path d="m3 6 5 5 5-5" /></svg
+              ></span>
+            </summary>
+            <section class="advanced-section" aria-labelledby="presence-title">
+              <div class="setting-section-heading">
+                <h3 id="presence-title">按键识别</h3>
+                <span class="setting-tag">软件设置</span>
+              </div>
+              <div class="settings-grid">
+                <div class="setting-field">
+                  <label for="presence-mode">识别方式</label
+                  ><span class="select-shell"
+                    ><select id="presence-mode">
+                      <option value="auto">自动识别</option>
+                      <option value="manual">手动指定已连接输入</option>
+                    </select></span
+                  >
+                </div>
+                <p id="presence-detail" class="hint">
+                  优先使用设备报告的连接信息；没有报告时，首次按下后识别。
+                </p>
+              </div>
+              <div id="presence-inputs" class="presence-inputs" hidden></div>
+            </section>
+            <section class="advanced-section" aria-labelledby="psoc-title">
+              <div class="setting-section-heading">
+                <h3 id="psoc-title">触摸数据格式</h3>
+                <span class="setting-tag device-setting-tag">设备参数</span>
+              </div>
+              <div class="settings-grid">
+                <div class="setting-field">
+                  <label for="psoc-format">PSoC 数据格式</label
+                  ><span class="select-shell"
+                    ><select id="psoc-format" class="edit" disabled>
+                      <option value="0">旧格式</option>
+                      <option value="1">新格式（带校验）</option>
+                    </select></span
+                  >
+                </div>
+                <p class="hint">
+                  这是触摸板发送数据的格式，不影响灵敏度标度。现有面板保持当前值即可，通常无需修改。
+                </p>
+              </div>
+            </section>
+            <section id="psoc-link-controls" class="advanced-section" hidden>
+              <div class="setting-section-heading">
+                <h3>触摸接收</h3>
+                <span class="setting-tag device-setting-tag">设备参数</span>
+              </div>
+              <p id="firmware-capabilities" class="hint"></p>
+              <div class="settings-grid">
+                <div class="setting-field">
+                  <label for="psoc-baud">接收速率</label>
+                  <span class="select-shell"
+                    ><select id="psoc-baud" class="edit" disabled>
+                      <option value="230400">230400（现有链路）</option>
+                      <option value="222222">222222（新版参考值）</option>
+                    </select></span
+                  >
+                  <button id="apply-psoc-baud" class="edit" disabled>
+                    应用并保存速率
+                  </button>
+                </div>
+                <p class="hint">
+                  用于匹配触摸板发送速率。正常采集时保持当前值；切换后检查有效采样和接收异常。
+                </p>
+              </div>
+            </section>
+          </details>
+        </article>
+        <button id="save-preferences" class="primary">保存软件设置</button>
+        <p class="hint">软件偏好保存在此电脑；设备参数使用“保存到设备”。</p>
+      </section>
+      <section id="page-wave" class="page">
+        <div class="card-heading">
+          <h2>高级诊断</h2>
+          <button id="close-diagnostics">返回概览</button>
+        </div>
+        <div class="diagnostic-stats">
+          <article class="card">
+            <span>有效采样帧</span><strong id="stat-frames">—</strong>
+          </article>
+          <article class="card">
+            <span>接收异常 / 丢字节</span><strong id="stat-errors">—</strong>
+          </article>
+        </div>
+        <article class="card">
+          <div class="card-heading">
+            <h2>原始信号</h2>
+            <div class="row">
+              <select id="wave-channel" aria-label="波形通道"></select
+              ><button id="pause-wave">暂停</button
+              ><button id="clear-wave">清空</button
+              ><button id="export-csv">导出 CSV</button>
+            </div>
+          </div>
+          <canvas id="waveform" width="1000" height="360"></canvas>
+          <p id="capture-count">0 / 3000 帧</p>
+        </article>
+        <article class="card"><pre id="diagnostics">等待连接</pre></article>
+      </section>
+      <section id="page-update" class="page">
+        <article class="card update-card">
+          <div class="card-heading update-heading">
+            <div class="update-title">
+              <span class="update-icon" aria-hidden="true">↥</span>
+              <h2>固件更新</h2>
+            </div>
+            <span class="device-tag">Curva RP2040-Zero · 2 MB Flash</span>
+          </div>
+          <div class="version-line">
+            <div>
+              <span>当前固件</span><strong id="current-version">未连接</strong>
+            </div>
+            <span class="version-arrow" aria-hidden="true">→</span>
+            <div>
+              <span>待写入版本</span
+              ><strong id="target-version">尚未选择</strong>
+            </div>
+          </div>
+          <p>选择 UF2 与同名校验清单，进入 BOOTSEL 后选择启动盘写入。</p>
+          <ol class="firmware-steps">
+            <li id="update-step-1" class="is-current">
+              <span class="step-number">1</span
+              ><span class="step-title">选择 UF2 与同名校验清单</span
+              ><button id="choose-firmware" class="primary">
+                选择并校验固件
+              </button>
+            </li>
+            <li id="update-step-2">
+              <span class="step-number">2</span
+              ><span class="step-title">进入 BOOTSEL</span
+              ><button id="enter-boot" class="edit" disabled>
+                进入 BOOTSEL
+              </button>
+            </li>
+            <li id="update-step-3">
+              <span class="step-number">3</span
+              ><span class="step-title">选择启动盘并写入</span
+              ><button id="install-firmware" disabled>选择启动盘并写入</button>
+            </li>
+          </ol>
+          <pre id="firmware-detail" hidden></pre>
+        </article>
+      </section>
+      <footer>
+        ArcDeck Studio <span>0.1.0-alpha.12</span
+        ><span id="footer-message">等待连接</span>
+      </footer>
+    </main>
+    <div id="toast" role="status" hidden></div>
+    <script src="topology.js"></script>
+
+    <dialog
+      id="com-confirm"
+      class="studio-dialog"
+      aria-labelledby="com-confirm-title"
+    >
+      <div class="card-heading">
+        <div>
+          <span class="page-badge">确认端口调整</span>
+          <h2 id="com-confirm-title">
+            适配舞萌 <span class="latin">COM</span> 口
+          </h2>
+        </div>
+        <span id="com-confirm-role" class="pill">1P</span>
+      </div>
+      <p>请确认当前角色与编号变化。确认后由 Windows 请求管理员权限。</p>
+      <div id="com-confirm-rows" class="com-change-list"></div>
+      <h3>需要腾出的占用端口</h3>
+      <pre id="com-confirm-conflicts" class="conflict-list"></pre>
+      <p class="hint">
+        执行前会再次检查；改号后建议手动重启电脑。取消不会更改端口。
+      </p>
+      <div class="dialog-actions">
+        <button id="com-confirm-cancel" autofocus>取消</button
+        ><button id="com-confirm-apply" class="primary">确认应用</button>
+      </div>
+    </dialog>
+    <dialog
+      id="color-picker"
+      class="studio-dialog color-dialog"
+      aria-labelledby="color-title"
+    >
+      <div class="card-heading">
+        <h2 id="color-title">选择颜色</h2>
+        <span id="color-preview" aria-label="颜色预览"></span>
+      </div>
+      <div class="palette-area">
+        <div
+          id="color-plane"
+          class="color-plane"
+          tabindex="0"
+          role="group"
+          aria-label="调色盘：左右调整饱和度，上下调整明度"
+          aria-describedby="palette-hint"
+        >
+          <span id="color-cursor" aria-hidden="true"></span>
+        </div>
+        <div class="hue-label">
+          <label for="color-hue">色相</label
+          ><span id="color-hue-preview" aria-hidden="true"></span>
+        </div>
+        <input
+          id="color-hue"
+          type="range"
+          min="0"
+          max="360"
+          step="0.1"
+          aria-label="色相"
+        />
+        <p id="palette-hint" class="hint">拖动调色盘选色，色相条切换色系。</p>
+      </div>
+      <div id="color-presets" class="color-presets"></div>
+      <details class="color-details">
+        <summary>RGB 精细调整</summary>
+        <div class="color-channels">
+          <label>R<input id="color-r" type="range" min="0" max="255" /></label
+          ><label>G<input id="color-g" type="range" min="0" max="255" /></label
+          ><label>B<input id="color-b" type="range" min="0" max="255" /></label>
+        </div>
+      </details>
+      <label class="hex-label"
+        >HEX<input id="color-hex" type="text" maxlength="7" spellcheck="false"
+      /></label>
+      <p id="color-error" class="hint" role="status"></p>
+      <div class="dialog-actions">
+        <button id="color-cancel">取消</button
+        ><button id="color-confirm" class="primary">使用颜色</button>
+      </div>
+    </dialog>
+    <script src="ui-model.js"></script>
+    <script src="color-model.js"></script>
+    <script src="renderer.js"></script>
+  </body>
+</html>

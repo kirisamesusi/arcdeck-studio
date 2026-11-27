@@ -1,0 +1,8 @@
+{
+  "target": "curva-rp2040-zero-v1",
+  "family": "0xe48bff56",
+  "flashSize": 2097152,
+  "schema": 1,
+  "version": "0.1.0-alpha.4",
+  "sha256": "92aab873cbe0660c9e5a22f4804ed11de15a68784aefde737f14608f10ff2ddb"
+}

@@ -1,0 +1,150 @@
+{
+  "date": "2026-10-26",
+  "purpose": "Immutable handoff snapshot; later versions should create a new snapshot.",
+  "project_root_at_capture": "C:\\Users\\admin\\Documents\\Codex\\2026-10-26\\new-chat\\outputs\\Curva-RP2040",
+  "work_root_at_capture": "C:\\Users\\admin\\Documents\\Codex\\2026-10-26\\new-chat\\work",
+  "versions": {
+    "desktop": "0.1.0-alpha.10",
+    "firmware": "0.1.0-alpha.3",
+    "managementProtocol": 1,
+    "configSchema": 1,
+    "lightingPolicy": 1
+  },
+  "artifacts": [
+    {
+      "path": "release/CurvaStudio-0.1.0-alpha.10-windows-x64.zip",
+      "bytes": 169591813,
+      "sha256": "a260525143a2395e3029a1b97017ba1541f28956057f70e5ade6d5a9dd313e91"
+    },
+    {
+      "path": "release/CurvaRP2040-0.1.0-alpha.10-source.zip",
+      "bytes": 10664580,
+      "sha256": "a302118033e632c0bb64d2596c9657908bd8748b4fdbc088bb6531866b22de14"
+    },
+    {
+      "path": "release/Curva-RP2040-Zero-0.1.0-alpha.3-firmware.zip",
+      "bytes": 42886,
+      "sha256": "4bafba12b4e2a543997289f021fd17540bb695021af177a6f03df8875f90be32"
+    },
+    {
+      "path": "release/firmware/curva-rp2040-zero-v0.1.0-alpha.3.uf2",
+      "bytes": 93696,
+      "sha256": "942f1ca20544e099f60927f1fcce9186060866b7d82a04a324c64651a617f50a"
+    },
+    {
+      "path": "release/firmware/curva-rp2040-zero-v0.1.0-alpha.3.uf2.json",
+      "bytes": 222,
+      "sha256": "014271ef729d7c63c2a2aa6dd1979f90ae57f27fe9a0a56fbf6a826386b71e88"
+    }
+  ],
+  "critical_source_sha256": {
+    "firmware/CMakeLists.txt": "e6cb24822255537ea7aed7735960d0482a93832c64ae9680cd3138bdfa5f755c",
+    "firmware/src/main.c": "d9a2b3e75334a0993f653729fb695e7c6cad954e531134e13ce36cc1b47cc3ac",
+    "firmware/src/core.c": "ec36f1b299b51c400071e000be9a0a3357ca1874ec8c8df72d378b964cf9a721",
+    "firmware/src/core.h": "b0748df54cad1f6de3207f0d21578ccd079f91db1d78bc5125054197b6002cb4",
+    "firmware/src/lighting.c": "d632bc63121337c245529a102ddb248346db4ea6e0be12e899621ae30c98a849",
+    "firmware/src/status_led.c": "bac5927e9dddd7f9f9883b437837d168a3daceb4bc7c51ffe9be8d6777e8e224",
+    "firmware/src/usb_descriptors.c": "829d11e906d8da97f87ab8cc1090b7e8cc9c80e88bebe44b87abb0ff69e66f7e",
+    "firmware/src/ws2812.pio": "d055f13be18a23a11d65af9d4b4ca95812e9081e90b913ac2f05bce87c88bbbd",
+    "desktop/package.json": "059807154bab3d3a45543a51098ecd0cce57463bcfa527c6af4da7ebf48d5fcf",
+    "desktop/package-lock.json": "d5f259c342bc47223056546d3790222d4a53cdd6fee6c0dd8ef8ffbe01e0923b",
+    "desktop/src/main.cjs": "74885f813200a45efd0a0ba061bd495936c70848850c027691b4bda1e873dd4d",
+    "desktop/src/device.cjs": "8ba977b1e130cfb15e5e30e9dda49b2dd8d89f939293cf1094d83571ed88bd3f",
+    "desktop/src/protocol.cjs": "dd0f79223d1bdf22ae284af01f8d2ce71ccf4a180d6d95cd9f330f53067d919c",
+    "desktop/src/ui-model.js": "2a1822a31450c3830fb2f2a6195dd03d0d46405c71f3aa77faf3b28242d14929",
+    "desktop/src/topology.js": "168e4804450632ba8a24476cedfa7e352612c11b9194c2d32bdca9426a0c44cb",
+    "desktop/src/renderer.js": "84822b3351d19aaaf13a4f4df22e30b5f91891eca0ce2864b1dc7b9f384948c4",
+    "desktop/src/index.html": "1cfca8588e67787e2124ab506df065af698085b31075f98d40b0c76a21431433",
+    "desktop/src/style.css": "a7b8e4086f5eb3d4c793abc45c9b6f0f7d1b71027a78406ebe9702fd4663cc26",
+    "desktop/src/color-model.js": "31da2121130c235e467731bed2bc5789646856d9978463db500f40d6fbf73d23",
+    "desktop/src/display-layout.cjs": "8884afb60c5b161be37055f4ae7beccf7574bab50d3150d5988e411413637e5d",
+    "desktop/src/com-ports.cjs": "0efb161ef644bd8e28d3e712075d0096df1189f60a779caf1b738b0d8ddede1c",
+    "desktop/native/CurvaComHelper.cs": "2ef0860c56bfa406340048cf5dadf85bdd683ff6f1a3d7d33a26eec0358f7512",
+    "desktop/src/config-file.cjs": "14edfd84f6b9063b2798a7cb82398e25f672c7d7c93e0efd87f002276907a440",
+    "desktop/src/lighting-wire.cjs": "112ee9950dfefe53e3c975ee55b9e439aca1279da1168dba8e29322930babd0e",
+    "desktop/src/uf2.cjs": "68212e356010f6a01a327fb0607f03d76ea90416a38f8f934fd5ed995f8b43a3",
+    "scripts/package-artifacts.py": "ca88791839f175238646ca79a94881ab4626252a7746d8ee6d1133f61f76aa87",
+    "README.md": "5d4f722d5f32bc7e97cd7ac0703148c5b697d0a2c2996d0f9faa769f4d69ab24"
+  },
+  "local_tools": {
+    "node": {
+      "path": "C:/Program Files/nodejs/node.exe",
+      "exists": true
+    },
+    "python": {
+      "path": "C:/Users/admin/AppData/Local/Programs/Python/Python312/python.exe",
+      "exists": true
+    },
+    "cmake": {
+      "path": "C:\\Users\\admin\\Documents\\Codex\\2026-10-26\\new-chat\\work\\build-python\\cmake\\data\\bin\\cmake.exe",
+      "exists": true
+    },
+    "ninja": {
+      "path": "C:\\Users\\admin\\Documents\\Codex\\2026-10-26\\new-chat\\work\\build-python\\bin\\ninja.exe",
+      "exists": true
+    },
+    "arm_gcc": {
+      "path": "C:\\Users\\admin\\Documents\\Codex\\2026-10-26\\new-chat\\work\\toolchain\\xpack-arm-none-eabi-gcc-15.2.1-1.1\\bin\\arm-none-eabi-gcc.exe",
+      "exists": true
+    },
+    "zig": {
+      "path": "C:\\Users\\admin\\Documents\\Codex\\2026-10-26\\new-chat\\work\\zig\\zig-x86_64-windows-0.15.2\\zig.exe",
+      "exists": true
+    },
+    "csharp": {
+      "path": "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe",
+      "exists": true
+    },
+    "pioasm_directory": {
+      "path": "C:\\Users\\admin\\Documents\\Codex\\2026-10-26\\new-chat\\work\\pico-tools\\pioasm",
+      "exists": true
+    },
+    "picotool_directory": {
+      "path": "C:\\Users\\admin\\Documents\\Codex\\2026-10-26\\new-chat\\work\\picotool\\picotool",
+      "exists": true
+    },
+    "pico_sdk": {
+      "path": "C:\\Users\\admin\\Documents\\Codex\\2026-10-26\\new-chat\\work\\pico-sdk",
+      "exists": true
+    },
+    "firmware_build": {
+      "path": "C:\\Users\\admin\\Documents\\Codex\\2026-10-26\\new-chat\\work\\firmware-build",
+      "exists": true
+    }
+  },
+  "references": [
+    {
+      "path": "C:\\Users\\admin\\Downloads\\curva-studio-design.zip",
+      "exists": true,
+      "bytes": 18705,
+      "sha256": "58886163a45f21e993e50b48d6a5540ee158b6ad1840a6a5b2de39c96df72639"
+    },
+    {
+      "path": "C:\\ccurva\\curva.ini",
+      "exists": true,
+      "bytes": 754,
+      "sha256": "b8f6815a80eb44280abdfe20d3ad72e942ce4e15941053393815ccfa431d8843"
+    }
+  ],
+  "validation": {
+    "node_tests": {
+      "passed": 37,
+      "basis": "Existing alpha.10 test result; not a hardware test"
+    },
+    "packaged_ui_smoke": {
+      "passed": true,
+      "evidence": "C:\\Users\\admin\\Documents\\Codex\\2026-10-26\\new-chat\\work\\packaged-smoke-alpha10.log"
+    },
+    "firmware_build": "alpha.3 build passed",
+    "native_c_logic": "core, cross-wire, lighting and status LED passed in existing development records",
+    "usb": "ELF descriptor inspection passed; no assertion of physical USB enumeration",
+    "hardware": "Not verified",
+    "real_com_remapping": "Not executed",
+    "game_integration": "Not verified"
+  },
+  "notes": [
+    "No hardware was flashed or COM ports remapped during handoff documentation.",
+    "The published alpha.10 source ZIP predates handoff docs; the handoff source ZIP includes the new docs and packaging-script changes.",
+    "This record intentionally excludes the hash of itself or of archives containing itself."
+  ]
+}

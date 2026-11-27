@@ -1,0 +1,21 @@
+{
+  "name": "arcdeck-studio",
+  "productName": "ArcDeck Studio",
+  "version": "0.1.0-alpha.12",
+  "private": true,
+  "description": "ArcDeck Studio controller setup and diagnostics",
+  "main": "src/main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test ../tests/*.test.cjs",
+    "package": "node package.mjs"
+  },
+  "dependencies": {
+    "serialport": "13.0.0"
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.0",
+    "electron": "45.0.0",
+    "prettier": "3.9.10"
+  }
+}

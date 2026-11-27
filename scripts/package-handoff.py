@@ -1,0 +1,62 @@
+"""Bundle the one current source release, firmware and maintained handoff docs."""
+import hashlib
+import json
+import re
+import zipfile
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+release = root / 'release'
+version = json.loads((root / 'desktop/package.json').read_text(encoding='utf-8'))['version']
+firmware = re.search(r'#define VERSION "([^"]+)"', (root / 'firmware/src/main.c').read_text(encoding='utf-8')).group(1)
+baseline = json.loads((root / 'docs/BASELINE_CURRENT.json').read_text(encoding='utf-8'))
+assert baseline['versions']['desktop'] == version
+assert baseline['versions']['firmware'] == firmware
+sha = lambda data: hashlib.sha256(data).hexdigest()
+for name, digest in baseline['critical_source_sha256'].items():
+    assert sha((root / name).read_bytes()) == digest, name
+source = release / f'CurvaRP2040-{version}-source.zip'
+fw = release / f'Curva-RP2040-Zero-{firmware}-firmware.zip'
+assert source.is_file() and fw.is_file(), 'Build current source and firmware packages first'
+with zipfile.ZipFile(source) as z:
+    assert z.testzip() is None
+    for name in ['docs/DEVELOPMENT_HANDOFF.md', 'docs/BASELINE_CURRENT.json', 'scripts/package-handoff.py']:
+        assert z.read('Curva-RP2040/' + name) == (root / name).read_bytes(), name
+
+start = f'''# Curva 开发交接包
+
+当前版本：Curva Studio {version} / RP2040 固件 {firmware}。
+
+先阅读 [完整交接文档](docs/DEVELOPMENT_HANDOFF.md) 和 [新窗口启动提示](docs/NEW_WINDOW_PROMPT.md)。
+
+同机开新窗口：复制启动提示，再写本次需求；源码路径见文档，不用覆盖已存在的较新工作目录。
+
+换电脑：解压 `source/{source.name}`，其中 `Curva-RP2040` 为完整源码根目录，包含交接、当前基线、清理记录和参考资料。依赖按文档恢复；不直接修改 EXE。
+
+- `docs/`：当前交接、协议、最新截图、历史文字资料、原设计与旧 INI 参考。
+- `source/`：本次最新源码包，只收录当前 UF2。
+- `firmware/`：最新固件包（UF2、同名清单、升级说明与许可证）。
+- `SHA256SUMS.txt`：本包每个文件的校验和。
+
+本包不捆绑完整 Windows 运行目录、SDK 或 node_modules。PSoC 不变，硬件和游戏未全面验收。历史说明在 docs/history，不能当作当前状态；用户最新要求优先。本包仅包含当前源码与固件版本，本机发布目录可能保留旧文件。
+'''
+entries = {'开始交接.md': start.encode('utf-8'), 'source/' + source.name: source.read_bytes(), 'firmware/' + fw.name: fw.read_bytes()}
+for file in sorted((root / 'docs').rglob('*')):
+    if file.is_file():
+        entries[file.relative_to(root).as_posix()] = file.read_bytes()
+checksums = ''.join(sha(data) + '  ' + name + '\n' for name, data in entries.items())
+archive = release / f"Curva-开发交接包-{baseline['date']}.zip"
+with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+    for name, data in entries.items():
+        z.writestr(name, data)
+    z.writestr('SHA256SUMS.txt', checksums)
+with zipfile.ZipFile(archive) as z:
+    assert z.testzip() is None
+    for name, data in entries.items():
+        assert sha(z.read(name)) == sha(data), name
+checksum = release / 'SHA256SUMS.txt'
+lines = [line for line in checksum.read_text(encoding='utf-8').splitlines() if line.split('  ', 1)[1] != archive.name and (release / line.split('  ', 1)[1]).is_file()]
+lines.append(sha(archive.read_bytes()) + '  ' + archive.name)
+checksum.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+print(archive.name, archive.stat().st_size, sha(archive.read_bytes()))
+print('HANDOFF PASS: current source, docs, firmware and nested checksums')

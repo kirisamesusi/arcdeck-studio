@@ -1,0 +1,81 @@
+const test = require("node:test"),
+  assert = require("node:assert/strict");
+const {
+  encodeLighting,
+  decodeLighting,
+} = require("../desktop/src/lighting-wire.cjs");
+const {
+  preferences,
+  validatePreferences,
+} = require("../desktop/src/ui-model.js");
+const { Device } = require("../desktop/src/device.cjs");
+test("lighting preferences migrate and every effect round-trips without changing shared color", () => {
+  const old = preferences();
+  delete old.lightIdleMode;
+  delete old.lightingConfigured;
+  assert.equal(validatePreferences(old).lightIdleMode, "sleep");
+  for (const mode of ["sleep", "solid", "breathe", "gradient"]) {
+    const p = { ...preferences(), lightIdleMode: mode, lightColor: "#abcdef" };
+    const encoded = encodeLighting(p);
+    const decoded = decodeLighting(
+      Buffer.concat([encoded, Buffer.from([3, 1])]),
+    );
+    assert.equal(decoded.lightColor, p.lightColor);
+    assert.equal(decoded.lightIdleMode, mode);
+    assert.equal(decoded.dirty, true);
+    assert.equal(decoded.state, 3);
+  }
+  assert.throws(() =>
+    encodeLighting({ ...preferences(), lightBrightness: 21 }),
+  );
+  assert.throws(() => decodeLighting(Buffer.alloc(10)));
+});
+test("lighting apply/save uses its own command and leaves unsaved touch settings unsaved", async () => {
+  const device = new Device();
+  try {
+    await device.connect("SIMULATOR");
+    const before = await device.action("read");
+    const edited = structuredClone(before);
+    edited.threshold[0] = 1234;
+    await device.action("apply", edited);
+    const result = await device.action("lighting-apply", {
+      ...preferences(),
+      lightIdleMode: "breathe",
+      lightColor: "#ff0102",
+    });
+    assert.equal(result.saved, true);
+    assert.equal(result.lightIdleMode, "breathe");
+    assert.equal(result.lightColor, "#ff0102");
+    assert.equal(device.transport.saved.threshold[0], before.threshold[0]);
+    assert.equal(device.transport.dirty, true);
+    assert.equal((await device.action("read")).threshold[0], 1234);
+  } finally {
+    await device.disconnect();
+  }
+});
+test("old firmware explicitly reports that lighting policy needs an upgrade", async () => {
+  const device = new Device();
+  device.info = {};
+  assert.deepEqual(await device.action("lighting-read"), { supported: false });
+  assert.deepEqual(await device.action("lighting-apply", preferences()), {
+    supported: false,
+  });
+});
+test("busy games defer only the flash save, and an identical retry still persists the policy", async () => {
+  const device = new Device();
+  try {
+    await device.connect("SIMULATOR");
+    device.transport.refuseMaintenance = true;
+    const p = { ...preferences(), lightIdleMode: "breathe" };
+    const pending = await device.action("lighting-apply", p);
+    assert.equal(pending.saved, false);
+    assert.equal(pending.dirty, true);
+    device.transport.refuseMaintenance = false;
+    const result = await device.action("lighting-apply", p);
+    assert.equal(result.saved, true);
+    assert.equal(result.dirty, false);
+    assert.deepEqual(device.transport.savedLightPolicy, encodeLighting(p));
+  } finally {
+    await device.disconnect();
+  }
+});
