@@ -1,11 +1,18 @@
 {
   "startedAt": "2026-11-27T18:47:17.489Z",
   "pid": 40820,
-  "currentStage": "stage0_contract",
-  "completedStages": [],
-  "stageResults": {},
+  "currentStage": "stage1_firmware",
+  "completedStages": [
+    "stage0_contract"
+  ],
+  "stageResults": {
+    "stage0_contract": {
+      "ok": true,
+      "summary": "已冻结契约 -> .trimind/CONTRACT_FROZEN.md (参与: 4n · Gemini 4 Neon (XHigh 统领), 6.2sol · GPT-6.2 Sol (XHigh), opus · Claude Opus 5.5 (XHigh))"
+    }
+  },
   "notes": [
     "致命错误: spawn ENAMETOOLONG"
   ],
-  "updatedAt": "2026-11-27T19:51:57.751Z"
+  "updatedAt": "2026-11-27T19:56:31.333Z"
 }
