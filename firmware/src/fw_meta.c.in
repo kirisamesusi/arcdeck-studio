@@ -1,0 +1,18 @@
+#include "fw_meta.h"
+#include <stddef.h>
+
+_Static_assert(sizeof(ArcDeckFwMeta) == 64, "ArcDeckFwMeta layout changed");
+_Static_assert(offsetof(ArcDeckFwMeta, meta_crc32) == 60, "Meta CRC offset changed");
+
+const char arcdeck_fw_product[] = "@FW_PRODUCT_NAME@";
+
+__attribute__((used, aligned(4)))
+const ArcDeckFwMeta arcdeck_fw_meta = {
+    .magic = "ARCDECKFWv1",
+    .struct_size = sizeof(ArcDeckFwMeta),
+    .target_kind = @FW_TARGET_KIND@,
+    .cap_flags = @FW_CAP_FLAGS@,
+    .target_id = "@FW_TARGET_ID@",
+    .version = "@FW_VERSION@",
+    .meta_crc32 = @FW_META_CRC32@u,
+};

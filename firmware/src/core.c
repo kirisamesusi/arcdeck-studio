@@ -1,4 +1,5 @@
 #include "core.h"
+#include "board_pins.h"
 #include <math.h>
 #include <string.h>
 static uint16_t rd16(const uint8_t *p) {
@@ -18,6 +19,7 @@ void config_defaults(Config *c) {
                             0x14, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f};
   memcpy(c->key, keys, 14);
   c->role = 1;
+  c->active_high = BOARD_BUTTON_DEFAULT_ACTIVE_HIGH_MASK;
   c->debounce_ms = 2;
 }
 void config_encode(const Config *c, uint8_t p[CONFIG_SIZE]) {

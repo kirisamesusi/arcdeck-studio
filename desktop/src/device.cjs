@@ -47,7 +47,7 @@ class Device extends EventEmitter {
     try {
       if (this.discovery) {
         const result = await this.discovery.inventory();
-        if (!this.sim && this.info?.touchBackend === "prime") {
+        if (!this.sim && declaresPrimeKeys(this.info)) {
           for (const board of result.boards) {
             if (
               board.path !== this.transport?.path ||

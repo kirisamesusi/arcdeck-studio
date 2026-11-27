@@ -7,6 +7,8 @@ void io_input_report(uint8_t out[IO_INPUT_BYTES], uint16_t buttons,
   out[1] = (buttons >> 8) & 0x3f;
   out[2] = sequence;
   out[3] = sequence >> 8;
+  if (!touch)
+    return;
   for (unsigned i = 0; i < 34; i++)
     if (touch->active[i])
       out[4 + i / 8] |= 1u << (i % 8);

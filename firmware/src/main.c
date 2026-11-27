@@ -1,10 +1,11 @@
+#include "board_pins.h"
 #include "core.h"
+#include "fw_meta.h"
 #include "hardware/clocks.h"
 #include "hardware/dma.h"
 #include "hardware/flash.h"
 #include "hardware/irq.h"
 #include "hardware/pio.h"
-#include "hardware/pwm.h"
 #include "hardware/sync.h"
 #include "hardware/uart.h"
 #include "hardware/watchdog.h"
@@ -18,20 +19,19 @@
 #include "ws2812.pio.h"
 #include <stdio.h>
 #include <string.h>
-#define VERSION "0.1.0-alpha.4"
-#define STATUS_LED_PIN 16
+#define LED_WS2812_SM 0
 #define STATUS_LED_SM 1
 #define CFG_OFFSET (PICO_FLASH_SIZE_BYTES - 8192)
 Config config;
 uint8_t boot_role;
-static Touch touch;
-static PsocParser psoc;
 static MgmtParser management;
 static uint16_t buttons, candidate;
-static uint32_t changed[14];
-static const uint8_t pins[14] = {7,  8, 9,  10, 11, 12, 13,
-                                 14, 0, 15, 26, 27, 28, 29};
-static uint32_t heartbeat_ms, mgmt_ms, sequence;
+#define PIN_ENTRY(pin) pin,
+static const uint8_t pins[] = {BOARD_BUTTON_PINS(PIN_ENTRY)};
+#undef PIN_ENTRY
+_Static_assert(sizeof pins == sizeof config.key, "Button pins must match Config");
+static uint32_t changed[sizeof pins];
+static uint32_t mgmt_ms, sequence;
 static uint32_t io_last_ms, psoc_baud = 230400;
 static bool io_seen, legacy_hid;
 static uint16_t io_sequence;
@@ -39,21 +39,25 @@ static IoFade io_fade;
 static uint8_t billboard[24];
 static uint8_t io_commands[8][64], io_replies[8][64];
 static uint8_t io_command_head, io_command_tail, io_reply_head, io_reply_tail;
-static bool heartbeat_seen, scan, live, maintenance, dirty;
+static bool live, maintenance, dirty;
 static LightPolicy light_policy;
 static LightRuntime light_runtime;
 static Config persisted_config;
 static bool light_dirty;
-static bool link_dirty;
 static uint8_t loaded_slot = 1;
 static uint32_t led_pixels[16];
-static uint8_t rgb[24], fet[3];
+static uint8_t rgb[24];
 static int led_dma;
 static uint32_t led_last;
 static uint32_t status_led_last;
 static uint32_t boot_at;
 static void stop_lights(void);
 static void stop_legacy_fade(void);
+#if !ARCDECK_PRIME_KEYS
+static Touch touch;
+static PsocParser psoc;
+static bool heartbeat_seen, scan, link_dirty;
+static uint32_t heartbeat_ms;
 static void set_psoc_baud(uint32_t baud, uint32_t now);
 static struct {
   uint8_t byte;
@@ -61,9 +65,14 @@ static struct {
 } ring[512];
 static volatile uint16_t head, tail;
 static volatile uint32_t uart_dropped, uart_errors;
+#endif
 static bool game_busy(uint32_t now) {
-  return scan || (io_seen && now - io_last_ms < 250) ||
+  return
+#if !ARCDECK_PRIME_KEYS
+         scan ||
          (heartbeat_seen && now - heartbeat_ms < 250) ||
+#endif
+         (io_seen && now - io_last_ms < 250) ||
          (light_runtime.seen && !light_runtime.closed &&
           now - light_runtime.last < 1000);
 }
@@ -75,6 +84,7 @@ static uint32_t rd32(const uint8_t *p) {
   return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
          (uint32_t)p[3] << 24;
 }
+#if !ARCDECK_PRIME_KEYS
 static void on_uart(void) {
   while (uart_is_readable(uart0)) {
     uint32_t dr = uart_get_hw(uart0)->dr;
@@ -93,6 +103,7 @@ static void on_uart(void) {
     }
   }
 }
+#endif
 static bool record_read(int slot, Config *out, uint32_t *seq) {
   const uint8_t *p = (const uint8_t *)(XIP_BASE + CFG_OFFSET + slot * 4096);
   if (memcmp(p, "CVR1", 4) || rd32(p + 4) != 1 ||
@@ -160,7 +171,9 @@ static bool save_record(const Config *record_config) {
   loaded_slot = slot;
   persisted_config = check;
   light_dirty = false;
+#if !ARCDECK_PRIME_KEYS
   link_dirty = false;
+#endif
   return true;
 }
 static bool save_config(void) {
@@ -187,14 +200,18 @@ static void reply(uint8_t cmd, uint8_t seq, uint8_t status, const uint8_t *p,
 static void snapshot(uint8_t out[164], uint32_t now) {
   memset(out, 0, 164);
   wr32(out, now);
+  out[20] = buttons;
+  out[21] = buttons >> 8;
+  out[22] = (maintenance ? 2 : 0) | (dirty ? 4 : 0) |
+            (game_busy(now) ? 8 : 0);
+#if ARCDECK_PRIME_KEYS
+  wr32(out + 16, 0xffffffff);
+#else
   wr32(out + 4, touch.frames);
   wr32(out + 8, touch.errors + uart_errors);
   wr32(out + 12, uart_dropped);
   wr32(out + 16, touch.frames ? now - touch.last_frame_ms : 0xffffffff);
-  out[20] = buttons;
-  out[21] = buttons >> 8;
-  out[22] = (touch.calibrated ? 1 : 0) | (maintenance ? 2 : 0) |
-            (dirty ? 4 : 0) | (game_busy(now) ? 8 : 0);
+  out[22] |= touch.calibrated ? 1 : 0;
   for (int i = 0; i < 34; i++) {
     out[23 + 2 * i] = touch.raw[i];
     out[24 + 2 * i] = touch.raw[i] >> 8;
@@ -203,9 +220,10 @@ static void snapshot(uint8_t out[164], uint32_t now) {
     if (touch.active[i])
       out[159 + i / 8] |= 1 << (i % 8);
   }
+#endif
 }
 static void inputs_configure(void) {
-  for (int i = 0; i < 14; i++) {
+  for (size_t i = 0; i < sizeof pins; i++) {
     gpio_init(pins[i]);
     gpio_set_dir(pins[i], GPIO_IN);
     if (config.active_high & (1 << i))
@@ -221,23 +239,32 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   (void)ctx;
   uint32_t now = to_ms_since_boot(get_absolute_time());
   mgmt_ms = now;
-  uint8_t out[240];
+  // The management payload reserves one byte for status. snprintf also needs
+  // one byte for a terminator, which is excluded from the transmitted JSON.
+  uint8_t out[MGMT_MAX];
   uint16_t len = 0;
   uint8_t status = 0;
   switch (cmd) {
   case 1: {
     char id[2 * PICO_UNIQUE_BOARD_ID_SIZE_BYTES + 1];
     pico_get_unique_board_id_string(id, sizeof id);
-    len = snprintf((char *)out, sizeof out,
-                   "{\"product\":\"Curva "
-                   "RP2040-Zero\",\"version\":\"%s\",\"serial\":\"%s\","
+    int written = snprintf(
+        (char *)out, sizeof out,
+                   "{\"product\":\"%s\",\"version\":\"%s\",\"serial\":\"%s\","
                    "\"protocol\":1,\"schema\":1,\"flash\":%u,\"bootRole\":%u,"
-                   "\"lightingPolicy\":1,\"touchModel\":161,\"ioHid\":1,\"psocLink\":1"
-#ifdef ARCDECK_PRIME_KEYS
-                   ",\"touchBackend\":\"prime\""
+                   "\"inputPresenceMask\":1023,\"lightingPolicy\":1,\"ioHid\":1,"
+#if ARCDECK_PRIME_KEYS
+                   "\"psocLink\":0,\"touchSupported\":0,\"hwRole\":\"prime-keys\""
+#else
+                   "\"psocLink\":1,\"touchSupported\":1,\"touchModel\":161"
 #endif
                    "}",
-                   VERSION, id, PICO_FLASH_SIZE_BYTES, boot_role);
+        arcdeck_fw_product, arcdeck_fw_meta.version, id, PICO_FLASH_SIZE_BYTES,
+        boot_role);
+    if (written < 0 || (size_t)written >= sizeof out)
+      status = 2;
+    else
+      len = written;
     break;
   }
   case 2:
@@ -249,13 +276,16 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     len = CONFIG_SIZE;
     break;
   case 4: {
+#if !ARCDECK_PRIME_KEYS
     uint8_t previous_format = config.psoc_format;
+#endif
     if (!maintenance)
       status = 3;
     else if (!config_decode(&config, p, n))
       status = 2;
     else {
       dirty = true;
+#if !ARCDECK_PRIME_KEYS
       touch_release(&touch);
       if (previous_format != config.psoc_format) {
         psoc.used = 0;
@@ -263,10 +293,12 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
         touch.calibrated = false;
         touch.last_frame_ms = now - 101;
       }
+#endif
       inputs_configure();
     }
     break;
   }
+#if !ARCDECK_PRIME_KEYS
   case 5:
     if (!maintenance)
       status = 3;
@@ -275,6 +307,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     else
       touch_calibrate(&touch);
     break;
+#endif
   case 6:
     if (!maintenance)
       status = 3;
@@ -286,10 +319,8 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 3;
     else if (n != 27)
       status = 2;
-    else {
+    else
       memcpy(rgb, p, 24);
-      memcpy(fet, p + 24, 3);
-    }
     break;
   case 8:
     if (!maintenance)
@@ -317,7 +348,9 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 3;
     else {
       maintenance = p[0];
+#if !ARCDECK_PRIME_KEYS
       touch_release(&touch);
+#endif
       stop_lights();
     }
     break;
@@ -348,6 +381,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     else if (light_dirty && !save_record(&persisted_config))
       status = 5;
     break;
+#if !ARCDECK_PRIME_KEYS
   case 14:
     if (n)
       status = 2;
@@ -374,16 +408,19 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     else if (link_dirty && !save_record(&persisted_config))
       status = 5;
     break;
+#endif
   default:
     status = 1;
     break;
   }
   reply(cmd, seq, status, out, len);
 }
+#if !ARCDECK_PRIME_KEYS
 static uint8_t gamebuf[260];
 static size_t gn;
 static uint32_t game_last;
 static uint8_t delays[2];
+#endif
 static void legacy_reply(uint8_t cmd, const uint8_t *p, uint8_t n) {
   uint8_t out[260] = {0xff, cmd, n};
   memcpy(out + 3, p, n);
@@ -398,28 +435,34 @@ static void legacy_reply(uint8_t cmd, const uint8_t *p, uint8_t n) {
       memcpy(io_replies[io_reply_head], out, n + 4);
       io_reply_head = next;
     }
-  } else
+  }
+#if !ARCDECK_PRIME_KEYS
+  else
     send_cdc(0, out, n + 4);
+#endif
 }
 static void game_command(const uint8_t *b, uint32_t now) {
-  uint8_t cmd = b[1], n = b[2], v = 1, p[3];
+  uint8_t cmd = b[1], n = b[2], v = 1;
   if (cmd == 0x11) {
     if (legacy_hid) {
       io_last_ms = now;
       io_seen = true;
-    } else {
+    }
+#if !ARCDECK_PRIME_KEYS
+    else {
       heartbeat_ms = now;
       heartbeat_seen = true;
     }
+#endif
     return;
   }
   switch (cmd) {
+#if !ARCDECK_PRIME_KEYS
   case 2:
     if (n == 27 && !maintenance) {
       memset(&io_fade, 0, sizeof io_fade);
       stop_legacy_fade();
       memcpy(rgb, b + 3, 24);
-      memcpy(fet, b + 27, 3);
       lighting_control(&light_runtime, now);
     }
     break;
@@ -432,7 +475,8 @@ static void game_command(const uint8_t *b, uint32_t now) {
     io_seen = false;
     lighting_closed(&light_runtime, now);
     break;
-  case 5:
+  case 5: {
+    uint8_t p[3];
     if (n == 1 && b[3] < 34) {
       p[0] = b[3];
       p[1] = config.threshold[b[3]];
@@ -440,6 +484,7 @@ static void game_command(const uint8_t *b, uint32_t now) {
       legacy_reply(cmd, p, 3);
     }
     break;
+  }
   case 6:
     if (n == 3 && b[3] < 34 && !game_busy(now)) {
       config.threshold[b[3]] = b[4] | b[5] << 8;
@@ -462,13 +507,15 @@ static void game_command(const uint8_t *b, uint32_t now) {
       }
     }
     break;
-  case 0x12:
+  case 0x12: {
+    uint8_t p[2];
     if (n == 1 && b[3] < 2) {
       p[0] = b[3];
       p[1] = delays[b[3]];
       legacy_reply(cmd, p, 2);
     }
     break;
+  }
   /* Retain read/write compatibility, but these historical settings are not scan
    * delays. */
   case 0x13:
@@ -477,6 +524,7 @@ static void game_command(const uint8_t *b, uint32_t now) {
       legacy_reply(cmd, b + 3, 1);
     }
     break;
+#endif
   case 0x14:
     if (!maintenance && io_button_lights(&io_fade, rgb, b + 3, n, now)) {
       stop_legacy_fade();
@@ -490,24 +538,25 @@ static void game_command(const uint8_t *b, uint32_t now) {
     }
     break;
   case 0x16:
-    if (!maintenance && n == 3) {
-      memcpy(fet, b + 3, 3);
-      lighting_control(&light_runtime, now);
-    }
+    if (legacy_hid)
+      legacy_reply(cmd, &v, 1);
     break;
   case 0xf0: {
     if (n)
       break;
-    const char version[] = VERSION, name[] = "Curva RP2040-Zero";
+    const char *version = arcdeck_fw_meta.version;
+    size_t version_len = strlen(version), name_len = strlen(arcdeck_fw_product);
     pico_unique_board_id_t id;
+    uint8_t info[IO_COMMAND_BYTES - 4], at = 0;
+    if (version_len + name_len + sizeof id.id + 3 > sizeof info)
+      break;
     pico_get_unique_board_id(&id);
-    uint8_t info[60], at = 0;
-    info[at++] = sizeof version - 1;
-    memcpy(info + at, version, sizeof version - 1);
-    at += sizeof version - 1;
-    info[at++] = sizeof name - 1;
-    memcpy(info + at, name, sizeof name - 1);
-    at += sizeof name - 1;
+    info[at++] = version_len;
+    memcpy(info + at, version, version_len);
+    at += version_len;
+    info[at++] = name_len;
+    memcpy(info + at, arcdeck_fw_product, name_len);
+    at += name_len;
     info[at++] = sizeof id.id;
     memcpy(info + at, id.id, sizeof id.id);
     at += sizeof id.id;
@@ -518,6 +567,7 @@ static void game_command(const uint8_t *b, uint32_t now) {
     break;
   }
 }
+#if !ARCDECK_PRIME_KEYS
 static void game_feed(uint8_t b, uint32_t now) {
   if (now - game_last > 200)
     gn = 0;
@@ -557,6 +607,7 @@ static void game_feed(uint8_t b, uint32_t now) {
     gn = 0;
   }
 }
+#endif
 typedef struct {
   uint8_t data[80];
   uint8_t used;
@@ -579,7 +630,6 @@ static void stop_lights(void) {
   memset(&io_fade, 0, sizeof io_fade);
   fade.active = fade.armed = false;
   memset(rgb, 0, sizeof rgb);
-  memset(fet, 0, sizeof fet);
 }
 static void light_write(int source, const uint8_t *p, size_t n) {
   if (source) {
@@ -633,8 +683,6 @@ static void light_command(int source, uint8_t *r, size_t n, uint32_t now) {
     case 0x39:
       if (payload != 3)
         report = 4;
-      else
-        memcpy(fet, r + 4, 3);
       break;
     case 0x3c:
       if (fade.armed) {
@@ -677,7 +725,6 @@ static void light_command(int source, uint8_t *r, size_t n, uint32_t now) {
       break;
     case 0x10:
       memset(rgb, 0, 24);
-      memset(fet, 0, 3);
       break;
     default:
       report = 3;
@@ -686,7 +733,7 @@ static void light_command(int source, uint8_t *r, size_t n, uint32_t now) {
   else
     report = 2;
   if (report == 1 && (cmd == 0x31 || cmd == 0x32 || cmd == 0x33 ||
-                      cmd == 0x39 || cmd == 0x3c || cmd == 0x10))
+                      cmd == 0x3c || cmd == 0x10))
     lighting_control(&light_runtime, now);
   uint8_t raw[24] = {r[1], r[0], 3 + extra, 1, cmd, report}, out[52] = {0xe0},
           sum = 0;
@@ -759,35 +806,35 @@ static void ws2812_init(uint sm, uint pin, uint off) {
   pio_sm_init(pio0, sm, off, &c);
   pio_sm_set_enabled(pio0, sm, true);
 }
+static uint32_t status_led_pixel(uint32_t now) {
+#if ARCDECK_PRIME_KEYS
+  return prime_keys_status_pixel(game_busy(now) || live || maintenance, now);
+#else
+  return psoc_status_pixel(&touch, now);
+#endif
+}
 static void leds_init(void) {
   uint off = pio_add_program(pio0, &curva_ws2812_program);
-  ws2812_init(0, 3, off);
+  ws2812_init(LED_WS2812_SM, PIN_LED_WS2812, off);
   // The onboard pixel uses a separate state machine, sharing only the PIO
   // program instructions with the external strip. No extra DMA is needed.
   pio_sm_claim(pio0, STATUS_LED_SM);
-  ws2812_init(STATUS_LED_SM, STATUS_LED_PIN, off);
-  pio_sm_put(pio0, STATUS_LED_SM, psoc_status_pixel(&touch, 0));
+  ws2812_init(STATUS_LED_SM, PIN_LED_STATUS, off);
+  pio_sm_put(pio0, STATUS_LED_SM, status_led_pixel(0));
   led_dma = dma_claim_unused_channel(true);
   dma_channel_config dc = dma_channel_get_default_config(led_dma);
   channel_config_set_transfer_data_size(&dc, DMA_SIZE_32);
   channel_config_set_read_increment(&dc, true);
   channel_config_set_write_increment(&dc, false);
-  channel_config_set_dreq(&dc, pio_get_dreq(pio0, 0, true));
-  dma_channel_configure(led_dma, &dc, &pio0->txf[0], led_pixels, 0, false);
-  for (int i = 4; i <= 6; i++) {
-    gpio_set_function(i, GPIO_FUNC_PWM);
-    uint slice = pwm_gpio_to_slice_num(i);
-    pwm_set_wrap(slice, 255);
-    pwm_set_clkdiv(slice, 16);
-    pwm_set_gpio_level(i, 0);
-    pwm_set_enabled(slice, true);
-  }
+  channel_config_set_dreq(&dc, pio_get_dreq(pio0, LED_WS2812_SM, true));
+  dma_channel_configure(led_dma, &dc, &pio0->txf[LED_WS2812_SM], led_pixels, 0,
+                        false);
 }
 static void status_led_tick(uint32_t now) {
   if (now - status_led_last < 10 || pio_sm_is_tx_fifo_full(pio0, STATUS_LED_SM))
     return;
   status_led_last = now;
-  pio_sm_put(pio0, STATUS_LED_SM, psoc_status_pixel(&touch, now));
+  pio_sm_put(pio0, STATUS_LED_SM, status_led_pixel(now));
 }
 static void leds_tick(uint32_t now) {
   if (now - led_last < 10 || dma_channel_is_busy(led_dma))
@@ -826,22 +873,22 @@ static void leds_tick(uint32_t now) {
   }
   dma_channel_set_read_addr(led_dma, led_pixels, false);
   dma_channel_set_trans_count(led_dma, 16, true);
-  for (int i = 0; i < 3; i++)
-    pwm_set_gpio_level(4 + i, policy_output ? effect[24 + i] : fet[i]);
 }
 void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
   (void)rts;
-  if (dtr)
+  if (dtr || (ARCDECK_PRIME_KEYS && itf == 0))
     return;
   tud_cdc_n_read_flush(itf);
   tud_cdc_n_write_clear(itf);
   uint32_t now = to_ms_since_boot(get_absolute_time());
   bool hid_game = io_seen && now - io_last_ms < 250;
   if (itf == 0) {
+#if !ARCDECK_PRIME_KEYS
     if (!hid_game)
       lighting_closed(&light_runtime, now);
     scan = heartbeat_seen = false;
     gn = 0;
+#endif
   } else if (itf == 1) {
     light_runtime.detection_session = false;
     live = false;
@@ -858,10 +905,14 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
 }
 void tud_umount_cb(void) {
   memset(&light_runtime, 0, sizeof light_runtime);
-  scan = heartbeat_seen = maintenance = live = false;
+  maintenance = live = false;
+#if !ARCDECK_PRIME_KEYS
+  scan = heartbeat_seen = false;
+  gn = 0;
+#endif
   io_seen = false;
   io_command_head = io_command_tail = io_reply_head = io_reply_tail = 0;
-  gn = management.used = 0;
+  management.used = 0;
   stop_lights();
 }
 void curva_hid_command_received(const uint8_t *p, uint16_t n) {
@@ -876,9 +927,12 @@ void curva_hid_command_received(const uint8_t *p, uint16_t n) {
 uint16_t curva_hid_input_get(uint8_t *p, uint16_t n) {
   if (n < IO_INPUT_BYTES)
     return 0;
-  io_input_report(p, maintenance ? 0 : buttons, &touch, io_sequence);
-  if (maintenance)
-    memset(p + 4, 0, 5);
+  const Touch *input_touch = NULL;
+#if !ARCDECK_PRIME_KEYS
+  if (!maintenance)
+    input_touch = &touch;
+#endif
+  io_input_report(p, maintenance ? 0 : buttons, input_touch, io_sequence);
   return IO_INPUT_BYTES;
 }
 static void io_tick(uint32_t now) {
@@ -902,6 +956,7 @@ static void io_tick(uint32_t now) {
     }
   }
 }
+#if !ARCDECK_PRIME_KEYS
 static void set_psoc_baud(uint32_t baud, uint32_t now) {
   uart_set_irq_enables(uart0, false, false);
   while (uart_is_readable(uart0))
@@ -917,37 +972,44 @@ static void set_psoc_baud(uint32_t baud, uint32_t now) {
   restore_interrupts(flags);
   uart_set_irq_enables(uart0, true, false);
 }
+#endif
 int main(void) {
   load_config();
   boot_role = config.role;
   inputs_configure();
-  gpio_init(2);
-  gpio_put(2, 0);
-  gpio_set_dir(2, GPIO_OUT);
+#if !ARCDECK_PRIME_KEYS
+  gpio_init(PIN_PSOC_XRES);
+  gpio_put(PIN_PSOC_XRES, BOARD_PSOC_XRES_STARTUP_LEVEL);
+  gpio_set_dir(PIN_PSOC_XRES, GPIO_OUT);
   sleep_ms(10);
-  gpio_put(2, 1);
+  gpio_put(PIN_PSOC_XRES, BOARD_PSOC_XRES_RUN_LEVEL);
   uart_init(uart0, psoc_baud);
-  gpio_set_function(1, GPIO_FUNC_UART);
-  gpio_pull_up(1);
+  gpio_set_function(PIN_PSOC_UART_RX, GPIO_FUNC_UART);
+  gpio_pull_up(PIN_PSOC_UART_RX);
   uart_set_format(uart0, 8, 1, UART_PARITY_NONE);
   uart_set_fifo_enabled(uart0, false);
   irq_set_exclusive_handler(UART0_IRQ, on_uart);
   irq_set_enabled(UART0_IRQ, true);
   uart_set_irq_enables(uart0, true, false);
+#endif
   uart_init(uart1, 115200);
-  gpio_set_function(20, GPIO_FUNC_UART);
-  gpio_set_function(21, GPIO_FUNC_UART);
-  gpio_pull_up(21);
+  gpio_set_function(PIN_GAME_UART_TX, GPIO_FUNC_UART);
+  gpio_set_function(PIN_GAME_UART_RX, GPIO_FUNC_UART);
+  gpio_pull_up(PIN_GAME_UART_RX);
   leds_init();
   tusb_init();
   watchdog_enable(2000, true);
-  uint32_t tick = 0, stream = 0, game_tick = 0;
+  uint32_t tick = 0, stream = 0;
+#if !ARCDECK_PRIME_KEYS
+  uint32_t game_tick = 0;
+#endif
   uint8_t previous_keys[14] = {0};
   bool hid_sent = false;
   while (true) {
     watchdog_update();
     tud_task();
     uint32_t now = to_ms_since_boot(get_absolute_time());
+#if !ARCDECK_PRIME_KEYS
     static uint32_t dropped, errors;
     if (dropped != uart_dropped || errors != uart_errors) {
       psoc.used = 0;
@@ -969,17 +1031,21 @@ int main(void) {
       }
       tail = (pos + 1) & 511;
     }
+#endif
     uint8_t b[64];
-    for (int port = 0; port < 3; port++)
+    // Prime-Keys keeps CDC0 enumerated for USB compatibility.
+    for (int port = ARCDECK_PRIME_KEYS ? 1 : 0; port < 3; port++)
       if (tud_cdc_n_available(port)) {
         uint32_t n = tud_cdc_n_read(port, b, sizeof b);
         for (uint32_t i = 0; i < n; i++) {
-          if (port == 0)
-            game_feed(b[i], now);
-          else if (port == 1)
+          if (port == 1)
             mgmt_feed(&management, b[i], now, manage, NULL);
-          else
+          else if (port == 2)
             light_feed(0, b[i], now);
+#if !ARCDECK_PRIME_KEYS
+          else
+            game_feed(b[i], now);
+#endif
         }
       }
     for (int count = 0; count < 64 && uart_is_readable(uart1); count++)
@@ -998,8 +1064,10 @@ int main(void) {
     }
     if (now != tick) {
       tick = now;
+#if !ARCDECK_PRIME_KEYS
       touch_tick(&touch, &config, now);
-      for (int i = 0; i < 14; i++) {
+#endif
+      for (size_t i = 0; i < sizeof pins; i++) {
         bool v = gpio_get(pins[i]) == !!(config.active_high & (1 << i));
         if (v != !!(candidate & (1 << i))) {
           candidate ^= 1 << i;
@@ -1026,6 +1094,7 @@ int main(void) {
       if (!tud_mounted())
         hid_sent = false;
     }
+#if !ARCDECK_PRIME_KEYS
     if (now - game_tick >= 1 && !maintenance) {
       game_tick = now;
       if (heartbeat_seen && now - heartbeat_ms < 250) {
@@ -1051,6 +1120,7 @@ int main(void) {
         send_cdc(0, out, 9);
       }
     }
+#endif
     if (live && now - stream >= 20) {
       uint8_t data[164], out[173];
       snapshot(data, now);

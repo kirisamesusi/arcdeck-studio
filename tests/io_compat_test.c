@@ -16,6 +16,13 @@ int main(void) {
     for (unsigned j = 9; j < sizeof report; j++)
       assert(!report[j]);
   }
+  memset(report, 0xff, sizeof report);
+  io_input_report(report, 0x3fff, NULL, 0x1234);
+  assert(report[0] == 255 && report[1] == 63);
+  assert(report[2] == 0x34 && report[3] == 0x12);
+  for (unsigned i = 4; i < sizeof report; i++)
+    assert(report[i] == 0);
+
   uint8_t command[64] = {0xff, 0x11, 0, 0x10};
   size_t n = 0;
   assert(io_command_valid(command, 64, &n) && n == 4);

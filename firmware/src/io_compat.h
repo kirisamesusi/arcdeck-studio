@@ -6,6 +6,7 @@ typedef struct {
   uint8_t from[8][3], target[8][3];
   uint32_t at[8], duration[8];
 } IoFade;
+// A NULL touch source leaves the touch bitmap zero.
 void io_input_report(uint8_t out[IO_INPUT_BYTES], uint16_t buttons,
                      const Touch *touch, uint16_t sequence);
 bool io_command_valid(const uint8_t *packet, size_t received, size_t *length);

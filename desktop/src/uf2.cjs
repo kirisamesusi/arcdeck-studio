@@ -40,7 +40,12 @@ function encodeMeta({ targetKind, capFlags, targetId, version }) {
   return b;
 }
 function decodeMeta(b) {
-  if (b.length < META_SIZE || b.readUInt16LE(12) !== META_SIZE) return null;
+  if (
+    b.length < META_SIZE ||
+    !b.subarray(0, MAGIC.length).equals(MAGIC) ||
+    b.readUInt16LE(12) !== META_SIZE
+  )
+    return null;
   const meta = {
     targetKind: b.readUInt16LE(14),
     capFlags: b.readUInt32LE(16),
@@ -61,8 +66,8 @@ function checkMeta(meta) {
   const psoc = !!(meta.capFlags & CAP.TOUCH_PSOC);
   const consistent =
     meta.targetKind === TARGET_KIND.CURVA_RP2040_MAIN
-      ? psoc && meta.targetId.includes("curva")
-      : !psoc && meta.targetId.includes("prime-keys");
+      ? psoc && meta.targetId.startsWith("arcdeck-curva-")
+      : !psoc && meta.targetId.startsWith("arcdeck-prime-keys-");
   if (!consistent) throw Error("固件 target_kind 与能力位或 target_id 不一致，拒绝刷写");
   return meta;
 }
@@ -92,15 +97,17 @@ function findMeta(blocks) {
       at = data.indexOf(MAGIC, at + 1)
     ) {
       if (at % 4) continue;
-      const meta = decodeMeta(data.subarray(at, at + META_SIZE));
-      if (meta) found.push({ ...meta, address: run.start + at });
+      found.push({ data: data.subarray(at, at + META_SIZE), address: run.start + at });
     }
   }
   if (!found.length)
     throw Error("UF2 不含 ArcDeck 固件自识别信息（旧版或第三方固件），拒绝刷写");
   if (found.length > 1)
     throw Error("UF2 含多个固件自识别信息，无法确认目标硬件，拒绝刷写");
-  return checkMeta(found[0]);
+  const { data, address } = found[0];
+  const meta = decodeMeta(data);
+  if (!meta) throw Error("UF2 固件自识别信息的结构长度无效，拒绝刷写");
+  return checkMeta({ ...meta, address });
 }
 function parseBlocks(b) {
   if (!b.length || b.length % 512 || b.length > 4 * 1024 * 1024)
@@ -152,7 +159,12 @@ function validateUF2(bytes, manifest = null, options = {}) {
     if (manifest.family !== "0xe48bff56" || manifest.flashSize !== 2097152 || manifest.schema !== 1)
       throw Error("固件清单规格不匹配");
     if (manifest.sha256 !== sha256) throw Error("UF2 SHA-256 校验失败");
-    if (manifest.target !== meta.targetId || manifest.version !== meta.version)
+    if (
+      manifest.target !== meta.targetId ||
+      manifest.version !== meta.version ||
+      (Object.hasOwn(manifest, "target_kind") && manifest.target_kind !== meta.targetKind) ||
+      (Object.hasOwn(manifest, "cap_flags") && manifest.cap_flags !== meta.capFlags)
+    )
       throw Error("固件清单与 UF2 内嵌自识别信息不一致");
   }
   if (options.expectKind !== undefined && options.expectKind !== meta.targetKind)

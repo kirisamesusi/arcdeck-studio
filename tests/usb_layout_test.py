@@ -28,20 +28,27 @@ config = symbol_bytes('desc')
 assert config[1] == 2 and struct.unpack_from('<H', config, 2)[0] == len(config)
 assert config[4] == 9
 interfaces, endpoints = {}, set()
+interface_endpoints = {}
 pos = 0
 while pos < len(config):
     size, kind = config[pos:pos+2]
     assert size >= 2 and pos + size <= len(config)
     d = config[pos:pos+size]
     if kind == 4:
-        interfaces[d[2]] = d[5]
+        interface = d[2]
+        assert interface not in interfaces, 'duplicate interface number'
+        interfaces[interface] = d[5]
+        interface_endpoints[interface] = set()
     if kind == 5:
         assert d[2] not in endpoints, 'duplicate endpoint address'
-        assert (d[2] & 15) <= 15
         endpoints.add(d[2])
+        interface_endpoints[interface].add(d[2])
     pos += size
 assert interfaces == {0: 2, 1: 10, 2: 2, 3: 10, 4: 2, 5: 10, 6: 3, 7: 3, 8: 3}
-assert endpoints == {0x81, 2, 0x82, 0x83, 4, 0x84, 0x85, 6, 0x86, 0x87, 0x88, 9, 0x89}
+assert interface_endpoints == {
+    0: {0x81}, 1: {0x02, 0x82}, 2: {0x83}, 3: {0x04, 0x84},
+    4: {0x85}, 5: {0x06, 0x86}, 6: {0x87}, 7: {0x88}, 8: {0x09, 0x89},
+}
 hid = symbol_bytes('hid')
 fields = {}
 pos = 0

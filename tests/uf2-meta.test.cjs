@@ -74,6 +74,8 @@ test("CRC32 reference vector and 64-byte meta layout", () => {
   assert.equal(b.readUInt32LE(16), 15);
   assert.equal(b.readUInt32LE(60), crc32(b.subarray(0, 60)));
   assert.deepEqual(decodeMeta(b), { ...CURVA, crcOk: true });
+  b[0] = 0;
+  assert.equal(decodeMeta(b), null);
 });
 
 test("embedded meta identifies each target and blocks cross-flashing", () => {
@@ -116,6 +118,11 @@ test("legacy, corrupted, ambiguous or inconsistent images are refused", () => {
   const twice = firmware(CURVA);
   encodeMeta(KEYS).copy(twice, 768);
   assert.throws(() => validateUF2(uf2(twice)), /多个/);
+  twice.writeUInt16LE(0, 768 + 12);
+  assert.throws(() => validateUF2(uf2(twice)), /多个/);
+  const invalidSize = firmware(CURVA);
+  invalidSize.writeUInt16LE(63, 512 + 12);
+  assert.throws(() => validateUF2(uf2(invalidSize)), /结构长度/);
   // kind 1 must declare the PSoC touch path; kind 2 must not
   assert.throws(
     () => validateUF2(uf2(firmware({ ...CURVA, capFlags: CAP.KEYS_14 }))),
@@ -155,6 +162,11 @@ test("manifest is only an integrity register and must agree with the meta", () =
       }),
     /不一致/,
   );
+  for (const inconsistent of [{ target_kind: 2 }, { cap_flags: KEYS.capFlags }])
+    assert.throws(
+      () => validateUF2(image, { ...manifest(image, CURVA), ...inconsistent }),
+      /不一致/,
+    );
   assert.throws(
     () => validateUF2(image, { ...manifest(image, CURVA), family: "0x0" }),
     /规格/,
@@ -186,25 +198,30 @@ test("block format, family and reserved configuration sectors", () => {
 
 test("released UF2 files carry a valid meta matching their manifest", () => {
   const dir = path.join(__dirname, "../release/firmware");
-  const files = fs.existsSync(dir)
-    ? fs.readdirSync(dir).filter((f) => f.endsWith(".uf2"))
-    : [];
-  for (const name of files) {
+  const kinds = new Set();
+  for (const name of fs.readdirSync(dir).filter((f) => f.endsWith(".uf2"))) {
     const bytes = fs.readFileSync(path.join(dir, name));
     if (!name.startsWith("arcdeck-")) {
       // Pre-ArcDeck builds (e.g. curva alpha.4) must be refused.
       assert.throws(() => validateUF2(bytes), /自识别/);
       continue;
     }
-    const sidecar = path.join(dir, name + ".json");
-    const info = validateUF2(
-      bytes,
-      fs.existsSync(sidecar) ? JSON.parse(fs.readFileSync(sidecar, "utf8")) : null,
+    const expected = name.startsWith(KEYS.targetId + "-") ? KEYS : CURVA;
+    const otherKind = expected === KEYS ? CURVA.targetKind : KEYS.targetKind;
+    const options = { expectKind: expected.targetKind };
+    const info = validateUF2(bytes, null, options);
+    const register = JSON.parse(fs.readFileSync(path.join(dir, name + ".json"), "utf8"));
+    assert.deepEqual(validateUF2(bytes, register, options), info);
+    assert.equal(info.target, expected.targetId);
+    assert.equal(info.capFlags, expected.capFlags);
+    assert.equal(name, `${info.target}-${info.version}.uf2`);
+    assert.equal(register.target_kind, info.targetKind);
+    assert.equal(register.cap_flags, info.capFlags);
+    assert.throws(
+      () => validateUF2(bytes, register, { expectKind: otherKind }),
+      /禁止跨硬件刷写/,
     );
-    assert.equal(
-      info.targetKind,
-      name.includes("prime-keys") ? 2 : 1,
-      name + " target_kind",
-    );
+    kinds.add(info.targetKind);
   }
+  assert.deepEqual(kinds, new Set([CURVA.targetKind, KEYS.targetKind]));
 });

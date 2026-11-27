@@ -1,4 +1,5 @@
 #include "core.h"
+#include "fw_meta.h"
 #include "io_compat.h"
 #include "pico/unique_id.h"
 #include "tusb.h"
@@ -58,13 +59,8 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
   (void)langid;
   static uint16_t out[64];
   char serial[2 * PICO_UNIQUE_BOARD_ID_SIZE_BYTES + 1];
-#ifdef ARCDECK_PRIME_KEYS
-  const char *product = "ArcDeck Prime Zero Keys";
-#else
-  const char *product = "Curva RP2040-Zero";
-#endif
   const char *strings[] = {
-      "",           "Curva DIY",        product, "",
+      "",           "Curva DIY",        arcdeck_fw_product, "",
       "Curva Game", "Curva Management", "Curva Lighting",    "Curva Keys",
       "Curva Mai Input", "Curva Mai Command"};
   if (index == 0) {
