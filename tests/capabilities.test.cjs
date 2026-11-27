@@ -197,7 +197,7 @@ function fakeDom() {
       tag,
       attrs: { ...attrs },
       parent,
-      disabled: !!attrs.disabled,
+      disabled: Object.hasOwn(attrs, "disabled"),
       getAttribute: (k) => (k in n.attrs ? n.attrs[k] : null),
       hasAttribute: (k) => k in n.attrs,
       setAttribute: (k, v) => (n.attrs[k] = String(v)),

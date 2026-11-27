@@ -104,8 +104,39 @@ bool valid_location(const std::wstring &text) {
          });
 }
 
+namespace {
+const Prime *unique_prime(const std::vector<Prime> &primes, const std::wstring &identity,
+                          bool by_hub, const Binding &other) {
+  const Prime *result = nullptr;
+  for (const auto &prime : primes) {
+    if (prime.bootloader || (by_hub ? prime.hub : prime.location) != identity) continue;
+    if (result) return nullptr;
+    result = &prime;
+  }
+  if (result && (result->location.empty() ||
+      (other.present && other.valid && other.prime_location == result->location))) return nullptr;
+  return result;
+}
+}
+
+const Prime *paired_prime(const Board &board, const std::vector<Board> &boards,
+                          const std::vector<Prime> &primes, const Binding &binding, const Binding &other) {
+  if (!board.declares_prime || board.psoc_link == 1) return nullptr;
+  if (binding.present) {
+    if (!binding.valid || binding.serial != board.serial || binding.prime_location.empty()) return nullptr;
+    return unique_prime(primes, binding.prime_location, false, other);
+  }
+  if (board.psoc_link != 0 || board.hub.empty()) return nullptr;
+  for (const auto &peer : boards) {
+    if (&peer == &board || peer.hub != board.hub) continue;
+    // An unidentified ArcDeck board on this hub could be either competing hardware type.
+    if (peer.psoc_link != 0 || peer.declares_prime) return nullptr;
+  }
+  return unique_prime(primes, board.hub, true, other);
+}
+
 Choice choose(const std::vector<Board> &boards, const std::vector<Prime> &primes,
-              int role, const Binding &binding) {
+              int role, const Binding &binding, const Binding &other) {
   if (binding.present && !binding.valid) return {Choice::invalid_binding};
   Choice result;
   for (const auto &board : boards) {
@@ -113,17 +144,13 @@ Choice choose(const std::vector<Board> &boards, const std::vector<Prime> &primes
     if (result.board) return {Choice::ambiguous};
     result.board = &board;
   }
-  if (result.board) result.state = Choice::selected;
-  result.uses_prime = (result.board && result.board->declares_prime) || !binding.prime_location.empty();
-  if (result.uses_prime && !binding.prime_location.empty()) {
-    for (const auto &prime : primes) {
-      if (prime.location != binding.prime_location) continue;
-      if (result.prime) {
-        result.prime = nullptr;
-        return result;
-      }
-      result.prime = &prime;
-    }
+  if (result.board) {
+    result.state = Choice::selected;
+    result.uses_prime = result.board->declares_prime && result.board->psoc_link != 1;
+    result.prime = paired_prime(*result.board, boards, primes, binding, other);
+  } else if (binding.present && !binding.prime_location.empty()) {
+    result.uses_prime = true;
+    result.prime = unique_prime(primes, binding.prime_location, false, other);
   }
   return result;
 }

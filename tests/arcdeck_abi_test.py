@@ -1,13 +1,18 @@
+import argparse
 import ctypes
 import os
 from pathlib import Path
 import struct
-import sys
 import tempfile
 import threading
 import time
 
-dll_path = Path(sys.argv[1]).resolve()
+root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description='Check the ArcDeck Windows x64 IO ABI.')
+parser.add_argument('dll', nargs='?', type=Path, default=root / 'io' / 'out' / 'arcdeck_io.dll')
+dll_path = parser.parse_args().dll.resolve()
+if not dll_path.is_file():
+    parser.error(f'DLL not found: {dll_path}. Build it with io/build.ps1 first.')
 image = dll_path.read_bytes()
 pe = struct.unpack_from('<I', image, 0x3c)[0]
 assert struct.unpack_from('<H', image, pe + 4)[0] == 0x8664
@@ -33,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix='arcdeck-abi-') as directory:
     for role in (1, 2):
         (config / f'p{role}.ini').write_bytes(b'serial=0000000000000000\nprime=\n')
     dll = ctypes.WinDLL(str(dll_path))
-    exports = Path(__file__).resolve().parents[1] / 'io' / 'arcdeck_io.def'
+    exports = root / 'io' / 'arcdeck_io.def'
     for line in exports.read_text().splitlines():
         if line.startswith('  '):
             assert getattr(dll, line.strip())
@@ -76,7 +81,9 @@ with tempfile.TemporaryDirectory(prefix='arcdeck-abi-') as directory:
     assert all(player in (0, 1) and not any(sample) for player, sample in callbacks)
     assert dll.mai2_io_touch_init(signature()) == 0
     dll.mai2_io_led_gs_update(0, (ctypes.c_uint8 * 32)(1, 2, 3, 4))
-    dll.mai2_io_led_set_fet_output(1, (ctypes.c_uint8 * 3)(1, 2, 3))
+    dll.mai2_io_led_set_fet_output.restype = ctypes.c_long
+    assert dll.mai2_io_led_set_fet_output(1, (ctypes.c_uint8 * 3)(1, 2, 3)) == 0
+    assert dll.mai2_io_led_set_fet_output(255, None) == 0
     dll.mai2_io_led_billboard_set(0, (ctypes.c_uint8 * 3)(1, 2, 3))
     dll.mai2_io_led_gs_update(2, None)
 

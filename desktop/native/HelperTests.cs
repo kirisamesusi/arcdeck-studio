@@ -91,5 +91,24 @@ public static class HelperTests {
             Check(result.ok && result.restartRequired,"restart failure disclosed");
             r.serial="E6614C311B774632";bool refused=false;try{Planner.Build(r);}catch{refused=true;}Check(refused,"wrong board serial refused");
         }
+        {
+            var r=Fixture(1);
+            var touch=new Port {id=@"USB\VID_0416&PID_1100&MI_01\7&TEST&0&0001",
+                parent=@"USB\VID_0416&PID_1100\6&TEST&0&1",port="COM43",present=true,label="PRIME Touch"};
+            r.inventory.ports.Add(touch);
+            r.inventory.ports.Add(new Port {id="OCCUPIED",parent="ROOT",port="COM4",present=true});
+            r.inventory.reserved=r.inventory.reserved.Concat(new[]{4,43}).ToArray();
+            r.inventory.live=r.inventory.reserved;
+            r.primeId=touch.id;r.primePort=touch.port;r.role=2;
+            var plan=Planner.Build(r);
+            Check(plan.touch=="COM4" && plan.management==null && plan.lighting==null,"PRIME only assigns touch");
+            Check(plan.changes.Count==2 && plan.changes.Any(c=>c.id=="OCCUPIED" && Planner.Number(c.to)>=30),"PRIME moves only the target conflict");
+            var fake=new Fake(r.inventory);
+            Check(Transaction.Run(r,fake,v=>{}).ok && fake.data.ports.Single(p=>p.id==touch.id).port=="COM4","PRIME transaction success");
+            r.primePort="COM42";
+            bool refused=false;try{Planner.Build(r);}catch{refused=true;}Check(refused,"PRIME stale serial port refused");
+            r.primeId=r.inventory.ports[0].id;r.primePort=r.inventory.ports[0].port;
+            refused=false;try{Planner.Build(r);}catch{refused=true;}Check(refused,"PRIME request cannot select Curva");
+        }
     }
 }

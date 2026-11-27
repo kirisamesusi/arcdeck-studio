@@ -239,10 +239,7 @@ class Device extends EventEmitter {
     return task;
   }
   async action(name, arg) {
-    if (
-      this.backend !== "curva" &&
-      ["calibrate", "psoc-link-read", "psoc-link-apply"].includes(name)
-    )
+    if (this.backend !== "curva" && name === "calibrate")
       throw Error("Prime Keys 没有 PSoC 触摸链路，不能执行此操作");
     switch (name) {
       case "maintenance":
@@ -281,7 +278,7 @@ class Device extends EventEmitter {
           return true;
         });
       case "psoc-link-read": {
-        if (this.info?.psocLink !== 1) return { supported: false };
+        if (this.backend !== "curva" || this.info?.psocLink !== 1) return { supported: false };
         const data = await this.request(14);
         if (
           data.length !== 4 ||
@@ -291,7 +288,7 @@ class Device extends EventEmitter {
         return { supported: true, baud: data.readUInt32LE() };
       }
       case "psoc-link-apply": {
-        if (this.info?.psocLink !== 1 || ![230400, 222222].includes(arg))
+        if (this.backend !== "curva" || this.info?.psocLink !== 1 || ![230400, 222222].includes(arg))
           throw Error("设备不支持此触摸速率");
         return this.edit(async () => {
           const data = Buffer.alloc(4);

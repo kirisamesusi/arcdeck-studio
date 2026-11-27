@@ -1,0 +1,401 @@
+#include "studio_backend.hpp"
+
+#include <commctrl.h>
+#include <atomic>
+#include <bit>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <shellapi.h>
+#include <thread>
+#include <wrl/client.h>
+
+#ifdef __MINGW32__
+#undef MIDL_INTERFACE
+#define MIDL_INTERFACE(iid) struct __declspec(uuid(iid))
+#endif
+#include <WebView2.h>
+#ifdef __MINGW32__
+#undef __uuidof
+#endif
+
+namespace {
+using namespace arcdeck;
+using Microsoft::WRL::ComPtr;
+
+constexpr wchar_t page[] = L"https://app.arcdeck/index.html";
+constexpr wchar_t window_class[] = L"ArcDeckStudioHost";
+constexpr UINT outgoing_message = WM_APP + 1;
+constexpr UINT startup_timer = 1;
+constexpr size_t max_request = 4 * 1024 * 1024;
+
+template<class Interface, class Fn, class... Args>
+class Callback final : public Interface {
+  std::atomic<ULONG> refs_{1};
+  Fn fn_;
+public:
+  explicit Callback(Fn fn) : fn_(std::move(fn)) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **value) override {
+    if (!value) return E_POINTER;
+    *value = nullptr;
+    if (iid != IID_IUnknown && iid != __uuidof(Interface)) return E_NOINTERFACE;
+    *value = static_cast<Interface *>(this);
+    AddRef();
+    return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const auto remaining = --refs_;
+    if (!remaining) delete this;
+    return remaining;
+  }
+  HRESULT STDMETHODCALLTYPE Invoke(Args... args) override {
+    try { return fn_(args...); } catch (...) { return E_FAIL; }
+  }
+};
+
+template<class Interface, class... Args, class Fn>
+ComPtr<Interface> callback(Fn fn) {
+  ComPtr<Interface> result;
+  result.Attach(new Callback<Interface, Fn, Args...>(std::move(fn)));
+  return result;
+}
+
+struct ComString {
+  LPWSTR value{};
+  ~ComString() { CoTaskMemFree(value); }
+  std::wstring_view text() const { return value ? value : L""; }
+};
+
+Path exe_path() {
+  std::wstring path(32768, 0);
+  const auto size = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+  if (!size || size >= path.size()) throw std::runtime_error("无法定位 ArcDeck Studio 程序目录");
+  path.resize(size);
+  return Path(path).parent_path();
+}
+
+bool runtime_ready(decltype(&GetAvailableCoreWebView2BrowserVersionString) probe) {
+  for (;;) {
+    ComString version;
+    if (SUCCEEDED(probe(nullptr, &version.value)) && !version.text().empty()) return true;
+    const TASKDIALOG_BUTTON buttons[] = {
+      {100, L"前往微软官网下载"},
+      {101, L"我已安装，重新检测"},
+      {IDCANCEL, L"退出"},
+    };
+    TASKDIALOGCONFIG setup{};
+    setup.cbSize = sizeof setup;
+    setup.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+    setup.pszWindowTitle = L"ArcDeck Studio";
+    setup.pszMainIcon = TD_INFORMATION_ICON;
+    setup.pszMainInstruction = L"需要 Microsoft Edge WebView2 Runtime";
+    setup.pszContent = L"请安装微软官方 WebView2 Runtime，安装完成后选择重新检测。";
+    setup.cButtons = std::size(buttons);
+    setup.pButtons = buttons;
+    setup.nDefaultButton = 101;
+    int choice{};
+    if (FAILED(TaskDialogIndirect(&setup, &choice, nullptr, nullptr)) || choice == IDCANCEL) return false;
+    if (choice == 100 && reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open",
+        L"https://go.microsoft.com/fwlink/p/?LinkId=2124703", nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+      MessageBoxW(nullptr, L"无法打开默认浏览器。请手动访问微软官网安装 WebView2 Runtime。",
+                  L"ArcDeck Studio", MB_OK | MB_ICONINFORMATION);
+  }
+}
+
+class StudioHost {
+  HWND window_{};
+  ComPtr<ICoreWebView2Controller> controller_;
+  ComPtr<ICoreWebView2> view_;
+  Path assets_, helper_;
+  bool smoke_, navigated_{}, hello_{}, inventory_{};
+  int exit_code_{1};
+  std::atomic<bool> busy_{};
+  std::mutex mutex_;
+  std::condition_variable_any ready_;
+  std::deque<std::string> incoming_;
+  struct Outgoing { Json message; std::string checked_op; };
+  std::deque<Outgoing> outgoing_;
+  std::jthread worker_;
+
+  void queue(Json message, std::string checked_op = {}) {
+    {
+      std::lock_guard guard(mutex_);
+      outgoing_.push_back({std::move(message), std::move(checked_op)});
+    }
+    PostMessageW(window_, outgoing_message, 0, 0);
+  }
+
+  void event(const char *op, Json value) {
+    queue(Object{{"v", 1}, {"t", "evt"}, {"op", op}, {"data", std::move(value)}});
+  }
+
+  void run(std::stop_token stop) {
+    const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(com)) { event("fault", "无法初始化 Windows 原生服务"); return; }
+    {
+      StudioBackend backend(window_, helper_, [&](const char *op, Json data) { event(op, std::move(data)); });
+      while (!stop.stop_requested()) {
+        std::string message;
+        {
+          std::unique_lock guard(mutex_);
+          ready_.wait_for(guard, stop, std::chrono::milliseconds(5), [&] { return !incoming_.empty(); });
+          if (!incoming_.empty() && !stop.stop_requested()) {
+            message = std::move(incoming_.front());
+            incoming_.pop_front();
+            busy_.store(true);
+          }
+        }
+        if (stop.stop_requested()) break;
+        if (!message.empty()) {
+          uint32_t id{};
+          bool responded = false;
+          try {
+            const auto request = Json::parse(message);
+            if (request.get("v").integer() == 1 && request.get("t").string() == "req") {
+              id = request.get("id").integer(1);
+              const auto op = request.get("op").string();
+              const auto respond = [&](Json result) {
+                if (responded) return;
+                responded = true;
+                queue(Object{{"v", 1}, {"t", "res"}, {"id", id}, {"ok", true}, {"result", std::move(result)}},
+                      smoke_ ? op : "");
+              };
+              respond(backend.dispatch(op, request.get("args"), respond));
+            }
+          } catch (const std::exception &e) {
+            if (id && !responded)
+              queue(Object{{"v", 1}, {"t", "res"}, {"id", id}, {"ok", false},
+                           {"error", Object{{"message", e.what()}}}});
+          }
+          busy_.store(false);
+        }
+        backend.tick();
+      }
+    }
+    CoUninitialize();
+  }
+
+  void flush() {
+    std::deque<Outgoing> messages;
+    {
+      std::lock_guard guard(mutex_);
+      messages.swap(outgoing_);
+    }
+    if (!view_) return;
+    for (auto &msg : messages) {
+      if (FAILED(view_->PostWebMessageAsJson(wide(msg.message.dump()).c_str()))) continue;
+      if (msg.checked_op == "hello") hello_ = true;
+      if (msg.checked_op == "inventory") inventory_ = true;
+    }
+    if (smoke_ && navigated_ && hello_ && inventory_) {
+      exit_code_ = 0;
+      DestroyWindow(window_);
+    }
+  }
+
+  void fitted() {
+    if (!controller_) return;
+    RECT size{};
+    GetClientRect(window_, &size);
+    controller_->put_Bounds(size);
+  }
+
+  void error(const wchar_t *message) {
+    if (!smoke_) MessageBoxW(window_, message, L"ArcDeck Studio", MB_OK | MB_ICONERROR);
+    exit_code_ = 1;
+    DestroyWindow(window_);
+  }
+
+  HRESULT wire() {
+    ComPtr<ICoreWebView2_3> virtual_host;
+    ComPtr<ICoreWebView2Settings> settings;
+    if (FAILED(view_->QueryInterface(__uuidof(ICoreWebView2_3), reinterpret_cast<void **>(virtual_host.GetAddressOf()))) ||
+        FAILED(view_->get_Settings(&settings)) ||
+        FAILED(virtual_host->SetVirtualHostNameToFolderMapping(L"app.arcdeck", assets_.c_str(),
+                                                               COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY)))
+      return E_FAIL;
+    settings->put_AreHostObjectsAllowed(FALSE);
+    settings->put_AreDevToolsEnabled(FALSE);
+    settings->put_AreDefaultContextMenusEnabled(FALSE);
+    settings->put_IsStatusBarEnabled(FALSE);
+    EventRegistrationToken token{};
+    auto navigate = callback<ICoreWebView2NavigationStartingEventHandler, ICoreWebView2 *,
+      ICoreWebView2NavigationStartingEventArgs *>([](auto *, auto *args) {
+        ComString uri;
+        if (FAILED(args->get_Uri(&uri.value)) || uri.text() != page) args->put_Cancel(TRUE);
+        return S_OK;
+      });
+    auto block_frame = callback<ICoreWebView2NavigationStartingEventHandler, ICoreWebView2 *,
+      ICoreWebView2NavigationStartingEventArgs *>([](auto *, auto *args) { return args->put_Cancel(TRUE); });
+    auto popup = callback<ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2 *,
+      ICoreWebView2NewWindowRequestedEventArgs *>([](auto *, auto *args) { return args->put_Handled(TRUE); });
+    auto permission = callback<ICoreWebView2PermissionRequestedEventHandler, ICoreWebView2 *,
+      ICoreWebView2PermissionRequestedEventArgs *>([](auto *, auto *args) {
+        return args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+      });
+    auto messages = callback<ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2 *,
+      ICoreWebView2WebMessageReceivedEventArgs *>([this](auto *, auto *args) {
+        ComString source, json;
+        if (FAILED(args->get_Source(&source.value)) || source.text() != page ||
+            FAILED(args->get_WebMessageAsJson(&json.value)) || json.text().size() > max_request) return S_OK;
+        auto request = utf8(json.text());
+        if (request.size() > max_request) return S_OK;
+        {
+          std::lock_guard guard(mutex_);
+          if (incoming_.size() >= 64) return E_FAIL;
+          incoming_.push_back(std::move(request));
+        }
+        ready_.notify_one();
+        return S_OK;
+      });
+    auto loaded = callback<ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2 *,
+      ICoreWebView2NavigationCompletedEventArgs *>([this](auto *, auto *args) {
+        BOOL success{};
+        if (FAILED(args->get_IsSuccess(&success)) || !success) {
+          error(L"无法加载 ArcDeck Studio 界面，请检查 web 资源目录。");
+          return S_OK;
+        }
+        navigated_ = true;
+        if (!smoke_) {
+          KillTimer(window_, startup_timer);
+          exit_code_ = 0;
+          ShowWindow(window_, SW_SHOWNORMAL);
+          UpdateWindow(window_);
+          event("window-state", Object{{"maximized", bool(IsZoomed(window_))}});
+        } else if (hello_ && inventory_) {
+          exit_code_ = 0;
+          DestroyWindow(window_);
+        }
+        return S_OK;
+      });
+    if (FAILED(view_->add_NavigationStarting(navigate.Get(), &token)) ||
+        FAILED(view_->add_FrameNavigationStarting(block_frame.Get(), &token)) ||
+        FAILED(view_->add_NewWindowRequested(popup.Get(), &token)) ||
+        FAILED(view_->add_PermissionRequested(permission.Get(), &token)) ||
+        FAILED(view_->add_WebMessageReceived(messages.Get(), &token)) ||
+        FAILED(view_->add_NavigationCompleted(loaded.Get(), &token))) return E_FAIL;
+    return view_->Navigate(page);
+  }
+
+  static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_NCCREATE) {
+      const auto params = reinterpret_cast<const CREATESTRUCTW *>(lp);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(params->lpCreateParams));
+    }
+    auto *host = reinterpret_cast<StudioHost *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!host) return DefWindowProcW(hwnd, message, wp, lp);
+    switch (message) {
+      case WM_SIZE:
+        if (host->controller_) host->controller_->put_IsVisible(wp != SIZE_MINIMIZED);
+        host->fitted();
+        if (host->navigated_ && !host->smoke_ && wp != SIZE_MINIMIZED)
+          host->event("window-state", Object{{"maximized", wp == SIZE_MAXIMIZED}});
+        return 0;
+      case WM_GETMINMAXINFO: {
+        const auto limits = reinterpret_cast<MINMAXINFO *>(lp);
+        limits->ptMinTrackSize = {720, 640};
+        return 0;
+      }
+      case WM_TIMER:
+        if (wp == startup_timer) { host->error(L"ArcDeck Studio 初始化超时，请重新启动。"); return 0; }
+        break;
+      case outgoing_message:
+        host->flush();
+        return 0;
+      case WM_CLOSE:
+        if (host->busy_.load()) return 0;
+        DestroyWindow(hwnd);
+        return 0;
+      case WM_DESTROY:
+        KillTimer(hwnd, startup_timer);
+        PostQuitMessage(host->exit_code_);
+        return 0;
+      default: break;
+    }
+    return DefWindowProcW(hwnd, message, wp, lp);
+  }
+
+public:
+  StudioHost(Path assets, Path helper, bool smoke)
+    : assets_(std::move(assets)), helper_(std::move(helper)), smoke_(smoke) {}
+
+  int open(HINSTANCE instance, decltype(&CreateCoreWebView2EnvironmentWithOptions) create, const Path &profile) {
+    WNDCLASSW type{};
+    type.lpfnWndProc = window_proc;
+    type.hInstance = instance;
+    type.lpszClassName = window_class;
+    type.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    if (!RegisterClassW(&type)) throw std::runtime_error("无法注册 ArcDeck Studio 窗口");
+    window_ = CreateWindowExW(0, window_class, L"ArcDeck Studio", WS_OVERLAPPEDWINDOW,
+                              CW_USEDEFAULT, CW_USEDEFAULT, 1200, 840, nullptr, nullptr, instance, this);
+    if (!window_) throw std::runtime_error("无法创建 ArcDeck Studio 窗口");
+    worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
+    auto environment_callback = callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
+      HRESULT, ICoreWebView2Environment *>([this](HRESULT status, auto *environment) {
+        if (!IsWindow(window_)) return E_ABORT;
+        if (FAILED(status) || !environment) { error(L"无法初始化 WebView2 环境。"); return S_OK; }
+        auto controller_callback = callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+          HRESULT, ICoreWebView2Controller *>([this](HRESULT result, auto *controller) {
+            if (!IsWindow(window_)) return E_ABORT;
+            if (FAILED(result) || !controller) { error(L"无法创建 WebView2 控件。"); return S_OK; }
+            controller_ = controller;
+            if (FAILED(controller_->get_CoreWebView2(&view_)) || !view_ || FAILED(wire()))
+              error(L"无法初始化 ArcDeck Studio 页面。");
+            else fitted();
+            return S_OK;
+          });
+        if (FAILED(environment->CreateCoreWebView2Controller(window_, controller_callback.Get())))
+          error(L"无法启动 WebView2 控件。");
+        return S_OK;
+      });
+    SetTimer(window_, startup_timer, 20000, nullptr);
+    if (FAILED(create(nullptr, profile.c_str(), nullptr, environment_callback.Get())))
+      error(L"无法启动 WebView2 Runtime。");
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+    worker_.request_stop();
+    worker_.join();
+    if (controller_) controller_->Close();
+    view_.Reset();
+    controller_.Reset();
+    return int(msg.wParam);
+  }
+};
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+  int argc{};
+  auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  const bool smoke = argv && argc == 2 && std::wstring_view(argv[1]) == L"--smoke-test";
+  if (argv) LocalFree(argv);
+  try {
+    const auto directory = exe_path();
+    const auto loader_path = directory / L"WebView2Loader.dll";
+    const auto loader = LoadLibraryExW(loader_path.c_str(), nullptr,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!loader) throw std::runtime_error("WebView2Loader.dll 缺失或无法加载，请重新安装 ArcDeck Studio");
+    const auto probe = std::bit_cast<decltype(&GetAvailableCoreWebView2BrowserVersionString)>(
+      GetProcAddress(loader, "GetAvailableCoreWebView2BrowserVersionString"));
+    const auto create = std::bit_cast<decltype(&CreateCoreWebView2EnvironmentWithOptions)>(
+      GetProcAddress(loader, "CreateCoreWebView2EnvironmentWithOptions"));
+    if (!probe || !create) throw std::runtime_error("WebView2Loader.dll 与 ArcDeck Studio 不兼容");
+    if (!runtime_ready(probe)) return 0;
+    const auto assets = directory / L"app";
+    if (!std::filesystem::is_regular_file(assets / L"index.html")) throw std::runtime_error("ArcDeck Studio 的 web 资源缺失");
+    const auto profile = app_data() / L"WebView2";
+    std::filesystem::create_directories(profile);
+    StudioHost host(assets, directory / L"ArcDeckPortHelper.exe", smoke);
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
+      throw std::runtime_error("无法初始化 Windows 窗口服务");
+    struct ComScope { ~ComScope() { CoUninitialize(); } } com;
+    return host.open(instance, create, profile);
+  } catch (const std::exception &e) {
+    if (!smoke) MessageBoxW(nullptr, wide(e.what()).c_str(), L"ArcDeck Studio", MB_OK | MB_ICONERROR);
+    return 1;
+  }
+}

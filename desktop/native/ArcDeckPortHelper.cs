@@ -26,7 +26,7 @@ public class Inventory {
 }
 public class Request {
     public int schema = 1, role;
-    public string serial, managementPort;
+    public string serial, managementPort, primeId, primePort;
     public Inventory inventory;
 }
 public class Change {
@@ -62,7 +62,7 @@ public static class Planner {
         return n;
     }
     public static Plan Build(Request r) {
-        if(r==null || r.schema!=1 || (r.role!=1 && r.role!=2) || r.inventory==null || r.serial==null || !Regex.IsMatch(r.serial,"^[0-9A-Fa-f]{16}$"))
+        if(r==null || r.schema!=1 || (r.role!=1 && r.role!=2) || r.inventory==null)
             throw new Exception("设备角色或身份无效");
         var inv=r.inventory;
         if(inv.ports==null || inv.reserved==null || inv.live==null || inv.ports.Count>10000 || inv.ports.Any(p=>p==null || String.IsNullOrEmpty(p.id) || String.IsNullOrEmpty(p.parent)))
@@ -71,6 +71,48 @@ public static class Planner {
             throw new Exception("设备实例重复");
         foreach(var p in inv.ports) Number(p.port);
         if(inv.reserved.Concat(inv.live).Any(n=>n<1 || n>4096)) throw new Exception("系统端口记录无效");
+        var plan=new Plan {role=r.role,touch=r.role==1?"COM3":"COM4"};
+        var taken=new HashSet<int>(inv.reserved.Concat(inv.live).Concat(inv.ports.Select(p=>Number(p.port))).Concat(new[]{3,4,21,22}));
+        Func<string> allocate=()=> {for(int n=30;n<=4096;n++) if(taken.Add(n)) return "COM"+n; throw new Exception("COM30 以上没有可用编号");};
+        var devices=SelectPorts(r,plan);
+        var own=new HashSet<string>(devices.Select(p=>p.Item1.id),StringComparer.OrdinalIgnoreCase);
+        var goals=new HashSet<string>(devices.Select(p=>p.Item2).Where(p=>p!=null),StringComparer.OrdinalIgnoreCase);
+        var conflicts=inv.ports.Where(p=>goals.Contains(p.port) && !own.Contains(p.id)).OrderBy(p=>p.id,StringComparer.Ordinal).ToList();
+        foreach(var p in conflicts) {
+            var next=allocate();
+            plan.changes.Add(new Change {id=p.id,from=p.port,to=next,label=p.label,kind="conflict",friendly=Regex.Replace(p.label??p.id,@"\s*\(COM\d+\)$", "")+" ("+next+")"});
+        }
+        foreach(var pair in devices) {
+            var destination=pair.Item2;
+            if(destination==null) plan.management=destination=allocate();
+            var friendly=pair.Item4+" ("+destination+")";
+            if(pair.Item1.port!=destination || pair.Item1.friendly!=friendly)
+                plan.changes.Add(new Change {id=pair.Item1.id,from=pair.Item1.port,to=destination,label=pair.Item1.label,kind=pair.Item3,friendly=friendly});
+        }
+        foreach(int n in TargetNumbers(plan)) {
+            var owners=inv.ports.Where(p=>Number(p.port)==n).ToList();
+            if(inv.live.Contains(n) && !owners.Any(p=>p.present)) throw new Exception("COM"+n+" 正被无法识别的驱动使用，未修改任何端口");
+            if(inv.reserved.Contains(n) && owners.Count==0) plan.stale.Add(n);
+            if(!inv.reserved.Contains(n)) plan.claims.Add(n);
+        }
+        plan.needsAdmin=plan.changes.Count>0 || plan.stale.Count>0 || plan.claims.Count>0;
+        return plan;
+    }
+    public static IEnumerable<int> TargetNumbers(Plan plan) {
+        return new[]{plan.touch,plan.lighting,plan.management}.Where(p=>p!=null).Select(Number);
+    }
+    static Tuple<Port,string,string,string>[] SelectPorts(Request r,Plan plan) {
+        var inv=r.inventory;
+        if(r.primeId!=null) {
+            Number(r.primePort);
+            var port=inv.ports.SingleOrDefault(p=>String.Equals(p.id,r.primeId,StringComparison.OrdinalIgnoreCase));
+            if(port==null || !port.present || port.disabled || port.port!=r.primePort ||
+                !Regex.IsMatch(port.id,@"^USB\\VID_0416&PID_1100&MI_01\\",RegexOptions.IgnoreCase) ||
+                !Regex.IsMatch(port.parent,@"^USB\\VID_0416&PID_1100\\",RegexOptions.IgnoreCase))
+                throw new Exception("未识别到指定的 PRIME Touch 虚拟串口");
+            return new[]{Tuple.Create(port,plan.touch,"touch","PRIME Touch "+r.role+"P")};
+        }
+        if(r.serial==null || !Regex.IsMatch(r.serial,"^[0-9A-Fa-f]{16}$")) throw new Exception("设备身份无效");
         Number(r.managementPort);
         var parent="USB\\VID_AFF1&PID_"+(r.role==1?"52A5":"52A6")+"\\"+r.serial;
         var siblings=inv.ports.Where(p=>String.Equals(p.parent,parent,StringComparison.OrdinalIgnoreCase) && p.present).ToList();
@@ -82,31 +124,13 @@ public static class Planner {
         var game=find("00"); var manager=find("02"); var light=find("04");
         if(!String.Equals(manager.port,r.managementPort,StringComparison.OrdinalIgnoreCase)) throw new Exception("管理接口身份不一致，请重新连接");
         if(siblings.Count!=3 || siblings.Any(p=>p.disabled)) throw new Exception("设备接口不完整或已禁用");
-        var plan=new Plan {role=r.role,serial=r.serial.ToUpperInvariant(),managementId=manager.id,touch=r.role==1?"COM3":"COM4",lighting=r.role==1?"COM21":"COM22"};
-        var fixedNumbers=new HashSet<int>(new[]{3,4,21,22});
-        var taken=new HashSet<int>(inv.reserved.Concat(inv.live).Concat(inv.ports.Select(p=>Number(p.port))).Concat(fixedNumbers));
-        Func<string> allocate=()=> {for(int n=30;n<=4096;n++) if(taken.Add(n)) return "COM"+n; throw new Exception("COM30 以上没有可用编号");};
-        var own=new HashSet<string>(siblings.Select(p=>p.id),StringComparer.OrdinalIgnoreCase);
-        var goals=new HashSet<string>(new[]{plan.touch,plan.lighting},StringComparer.OrdinalIgnoreCase);
-        var conflicts=inv.ports.Where(p=>goals.Contains(p.port) && !own.Contains(p.id)).OrderBy(p=>p.id,StringComparer.Ordinal).ToList();
-        foreach(var p in conflicts) {
-            var next=allocate();
-            plan.changes.Add(new Change {id=p.id,from=p.port,to=next,label=p.label,kind="conflict",friendly=Regex.Replace(p.label??p.id,@"\s*\(COM\d+\)$", "")+" ("+next+")"});
-        }
-        plan.management=Number(manager.port)>=30 && inv.ports.Count(p=>p.port==manager.port)==1 ? manager.port : allocate();
-        foreach(var pair in new[]{Tuple.Create(manager,plan.management,"management","管理"),Tuple.Create(game,plan.touch,"touch","触摸"),Tuple.Create(light,plan.lighting,"lighting","灯光")}) {
-            var friendly="ArcDeck "+r.role+"P "+pair.Item4+" ("+pair.Item2+")";
-            if(pair.Item1.port!=pair.Item2 || pair.Item1.friendly!=friendly)
-                plan.changes.Add(new Change {id=pair.Item1.id,from=pair.Item1.port,to=pair.Item2,label=pair.Item1.label,kind=pair.Item3,friendly=friendly});
-        }
-        foreach(int n in new[]{Number(plan.touch),Number(plan.lighting),Number(plan.management)}) {
-            var owners=inv.ports.Where(p=>Number(p.port)==n).ToList();
-            if(inv.live.Contains(n) && !owners.Any(p=>p.present)) throw new Exception("COM"+n+" 正被无法识别的驱动使用，未修改任何端口");
-            if(inv.reserved.Contains(n) && owners.Count==0) plan.stale.Add(n);
-            if(!inv.reserved.Contains(n)) plan.claims.Add(n);
-        }
-        plan.needsAdmin=plan.changes.Count>0 || plan.stale.Count>0 || plan.claims.Count>0;
-        return plan;
+        plan.serial=r.serial.ToUpperInvariant();
+        plan.managementId=manager.id;
+        plan.lighting=r.role==1?"COM21":"COM22";
+        plan.management=Number(manager.port)>=30 && inv.ports.Count(p=>p.port==manager.port)==1 ? manager.port : null;
+        return new[]{Tuple.Create(manager,plan.management,"management","ArcDeck "+r.role+"P 管理"),
+            Tuple.Create(game,plan.touch,"touch","ArcDeck "+r.role+"P 触摸"),
+            Tuple.Create(light,plan.lighting,"lighting","ArcDeck "+r.role+"P 灯光")};
     }
     public static string Fingerprint(Inventory i) {
         var text=String.Join("\n",i.ports.OrderBy(p=>p.id,StringComparer.Ordinal).Select(p=>p.id+"|"+p.parent+"|"+p.port+"|"+p.friendly+"|"+p.present+"|"+p.disabled))+
@@ -162,7 +186,7 @@ public static class Transaction {
         }
         if(result.ok) {
             try {var after=system.Scan();
-                if(plan.changes.Any(c=>!after.ports.Any(p=>p.id==c.id && p.port==c.to)) || new[]{Planner.Number(plan.touch),Planner.Number(plan.lighting),Planner.Number(plan.management)}.Any(n=>!after.reserved.Contains(n))) throw new Exception("驱动恢复后端口记录未保持一致");
+                if(plan.changes.Any(c=>!after.ports.Any(p=>p.id==c.id && p.port==c.to)) || Planner.TargetNumbers(plan).Any(n=>!after.reserved.Contains(n))) throw new Exception("驱动恢复后端口记录未保持一致");
             }catch(Exception e){result.ok=false;result.rollbackComplete=false;result.restartRequired=true;result.error=e.Message+"，请重启电脑后重新应用。";}
         }
         result.message=result.ok ? "COM 口适配完成，建议手动重启电脑后再打开游戏。" : result.rollbackComplete ? "改号失败，已恢复原编号。" : "改号失败，部分恢复未完成；请手动重启电脑并查看备份记录。";

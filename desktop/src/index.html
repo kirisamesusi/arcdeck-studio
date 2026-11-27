@@ -465,10 +465,17 @@
             1P：触摸 COM3、灯光 COM21；2P：触摸 COM4、灯光 COM22。管理接口使用
             COM30 以上的空闲编号。
           </p>
-          <p data-cap="com-prime">
+          <p data-cap="com-prime !no-keys">
             PRIME 触摸板的虚拟串口按 Keys 的角色改号：1P → COM3，2P →
             COM4（与 Curva 相同的注册表逻辑）。
           </p>
+          <label data-cap="com-prime !rp2040" for="com-prime-role">
+            触摸板目标端口
+            <select id="com-prime-role">
+              <option value="1">1P · COM3</option>
+              <option value="2">2P · COM4</option>
+            </select>
+          </label>
           <p class="hint">
             占用目标编号的其他设备将移到 COM30
             以上，包括未连接设备保留的编号。请先关闭游戏和串口工具；应用时需要

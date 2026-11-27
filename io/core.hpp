@@ -48,16 +48,22 @@ struct GameButtons {
 struct Board {
   int role{};
   bool declares_prime{};
-  std::wstring serial, location, hub, input, output, management;
+  std::wstring serial{}, location{}, hub{}, input{}, output{}, management{};
+  int psoc_link{-1};
+  uint64_t arrival{};
 };
 
 struct Prime {
-  std::wstring location, hub, port, interface_path;
+  std::wstring location{}, hub{}, port{}, interface_path{};
+  std::wstring hid{};
+  bool bootloader{};
+  uint16_t hid_input_size{64}, hid_output_size{64};
+  std::wstring port_instance{};
 };
 
 struct Binding {
   bool present{}, valid{true};
-  std::wstring serial, prime_location;
+  std::wstring serial{}, prime_location{};
 };
 
 struct Choice {
@@ -69,7 +75,9 @@ struct Choice {
 
 bool valid_serial(const std::wstring &text);
 bool valid_location(const std::wstring &text);
+const Prime *paired_prime(const Board &board, const std::vector<Board> &boards,
+                          const std::vector<Prime> &primes, const Binding &binding, const Binding &other);
 Choice choose(const std::vector<Board> &boards, const std::vector<Prime> &primes,
-              int role, const Binding &binding);
+              int role, const Binding &binding, const Binding &other = {});
 
 }

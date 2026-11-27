@@ -36,12 +36,12 @@
 
 | op | args | result |
 |---|---|---|
-| `hello` | `[{v:1, client:"arcdeck-studio"}]` | `{v:1, host, capabilities:{desktop:true, prime:true}}` |
+| `hello` | `[{v:1, client:"arcdeck-studio"}]` | `{v:1, host, capabilities:{desktop:true, prime:true, roleRestart:true}}` |
 | `inventory` | `[]` | `{boards:[Board], primes:[Prime], unavailable?:bool}` |
 | `ports` | `[]` | 兼容保留 |
 | `connect` | `[path]`（Board.path 或 Prime.path） | `ConnectionState`（同时推送 `connection` 事件） |
 | `disconnect` | `[]` | `true` |
-| `action` | `[name, arg?]`：`read` `apply` `save` `calibrate` `psoc-link-read` `psoc-link-apply` `lighting-read` `lighting-apply` `maintenance` `lights` `bootsel` | 设备读回 |
+| `action` | `[name, arg?]`：`read` `apply` `save` `calibrate` `psoc-link-read` `psoc-link-apply` `lighting-read` `lighting-apply` `maintenance` `lights` `bootsel` `restart` | 设备读回 |
 | `bind-board` | `[boardPath, "auto"\|"psoc"\|primeLocation]` | `bool`（写 `%LOCALAPPDATA%\ArcDeck\p1.ini/p2.ini`） |
 | `migrate-binding` | `[{serial, from, to}]` | `bool`：双 1P 向导改角色后把 `p<from>.ini` 迁到 `p<to>.ini`；目标角色已绑定其他手台时报错 |
 | `export-config` | `[payload, metadata, format]` | `bool` |
@@ -51,7 +51,7 @@
 | `enter-boot` / `install-firmware` | `[]` | 见 §5 |
 | `load-preferences` / `save-preferences` | `[]` / `[prefs]` | prefs |
 | `toggle-maximize` | `[]` | `bool` |
-| `com-capabilities` / `com-current` / `com-preview` / `com-apply` | 同 alpha.12 | 端口助手 `ArcDeckPortHelper.exe` |
+| `com-capabilities` / `com-current` / `com-preview` / `com-apply` | 保留原通道，单独连接 PRIME Touch 时 `com-preview` 接收 `[1\|2]` | 端口助手 `ArcDeckPortHelper.exe`。Curva 适配触摸、灯光和管理串口。Prime 合一按 Keys 的当前角色适配 PRIME 触摸串口，独立触摸板按预览所选角色适配。 |
 
 `ConnectionState`：
 
@@ -71,7 +71,9 @@
 `Board`：`{role, serial, declaresPrime, path, location, hub, hid, live, pinned, selected, primePort, pairNeeded, primeLocation, backend:"psoc"|"prime", label, offline?}`。
 `Prime`：`{port, location, hub, path?}`；`path` 存在表示可不经 Prime Keys 单独连接（`prime-touch-only`）。
 
-### 3.2 PRIME Touch（宿主经 `ArcDeckDiscover --prime-bridge` 收发 64B HID）
+双 1P 向导保存目标板的新角色后调用 `action("restart")`。宿主发送管理协议 v1 的命令 `17`，前端等待同一序列号以 PID `0x52A6` 重新枚举后迁移绑定。
+
+### 3.2 PRIME Touch（宿主与 `ArcDeckDiscover --prime-bridge` 共用原生 64B HID 实现）
 
 | op | args | result / 说明 |
 |---|---|---|

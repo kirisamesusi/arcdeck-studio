@@ -15,7 +15,7 @@ void mai2_io_touch_update(uint8_t player_one, uint8_t player_two);
 void mai2_io_touch_set_sens();
 HRESULT mai2_io_led_init();
 void mai2_io_led_gs_update(uint8_t player, const uint8_t *rgb_speed);
-void mai2_io_led_set_fet_output(uint8_t player, const uint8_t *three_bytes);
+HRESULT mai2_io_led_set_fet_output(uint8_t player, const uint8_t *three_bytes);
 void mai2_io_led_billboard_set(uint8_t player, const uint8_t *rgb);
 void mai2_io_led_cam_set();
 void mai2_io_led_dc_update();

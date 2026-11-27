@@ -139,7 +139,8 @@ function updateControls() {
     sim ||
     busy ||
     !comAvailable ||
-    !(caps.has("serial-curva") || caps.has("com-prime"));
+    !(caps.has("serial-curva") || (caps.has("com-prime") && currentCom?.current?.touch));
+  $("com-prime-role").disabled = !connected || busy;
   $("psoc-baud").disabled = $("apply-psoc-baud").disabled =
     !connected || busy || !psocLinkReady;
   $("batch-selected").disabled = !rp || busy || !selected.size || !curva;
@@ -1943,7 +1944,9 @@ function onConnection(s) {
     refreshCurrentCom().catch(() => {});
 }
 function renderComTargets() {
-  const role = currentCom?.role || config?.role;
+  const role = backend === "prime-touch-only"
+    ? $("com-prime-role").value
+    : currentCom?.role || config?.role;
   text("com-role", !connected ? "待连接" : role ? role + "P" : "—");
   for (const [kind, id] of [
     ["touch", "com-touch"],
@@ -1963,6 +1966,7 @@ async function refreshCurrentCom() {
   ) {
     currentCom = value;
     renderComTargets();
+    controls();
   }
 }
 function showComStatus(state) {
@@ -1971,9 +1975,12 @@ function showComStatus(state) {
   const plan = state.plan;
   if (plan) {
     $("com-details").hidden = false;
-    const lines = [
-      `${plan.role}P：触摸 ${plan.touch} / 灯光 ${plan.lighting} / 管理 ${plan.management}`,
-    ];
+    const ports = [
+      ["触摸", plan.touch],
+      ["灯光", plan.lighting],
+      ["管理", plan.management],
+    ].filter(([, port]) => port).map(([label, port]) => `${label} ${port}`);
+    const lines = [`${plan.role}P：${ports.join(" / ")}`];
     for (const change of plan.changes)
       lines.push(
         `${change.kind === "conflict" ? "腾出占用" : "本设备"}：${change.label}  ${change.from} → ${change.to}`,
@@ -2488,6 +2495,7 @@ function renderBindingChoices() {
   if (!board?.declaresPrime)
     picker.add(new Option("固定此 RP2040（不绑定 PRIME）", "psoc"));
   for (const prime of inventory.primes) {
+    if (!board?.declaresPrime || prime.mode === "bootloader" || !prime.location) continue;
     const sameHub = board?.hub && board.hub === prime.hub;
     picker.add(
       new Option(
@@ -2592,6 +2600,7 @@ bind("bind-board", async () => {
     await refresh();
   }
 });
+$("com-prime-role").addEventListener("change", renderComTargets);
 bind("adapt-com", async () => {
   if (pendingInline.size) throw Error("请等待灵敏度修改完成后再适配端口");
   if (config && Number($("role").value) !== config.role)
@@ -2601,7 +2610,9 @@ bind("adapt-com", async () => {
   text("com-log", "");
   showComStatus({ message: "正在读取设备角色并检查端口…" });
   try {
-    const preview = await api.call("com-preview");
+    const preview = backend === "prime-touch-only"
+      ? await api.call("com-preview", Number($("com-prime-role").value))
+      : await api.call("com-preview");
     currentCom = { role: preview.plan.role, current: preview.current };
     renderComTargets();
     if (!(await confirmCom(preview))) {
@@ -2631,6 +2642,7 @@ function confirmCom(preview) {
     ["lighting", "灯光"],
     ["management", "管理"],
   ]) {
+    if (!preview.plan[kind]) continue;
     const row = document.createElement("div");
     row.className = "com-change-row";
     for (const value of [

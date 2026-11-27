@@ -1,0 +1,708 @@
+#include "studio_backend.hpp"
+#include "studio_config.hpp"
+
+#include <algorithm>
+#include <shellapi.h>
+
+namespace arcdeck {
+namespace {
+std::wstring upper(std::wstring value) {
+  for (auto &letter : value)
+    if (letter >= L'a' && letter <= L'z') letter -= L'a' - L'A';
+  return value;
+}
+
+std::array<Binding, 2> bindings() { return {load_binding(1), load_binding(2)}; }
+
+bool is_keys(const Board &board) { return board.declares_prime && board.psoc_link != 1; }
+
+const Board &find_board(const Inventory &devices, const std::wstring &path) {
+  const Board *match = nullptr;
+  for (const auto &board : devices.boards) if (board.management == path && !path.empty()) {
+    if (match) throw std::runtime_error("管理接口不唯一，请刷新后重试");
+    match = &board;
+  }
+  if (!match || std::count_if(devices.boards.begin(), devices.boards.end(), [&](const auto &board) {
+    return board.serial == match->serial;
+  }) != 1) throw std::runtime_error("找不到唯一的 RP2040 管理接口");
+  return *match;
+}
+
+const Prime &find_prime(const Inventory &devices, const std::wstring &place, bool allow_boot) {
+  const Prime *match = nullptr;
+  for (const auto &prime : devices.primes)
+    if ((!prime.bootloader || allow_boot) && prime.location == place && !prime.hid.empty()) {
+      if (match) throw std::runtime_error("PRIME USB 位置不唯一，请刷新后重试");
+      match = &prime;
+    }
+  if (!match) throw std::runtime_error("找不到指定 USB 位置的 PRIME 触摸板");
+  return *match;
+}
+
+Path binding_path(unsigned role) { return app_data() / (L"p" + std::to_wstring(role) + L".ini"); }
+
+bool slot_busy(const Inventory &inventory, unsigned role) {
+  return std::any_of(inventory.boards.begin(), inventory.boards.end(), [&](const auto &board) {
+    return unsigned(board.role) == role && read_live_status(board.serial) >= 0;
+  });
+}
+
+void remove_binding(const Path &path) {
+  if (!DeleteFileW(path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND &&
+      GetLastError() != ERROR_PATH_NOT_FOUND)
+    throw std::runtime_error("无法删除玩家绑定");
+}
+
+class BindingLock {
+  Handle mutex_{CreateMutexW(nullptr, FALSE, L"Local\\ArcDeckStudioBindings")};
+public:
+  BindingLock() {
+    const auto result = WaitForSingleObject(mutex_, 3000);
+    if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) throw std::runtime_error("玩家绑定正在更新");
+  }
+  ~BindingLock() { ReleaseMutex(mutex_); }
+};
+
+class Maintenance {
+  Management &channel_;
+public:
+  explicit Maintenance(Management &channel) : channel_(channel) {
+    constexpr std::array<uint8_t, 1> on{1};
+    channel_.request(10, on);
+  }
+  ~Maintenance() {
+    if (channel_.connected()) try {
+      constexpr std::array<uint8_t, 1> off{0};
+      channel_.request(10, off, 200);
+    } catch (const std::exception &) {}
+  }
+};
+
+Json load_preferences() {
+  try {
+    auto file = app_data() / L"preferences.json";
+    const auto roaming = environment(L"APPDATA");
+    if (!std::filesystem::exists(file) && !roaming.empty())
+      file = Path(roaming) / L"ArcDeck Studio" / L"preferences.json";
+    auto saved = Json::parse(file_text(file, 32768));
+    if (saved.get("lightingConfigured").null()) saved["lightingConfigured"] = true;
+    return preferences(saved);
+  } catch (const std::exception &) { return preferences(); }
+}
+
+void save_preferences(const Json &prefs) {
+  std::filesystem::create_directories(app_data());
+  write_text_atomic(app_data() / L"preferences.json", prefs.dump() + "\n");
+}
+
+Json current_ports(const Json &scan, const Board &board) {
+  const auto parent = std::wstring(L"USB\\VID_AFF1&PID_") + (board.role == 1 ? L"52A5\\" : L"52A6\\") + board.serial;
+  Json current = Object{};
+  for (const auto &port : scan.get("ports").array()) {
+    if (!port.get("present").boolean() || upper(wide(port.get("parent").string())) != parent) continue;
+    const auto id = upper(wide(port.get("id").string()));
+    for (const auto &[mi, kind] : {std::pair{L"&MI_00\\", "touch"},
+                                  {L"&MI_02\\", "management"}, {L"&MI_04\\", "lighting"}}) {
+      if (id.find(mi) == std::wstring::npos) continue;
+      if (!current.get(kind).null()) throw std::runtime_error("COM 设备接口不唯一");
+      current[kind] = port.get("port");
+    }
+  }
+  if (current.object().size() != 3 || current.get("management").string() != utf8(board.management))
+    throw std::runtime_error("未完整识别当前板卡的三个 COM 接口");
+  return current;
+}
+
+void save_text(const Path &file, const std::string &text) {
+  write_text_atomic(file, text);
+}
+
+bool accept(HWND owner, const std::wstring &message, const wchar_t *title) {
+  return MessageBoxW(owner, message.c_str(), title, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK;
+}
+}
+
+StudioBackend::StudioBackend(HWND window, Path helper, Event event)
+  : window_(window), helper_(std::move(helper)), event_(std::move(event)) {}
+
+StudioBackend::~StudioBackend() { disconnect(false); }
+
+std::string StudioBackend::serial() const { return utf8(board_.serial); }
+unsigned StudioBackend::kind() const {
+  if (backend_ == "curva") return 1;
+  if (channel_.connected()) return 2;
+  return 0;
+}
+
+Json StudioBackend::discovery(bool ports) {
+  const auto devices = inventory();
+  const auto saved = bindings();
+  Array boards, primes, entries;
+  for (const auto &board : devices.boards) {
+    const auto &binding = saved[board.role - 1];
+    const auto choice = choose(devices.boards, devices.primes, board.role, binding, saved[2 - board.role]);
+    const bool selected = choice.board == &board;
+    const auto *prime = paired_prime(board, devices.boards, devices.primes, binding, saved[2 - board.role]);
+    const auto serial = utf8(board.serial), path = utf8(board.management);
+    const auto label = path + " · " + (is_keys(board) ? "Prime Zero Keys" : "Curva Zero") + " · " +
+      std::to_string(board.role) + "P · " + serial.substr(10);
+    Json entry = Object{{"role", board.role}, {"serial", serial}, {"path", path},
+      {"declaresPrime", board.declares_prime}, {"psocLink", board.psoc_link},
+      {"location", utf8(board.location)}, {"hub", utf8(board.hub)}, {"hid", !board.input.empty()},
+      {"live", read_live_status(board.serial)}, {"pinned", binding.present && binding.valid && binding.serial == board.serial},
+      {"selected", selected}, {"primePort", prime ? utf8(prime->port) : ""},
+      {"primeLocation", prime ? utf8(prime->location) : ""}, {"pairNeeded", is_keys(board) && !prime},
+      {"backend", is_keys(board) ? "prime" : "psoc"}, {"label", label}};
+    if (!path.empty()) entries.push_back(entry);
+    boards.push_back(std::move(entry));
+  }
+  for (unsigned role = 1; role <= 2; ++role) {
+    const auto &bound = saved[role - 1];
+    if (!bound.present || !bound.valid || std::any_of(devices.boards.begin(), devices.boards.end(), [&](const auto &board) {
+          return unsigned(board.role) == role && board.serial == bound.serial;
+        })) continue;
+    boards.emplace_back(Object{{"role", role}, {"serial", utf8(bound.serial)}, {"offline", true},
+      {"pinned", true}, {"selected", false}, {"path", ""}, {"live", read_live_status(bound.serial)},
+      {"primeLocation", utf8(bound.prime_location)}, {"backend", bound.prime_location.empty() ? "psoc" : "prime"}});
+  }
+  for (const auto &prime : devices.primes) {
+    auto entry = prime_json(prime);
+    entry["label"] = std::string(prime.bootloader ? "PRIME Touch · Bootloader" : "PRIME Touch") +
+                      " · " + (prime.port.empty() ? utf8(prime.location) : utf8(prime.port));
+    if (!entry.get("path").string().empty()) entries.push_back(entry);
+    primes.push_back(std::move(entry));
+  }
+  if (ports) return entries;
+  return Object{{"boards", std::move(boards)}, {"primes", std::move(primes)}};
+}
+
+Json StudioBackend::connect(const std::string &path) {
+  disconnect(false);
+  const auto devices = inventory();
+  const Prime *touch = nullptr;
+  Json config;
+  try {
+    if (path.starts_with("PRIME:")) {
+      const auto place = wide(std::string_view(path).substr(6));
+      if (!valid_location(place)) throw std::runtime_error("PRIME USB 位置无效");
+      touch = &find_prime(devices, place, true);
+      backend_ = "prime-touch-only";
+      info_ = Object{{"product", "PrimeTouch"}, {"serial", ""}, {"version", "—"},
+                     {"psocLink", 0}, {"touchSupported", 0}};
+    } else {
+      board_ = find_board(devices, wide(path));
+      channel_.open(board_.management);
+      const auto reply = channel_.request(1);
+      info_ = Json::parse(std::string_view(reinterpret_cast<const char *>(reply.data()), reply.size()));
+      const auto &product = info_.get("product").string();
+      const bool keys = product == "ArcDeck Prime Zero Keys";
+      if ((!keys && product != "Curva RP2040-Zero" && product != "ArcDeck Curva Zero") ||
+          info_.get("protocol").integer() != 1 ||
+          info_.get("schema").integer() != 1 || info_.get("bootRole").integer() != unsigned(board_.role) ||
+          upper(wide(info_.get("serial").string())) != board_.serial)
+        throw std::runtime_error("设备身份或管理协议版本不匹配");
+      backend_ = keys ? "prime-keys-only" : "curva";
+      config = decode_config(channel_.request(3));
+      constexpr std::array<uint8_t, 1> on{1};
+      channel_.request(9, on);
+      const auto saved = bindings();
+      auto confirmed = devices.boards;
+      if (keys && !info_.get("psocLink").null() && info_.get("psocLink").integer() == 0) {
+        // Let the game verify this attachment while Studio owns its management COM port.
+        const auto identity = keys_identity_name(board_);
+        if (board_.declares_prime && !identity.empty())
+          keys_identity_.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                                  0, 1, identity.c_str()));
+        auto &current = *std::find_if(confirmed.begin(), confirmed.end(),
+          [&](const auto &candidate) { return candidate.serial == board_.serial; });
+        current.psoc_link = 0;
+        touch = paired_prime(current, confirmed, devices.primes, saved[board_.role - 1], saved[2 - board_.role]);
+      }
+      if (touch && !touch->hid.empty()) {
+        backend_ = "prime-combo";
+      } else touch = nullptr;
+    }
+    Json prime_state;
+    if (touch) {
+      prime_ = std::make_unique<PrimeChannel>(*touch, event_);
+      controls_ = std::make_unique<PrimeControls>(*prime_);
+      std::string version;
+      if (!touch->bootloader && !prime_game_active(*touch)) version = controls_->version();
+      prime_state = Object{{"connected", true}, {"fw", version}, {"port", utf8(touch->port)},
+                           {"location", utf8(touch->location)}, {"mode", touch->bootloader ? "bootloader" : "ap"}};
+      if (backend_ == "prime-touch-only") info_["version"] = version.empty() ? (touch->bootloader ? "Bootloader" : "—") : version;
+    }
+    path_ = path;
+    next_snapshot_ = 0;
+    Json state = Object{{"connected", true}, {"backend", backend_}, {"path", path}, {"info", info_},
+                        {"config", config}, {"prime", prime_state}};
+    event_("connection", state);
+    if (channel_.connected()) sync_lighting(load_preferences());
+    if (update_.copied && channel_.connected()) {
+      const bool same = board_.serial == update_.serial && info_.get("version").string() == update_.version &&
+                        kind() == update_.kind;
+      event_("update-result", Object{{"ok", same}, {"message", same
+        ? "已重新连接并核对板卡序列号及固件版本" : "重新连接的板卡或固件版本与更新目标不匹配"}});
+      if (same) update_ = {};
+    }
+    return state;
+  } catch (...) {
+    disconnect();
+    throw;
+  }
+}
+
+void StudioBackend::disconnect(bool notify) {
+  controls_.reset();
+  prime_.reset();
+  keys_identity_.reset();
+  if (channel_.connected()) try {
+    constexpr std::array<uint8_t, 1> off{0};
+    channel_.request(9, off, 150);
+  } catch (const std::exception &) {}
+  channel_.close();
+  path_.clear();
+  backend_.clear();
+  info_ = {};
+  board_ = {};
+  binary_ = {};
+  reviewed_com_ = {};
+  lighting_pending_ = false;
+  if (notify) event_("connection", Object{{"connected", false}});
+}
+
+bool StudioBackend::game() {
+  return channel_.connected() && (read_live_status(board_.serial) >= 0 ||
+    decode_snapshot(channel_.request(2)).get("game").boolean());
+}
+
+Json StudioBackend::action(const std::string &name, const Json &arg) {
+  if (!channel_.connected()) throw std::runtime_error("尚未连接 RP2040 管理接口");
+  if (name == "read") return decode_config(channel_.request(3));
+  if (name == "snapshot") return decode_snapshot(channel_.request(2));
+  if (name == "lights") { channel_.request(7, byte_array(arg, 27)); return true; }
+  if (name == "maintenance") {
+    const std::array<uint8_t, 1> mode{uint8_t(arg.boolean())};
+    channel_.request(10, mode);
+    return true;
+  }
+  if (name == "lighting-read" || name == "lighting-apply") {
+    if (info_.get("lightingPolicy").null() || info_.get("lightingPolicy").integer() != 1)
+      return Object{{"supported", false}};
+    if (name == "lighting-read") return decode_lighting(channel_.request(11));
+    const auto payload = encode_lighting(preferences(arg));
+    channel_.request(12, payload);
+    auto actual = decode_lighting(channel_.request(11));
+    if (encode_lighting(actual) != payload) throw std::runtime_error("灯光策略读回不一致");
+    if (actual.get("dirty").boolean()) try {
+      const Maintenance maintenance(channel_);
+      channel_.request(13, {}, 2000);
+    } catch (const DeviceStatus &e) { if (e.status != 3) throw; }
+    actual = decode_lighting(channel_.request(11));
+    actual["saved"] = !actual.get("dirty").boolean();
+    return actual;
+  }
+  if (name == "calibrate" || name.starts_with("psoc-link-")) {
+    if (backend_ != "curva" || info_.get("psocLink").null() || info_.get("psocLink").integer() != 1) {
+      if (name == "psoc-link-read") return Object{{"supported", false}};
+      throw std::runtime_error("当前手台没有 PSoC 触摸链路");
+    }
+    if (name == "psoc-link-read") {
+      const auto data = channel_.request(14);
+      const auto baud = le(data, 0, 4);
+      if (data.size() != 4 || (baud != 230400 && baud != 222222))
+        throw std::runtime_error("设备返回了无效的 PSoC 速率");
+      return Object{{"supported", true}, {"baud", baud}};
+    }
+    const Maintenance maintenance(channel_);
+    if (name == "calibrate") { channel_.request(5); return true; }
+    const auto baud = arg.integer();
+    if (name != "psoc-link-apply" || (baud != 230400 && baud != 222222))
+      throw std::runtime_error("设备不支持此触摸速率");
+    Bytes bytes;
+    append_le(bytes, baud, 4);
+    channel_.request(15, bytes);
+    if (channel_.request(14) != bytes) throw std::runtime_error("PSoC 速率读回不一致");
+    channel_.request(16, {}, 2000);
+    return Object{{"supported", true}, {"baud", baud}};
+  }
+  if (name == "apply") {
+    const auto payload = encode_config(arg);
+    const Maintenance maintenance(channel_);
+    if (kind() == 2) {
+      const auto before = channel_.request(3);
+      static_cast<void>(decode_config(before));
+      if (!std::equal(payload.begin(), payload.begin() + 102, before.begin()) || payload[120] != before[120])
+        throw std::runtime_error("Prime Keys 不支持修改触摸阈值、映射或数据格式");
+    }
+    channel_.request(4, payload);
+    const auto actual = channel_.request(3);
+    if (actual != payload) throw std::runtime_error("设备参数读回不一致");
+    return decode_config(actual);
+  }
+  if (name == "save") {
+    const Maintenance maintenance(channel_);
+    channel_.request(6, {}, 2000);
+    return true;
+  }
+  if (name == "restart" || name == "bootsel") {
+    if (name == "bootsel" && (uf2_.bytes.empty() || kind() != uf2_.info.get("targetKind").integer()))
+      throw std::runtime_error("所选 UF2 与当前硬件不符");
+    const Maintenance maintenance(channel_);
+    if (name == "restart") {
+      try { channel_.request(17); }
+      catch (const DeviceStatus &e) { if (e.status == 1) return false; throw; }
+    } else {
+      if (!valid_location(board_.location)) throw std::runtime_error("无法确定当前板卡的物理 USB 位置");
+      constexpr std::array<uint8_t, 4> boot{'B', 'O', 'O', 'T'};
+      channel_.request(8, boot);
+      update_ = {board_.location, board_.serial, kind(), uf2_.info.get("version").string(), false};
+    }
+    channel_.close();
+    disconnect();
+    return true;
+  }
+  throw std::runtime_error("未知的设备操作");
+}
+
+Json StudioBackend::bind(const std::wstring &port, const std::wstring &target) {
+  if (!backend_.empty()) throw std::runtime_error("请先断开 Studio 管理连接");
+  const auto devices = inventory();
+  const auto board = find_board(devices, port);
+  if (slot_busy(devices, board.role)) throw std::runtime_error("该玩家的 ArcDeck IO 正在运行，请先退出游戏");
+  const bool automatic = target == L"auto", psoc = target == L"psoc";
+  if (!automatic && ((psoc && is_keys(board)) || (!psoc && !is_keys(board))))
+    throw std::runtime_error("所选触摸后端与主控硬件不符");
+  std::wstring detail;
+  if (!automatic && !psoc) {
+    if (!valid_location(target)) throw std::runtime_error("PRIME USB 位置无效");
+    const auto &prime = find_prime(devices, target, false);
+    detail = L"将触摸板 " + prime.port + L"（" + target + L"）绑定到此 RP2040。\n请确认这两块板属于同一台手台。";
+  } else detail = automatic ? L"清除此角色的手动绑定并恢复自动识别。" : L"固定此角色使用所选 Curva 主控。";
+  if (!accept(window_, std::to_wstring(board.role) + L"P · " + board.serial + L"\n" + detail, L"确认 ArcDeck 游戏绑定"))
+    return false;
+  const BindingLock lock;
+  const auto refreshed = inventory();
+  const auto &current = find_board(refreshed, port);
+  if (current.serial != board.serial || current.role != board.role || current.location != board.location || slot_busy(refreshed, board.role))
+    throw std::runtime_error("绑定目标或游戏会话已变化，请重新确认");
+  const auto path = binding_path(board.role);
+  if (automatic) {
+    remove_binding(path);
+    return true;
+  }
+  if (!psoc) {
+    static_cast<void>(find_prime(refreshed, target, false));
+    const auto other = load_binding(3 - board.role);
+    if (other.present && other.valid && other.prime_location == target)
+      throw std::runtime_error("此 PRIME 已绑定到另一位玩家");
+  }
+  std::filesystem::create_directories(path.parent_path());
+  write_text_atomic(path, "serial=" + utf8(board.serial) + "\nprime=" + (psoc ? "" : utf8(target)) + "\n");
+  return true;
+}
+
+Json StudioBackend::migrate(const Json &request) {
+  if (!backend_.empty()) throw std::runtime_error("请先断开 Studio 管理连接");
+  const auto serial = upper(wide(request.get("serial").string()));
+  const auto from = request.get("from").integer(1, 2), to = request.get("to").integer(1, 2);
+  if (!valid_serial(serial) || from == to) throw std::runtime_error("角色迁移参数无效");
+  const auto devices = inventory();
+  if (std::count_if(devices.boards.begin(), devices.boards.end(), [&](const auto &board) {
+    return board.serial == serial;
+  }) != 1 || std::none_of(devices.boards.begin(), devices.boards.end(), [&](const auto &board) {
+    return board.serial == serial && unsigned(board.role) == to && !board.management.empty();
+  })) throw std::runtime_error("未检测到目标角色下的同一块 RP2040");
+  const BindingLock lock;
+  if (slot_busy(devices, from) || slot_busy(devices, to)) throw std::runtime_error("请退出游戏后迁移绑定");
+  const auto source = load_binding(from), target = load_binding(to);
+  if (!source.present || !source.valid || source.serial != serial) return false;
+  if (target.present && (!target.valid || target.serial != serial || target.prime_location != source.prime_location))
+    throw std::runtime_error("目标角色已绑定其他设备或触摸板");
+  const auto origin = binding_path(from), destination = binding_path(to);
+  if (target.present) remove_binding(origin);
+  else if (!MoveFileExW(origin.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH))
+    throw std::runtime_error("未能迁移玩家绑定");
+  return true;
+}
+
+Json StudioBackend::firmware(std::string_view op) {
+  if (op == "choose-firmware") {
+    uf2_ = {};
+    const auto file = file_dialog(window_, L"选择 ArcDeck RP2040 UF2", L"*.uf2");
+    if (file.empty()) return {};
+    if (_wcsicmp(file.extension().c_str(), L".uf2") != 0) throw std::runtime_error("请选择 .uf2 固件");
+    auto bytes = read_file(file, 4 * 1024 * 1024);
+    const Path sidecar(file.wstring() + L".json");
+    const auto manifest = std::filesystem::exists(sidecar) ? Json::parse(file_text(sidecar, 65536)) : Json{};
+    auto details = inspect_uf2(bytes, manifest);
+    if ((!backend_.empty() && kind() != details.get("targetKind").integer()) ||
+        (update_.kind && !update_.copied && update_.kind != details.get("targetKind").integer()))
+      throw std::runtime_error("所选 UF2 与当前硬件不符，禁止跨硬件刷写");
+    details["name"] = utf8(file.filename().wstring());
+    uf2_ = {std::move(bytes), details, {}};
+    return details;
+  }
+  if (op == "enter-boot") return action("bootsel", {});
+  if (uf2_.bytes.empty()) throw std::runtime_error("请先选择并校验 UF2 固件");
+  if (!backend_.empty()) throw std::runtime_error("请让 RP2040 进入 BOOTSEL 后再刷写");
+  const unsigned target = uf2_.info.get("targetKind").integer();
+  if (update_.kind && !update_.copied && update_.kind != target)
+    throw std::runtime_error("目标 UF2 与进入 BOOTSEL 的硬件不符");
+  const auto root = file_dialog(window_, L"选择 RP2040 BOOTSEL 启动盘根目录", L"*", nullptr, true);
+  if (root.empty()) return false;
+  const auto place = rp2040_boot_location(root.wstring());
+  if (place.empty()) throw std::runtime_error("所选启动盘无法验证为 RP2040 ROM BOOTSEL 设备");
+  const auto boot = file_text(root / L"INFO_UF2.TXT", 2048);
+  if (boot.find("UF2 Bootloader") == std::string::npos || boot.find("Board-ID: RPI-RP2") == std::string::npos)
+    throw std::runtime_error("设备启动盘标识与 RP2040 ROM 不匹配");
+  if (update_.kind && !update_.copied) {
+    if (place != update_.location) throw std::runtime_error("所选启动盘与进入 BOOTSEL 的板卡 USB 位置不一致");
+  } else {
+    const auto answer = MessageBoxW(window_,
+      L"请选择当前启动盘实际对应的板卡。\n\n是：Curva 主控\n否：Prime Zero Keys\n取消：退出更新",
+      L"确认 BOOTSEL 板卡型号", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
+    if (answer != IDYES && answer != IDNO) return false;
+    if (target != (answer == IDYES ? 1u : 2u)) throw std::runtime_error("UF2 与所选板卡不符，已阻止刷写");
+  }
+  const auto message = L"将 " + wide(uf2_.info.get("version").string()) + L" 写入 " + root.wstring() +
+    (target == 1 ? L" 的 Curva 主控。\n" : L" 的 Prime Zero Keys。\n") + L"正在写入时请勿拔线或断电。";
+  if (!accept(window_, message, L"确认 RP2040 固件更新")) return false;
+  if (rp2040_boot_location(root.wstring()) != place) throw std::runtime_error("BOOTSEL 启动盘已变化");
+  write_file(root / L"ARCDECK.UF2", uf2_.bytes);
+  if (update_.kind && place == update_.location) {
+    update_.version = uf2_.info.get("version").string();
+    update_.copied = true;
+  }
+  return Object{{"copied", true}, {"message", "固件已复制，等待设备重启后重新连接核对版本"}};
+}
+
+Json StudioBackend::config_file(std::string_view op, const Json &args) {
+  if (op == "export-csv") {
+    const auto &rows = args.at(0).array();
+    if (rows.size() > 3000) throw std::runtime_error("采样记录超出 3000 行");
+    std::string text = "\xef\xbb\xbftime_ms";
+    for (const auto *key : {"raw_", "baseline_"})
+      for (int i = 0; i < 34; ++i) text += "," + std::string(key) + std::to_string(i);
+    for (const auto &row : rows) {
+      if (row.array().size() != 69) throw std::runtime_error("采样记录字段数不匹配");
+      text += "\r\n";
+      for (size_t i = 0; i < 69; ++i) {
+        static_cast<void>(row.at(i).number());
+        if (i) text += ',';
+        text += row.at(i).dump();
+      }
+    }
+    const auto file = file_dialog(window_, L"导出触摸采样 CSV", L"*.csv", L"arcdeck-capture.csv");
+    if (file.empty()) return false;
+    save_text(file, text);
+    return true;
+  }
+  if (backend_.empty()) throw std::runtime_error("请先连接要导入或导出配置的设备");
+  if (op == "import-config") {
+    const auto file = file_dialog(window_, L"导入 ArcDeck 配置", backend_ == "curva" ? L"*.ini;*.json" : L"*.json");
+    if (file.empty()) return {};
+    return parse_config(file_text(file, 32768), args.at(0), backend_);
+  }
+  const auto format = args.at(2).null() ? "ini" : args.at(2).string();
+  const auto text = serialize_config(args.at(0), args.at(1), format, backend_);
+  const bool ini = format == "ini" || format == "legacy-ini";
+  const auto file = file_dialog(window_, L"导出 ArcDeck 配置", ini ? L"*.ini" : L"*.json",
+                                 ini ? L"arcdeck-config.ini" : L"arcdeck-config.json");
+  if (file.empty()) return false;
+  save_text(file, text);
+  return true;
+}
+
+Json StudioBackend::com(std::string_view op, const Json &arg) {
+  const bool available = std::filesystem::is_regular_file(helper_);
+  if (op == "com-capabilities") return Object{{"available", available}};
+  const bool curva = backend_ == "curva";
+  const auto *touch = prime_ && !prime_->device().bootloader && !prime_->device().port_instance.empty()
+    ? &prime_->device() : nullptr;
+  if (op == "com-current") {
+    if (!available) return {};
+    if (touch) return Object{{"current", Object{{"touch", utf8(touch->port)}}}, {"role", board_.role}};
+    if (!curva || !channel_.connected()) return {};
+    return Object{{"current", current_ports(port_helper(helper_, {L"--inventory"}), board_)},
+      {"serial", serial()}, {"role", board_.role}};
+  }
+  if (!available || (!curva && !touch)) throw std::runtime_error("COM 适配需要端口助手和可用的游戏串口");
+  if (game() || (touch && prime_game_active(*touch))) throw std::runtime_error("请关闭游戏后再适配 COM 口");
+  if (channel_.connected() && decode_config(channel_.request(3)).get("role").integer() != unsigned(board_.role))
+    throw std::runtime_error("请先保存角色并重启手台，再适配 COM 口");
+  if (op == "com-preview") {
+    auto scan = port_helper(helper_, {L"--inventory"});
+    const auto current = touch ? Json(Object{{"touch", utf8(touch->port)}}) : current_ports(scan, board_);
+    const auto role = touch && !board_.role ? arg.integer(1, 2) : unsigned(board_.role);
+    Json request = Object{{"schema", 1}, {"role", role}, {"inventory", std::move(scan)}};
+    if (touch) {
+      request["primeId"] = utf8(touch->port_instance);
+      request["primePort"] = utf8(touch->port);
+    } else {
+      request["serial"] = serial();
+      request["managementPort"] = path_;
+    }
+    const auto plan = port_helper(helper_, {L"--plan"}, request);
+    const auto ticket = token();
+    reviewed_com_ = Object{{"request", request}, {"ticket", ticket}, {"plan", plan}};
+    com_expiry_ = GetTickCount64() + 120000;
+    return Object{{"token", ticket}, {"plan", plan}, {"current", current}};
+  }
+  const auto review = std::exchange(reviewed_com_, Json{});
+  if (review.null() || review.get("ticket").string() != arg.string() || GetTickCount64() > com_expiry_)
+    throw std::runtime_error("COM 适配方案已过期，请重新预览");
+  const auto &request = review.get("request"), &plan = review.get("plan");
+  if (touch ? (request.get("primeId").string() != utf8(touch->port_instance) ||
+               request.get("primePort").string() != utf8(touch->port))
+            : (request.get("serial").string() != serial() || request.get("managementPort").string() != path_ ||
+               request.get("role").integer() != unsigned(board_.role)))
+    throw std::runtime_error("COM 适配目标已变化");
+  if (!plan.get("needsAdmin").boolean())
+    return Object{{"ok", true}, {"plan", plan}, {"reconnected", true}, {"message", "端口已经适配"}};
+  const auto board = board_;
+  const auto original_path = path_;
+  const auto original_touch = touch ? *touch : Prime{};
+  disconnect();
+  event_("com-status", Object{{"stage", "planned"}, {"plan", plan}, {"message", "等待 Windows 管理员授权"}});
+  Json result;
+  try { result = apply_port_plan(helper_, request); }
+  catch (const std::exception &e) { result = Object{{"ok", false}, {"error", e.what()}, {"message", "端口适配未完成"}}; }
+  const bool ok = result.get("ok").boolean();
+  if (result.get("plan").null()) result["plan"] = plan;
+  const auto target = curva && ok ? plan.get("management").string() : original_path;
+  const auto touch_port = !curva && ok ? wide(plan.get("touch").string()) : original_touch.port;
+  event_("com-status", Object{{"stage", "reconnecting"}, {"plan", plan}, {"message", "正在重新识别管理接口"}});
+  bool connected = false;
+  for (unsigned tries = 0; tries < 8 && !connected; ++tries) {
+    Sleep(tries ? 700 : 400);
+    try {
+      const auto devices = inventory();
+      if (board.role) {
+        const auto &candidate = find_board(devices, wide(target));
+        if (candidate.serial != board.serial || candidate.role != board.role || candidate.location != board.location) continue;
+      }
+      if (!curva) {
+        const auto &candidate = find_prime(devices, original_touch.location, false);
+        if (candidate.port != touch_port || candidate.port_instance != original_touch.port_instance) continue;
+      }
+      connect(target);
+      connected = board_.serial == board.serial && board_.role == board.role &&
+        (curva || (prime_ && prime_->device().location == original_touch.location && prime_->device().port == touch_port));
+      if (!connected) disconnect();
+    } catch (const std::exception &) {}
+  }
+  result["reconnected"] = connected;
+  if (!connected) result["message"] = result.get("message").string() + " 管理接口尚未恢复，请重新连接手台。";
+  return result;
+}
+
+void StudioBackend::sync_lighting(const Json &prefs) {
+  try {
+    const auto state = prefs.get("lightingConfigured").boolean() ? action("lighting-apply", prefs)
+                                                                 : action("lighting-read", {});
+    lighting_pending_ = !state.get("saved").null() && !state.get("saved").boolean();
+    next_lighting_ = GetTickCount64() + 1000;
+    event_("lighting-status", state);
+  } catch (const std::exception &e) {
+    lighting_pending_ = false;
+    event_("lighting-status", Object{{"supported", true}, {"error", e.what()}});
+  }
+}
+
+Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::function<void(Json)> &respond) {
+  static_cast<void>(args.array());
+  if (op == "hello") return Object{{"v", 1}, {"host", "webview2"},
+    {"capabilities", Object{{"desktop", true}, {"prime", true}, {"roleRestart", true}}}};
+  if (op == "inventory" || op == "ports") return discovery(op == "ports");
+  if (op == "connect") return connect(args.at(0).string());
+  if (op == "disconnect") { disconnect(); return true; }
+  if (op == "action") return action(args.at(0).string(), args.at(1));
+  if (op == "bind-board") return bind(wide(args.at(0).string()), wide(args.at(1).string()));
+  if (op == "migrate-binding") return migrate(args.at(0));
+  if (op == "choose-firmware" || op == "enter-boot" || op == "install-firmware") return firmware(op);
+  if (op == "export-config" || op == "import-config" || op == "export-csv") return config_file(op, args);
+  if (op == "load-preferences") return load_preferences();
+  if (op == "save-preferences") {
+    auto prefs = preferences(args.at(0));
+    prefs["lightingConfigured"] = true;
+    save_preferences(prefs);
+    if (channel_.connected()) sync_lighting(prefs);
+    return prefs;
+  }
+  if (op == "com-capabilities" || op == "com-current" || op == "com-preview" || op == "com-apply")
+    return com(op, args.at(0));
+  if (op == "toggle-maximize") {
+    const bool maximize = !IsZoomed(window_);
+    PostMessageW(window_, WM_SYSCOMMAND, maximize ? SC_MAXIMIZE : SC_RESTORE, 0);
+    return maximize;
+  }
+  if (op == "prime-manifest-fetch") {
+    online_ = fetch_prime_manifest();
+    return online_;
+  }
+  if (op == "prime-firmware-choose") {
+    binary_ = {};
+    if (!prime_) throw std::runtime_error("请先连接 PRIME 触摸板");
+    const auto file = file_dialog(window_, L"选择 PRIME Touch 固件", L"*.bin");
+    if (file.empty()) return {};
+    if (_wcsicmp(file.extension().c_str(), L".bin") != 0) throw std::runtime_error("请选择 .bin 固件");
+    auto bytes = read_file(file, 128 * 1024);
+    auto details = prime_image_info(bytes);
+    const auto ticket = token();
+    details["token"] = ticket;
+    details["name"] = utf8(file.filename().wstring());
+    binary_ = {std::move(bytes), details, ticket};
+    return details;
+  }
+  if (op == "prime-firmware-flash") {
+    if (!prime_ || binary_.bytes.empty() || args.at(0).get("token").string() != binary_.ticket)
+      throw std::runtime_error("PRIME 固件或设备已变化，请重新选择");
+    const auto image = std::exchange(binary_, Image{});
+    if (game()) throw std::runtime_error("请先退出游戏再更新 PRIME 固件");
+    bool started = false;
+    try {
+      prime_->flash(image.bytes, args.at(0), online_, [&] {
+        if (!accept(window_, L"已校验固件哈希。继续将擦除并写入当前 PRIME 触摸板。", L"确认 PRIME 固件烧录"))
+          return false;
+        respond(Object{{"started", true}});
+        started = true;
+        return true;
+      });
+      controls_ = std::make_unique<PrimeControls>(*prime_);
+    } catch (const std::exception &e) {
+      if (!started) throw;
+      event_("prime-flash-progress", Object{{"stage", "error"}, {"message", e.what()}});
+    }
+    return Object{{"started", started}};
+  }
+  if (op.starts_with("prime-")) {
+    if (!controls_ && op == "prime-stream" && !args.at(0).boolean()) return true;
+    if (!controls_) throw std::runtime_error("尚未连接 PRIME 触摸板");
+    if (op == "prime-stream" && args.at(0).boolean() && game())
+      throw std::runtime_error("游戏会话正在运行，PRIME 实时流已暂停");
+    return controls_->handle(op, args.at(0));
+  }
+  throw std::runtime_error("未知的宿主操作");
+}
+
+void StudioBackend::tick() {
+  if (prime_) try { prime_->poll(2); }
+  catch (const std::exception &e) { event_("fault", e.what()); }
+  const auto now = GetTickCount64();
+  if (!channel_.connected() || now < next_snapshot_) return;
+  next_snapshot_ = now + 65;
+  try {
+    auto snapshot = decode_snapshot(channel_.request(2, {}, 350));
+    if (snapshot.get("game").boolean() && prime_) try { prime_->stream(false); }
+    catch (const std::exception &e) { event_("fault", e.what()); }
+    if (lighting_pending_ && now >= next_lighting_ && !snapshot.get("game").boolean() &&
+        !snapshot.get("buttons").integer()) sync_lighting(load_preferences());
+    event_("snapshot", std::move(snapshot));
+  } catch (const std::exception &e) {
+    event_("fault", e.what());
+    disconnect();
+  }
+}
+
+}

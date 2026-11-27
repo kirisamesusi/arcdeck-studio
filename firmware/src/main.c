@@ -50,7 +50,7 @@ static uint8_t rgb[24];
 static int led_dma;
 static uint32_t led_last;
 static uint32_t status_led_last;
-static uint32_t boot_at;
+static uint32_t boot_at, restart_at;
 static void stop_lights(void);
 static void stop_legacy_fade(void);
 #if !ARCDECK_PRIME_KEYS
@@ -409,6 +409,17 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 5;
     break;
 #endif
+  case 17:
+    if (n)
+      status = 2;
+    else if (!maintenance || game_busy(now) || dirty || config.role == boot_role)
+      status = 3;
+    else {
+      reply(cmd, seq, 0, NULL, 0);
+      restart_at = now + 150;
+      return;
+    }
+    break;
   default:
     status = 1;
     break;
@@ -1129,6 +1140,8 @@ int main(void) {
     }
     leds_tick(now);
     status_led_tick(now);
+    if (restart_at && (int32_t)(now - restart_at) >= 0)
+      watchdog_reboot(0, 0, 1);
     if (boot_at && (int32_t)(now - boot_at) >= 0)
       reset_usb_boot(0, 0);
   }

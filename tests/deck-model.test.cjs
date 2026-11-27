@@ -97,6 +97,7 @@ function fakeApi(list, options = {}) {
     config = null;
   const api = {
     calls,
+    capabilities: { roleRestart: !!options.roleRestart },
     on(name, fn) {
       assert.equal(name, "snapshot");
       listeners.add(fn);
@@ -122,6 +123,10 @@ function fakeApi(list, options = {}) {
             return { ...config };
           }
           if (args[0] === "save") {
+            if (!options.roleRestart && !options.neverReappears) current.role = config.role;
+            return true;
+          }
+          if (args[0] === "restart" && options.roleRestart) {
             if (!options.neverReappears) current.role = config.role;
             return true;
           }
@@ -169,7 +174,7 @@ test("tap-to-identify listens to each candidate and picks the pressed one", asyn
 test("one-click 2P: write role, save, wait for re-enumeration, migrate binding", async () => {
   const a = board(1),
     b = board(2, { declaresPrime: true });
-  const api = fakeApi([a, b]);
+  const api = fakeApi([a, b], { roleRestart: true });
   const steps = [];
   const result = await Deck.switchRole(api, b, 2, {
     timers: fast,
@@ -180,7 +185,7 @@ test("one-click 2P: write role, save, wait for re-enumeration, migrate binding",
   assert.equal(result.migrated, true);
   assert.deepEqual(steps, ["write", "replug", "migrate", "done"]);
   const ops = api.calls.map((c) => c[0] + (c[0] === "action" ? ":" + c[1] : ""));
-  assert.deepEqual(ops.slice(0, 5), ["connect", "action:read", "action:apply", "action:save", "disconnect"]);
+  assert.deepEqual(ops.slice(0, 6), ["connect", "action:read", "action:apply", "action:save", "action:restart", "disconnect"]);
   assert.deepEqual(api.calls.find((c) => c[0] === "action" && c[1] === "apply")[2], {
     role: 2,
     debounceMs: 2,

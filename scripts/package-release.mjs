@@ -3,8 +3,7 @@
 //
 //   node scripts/package-release.mjs            assemble from existing build outputs
 //   node scripts/package-release.mjs --build    rebuild native parts first
-//                                               (io/build.ps1, host/build.ps1,
-//                                                desktop/native/build.cjs)
+//                                               (io/build.ps1)
 //   --subset-noto     subset NotoSansSC.woff2 to GB2312 + UI text (fontTools)
 //   --allow-missing   still write the folder when required artifacts are
 //                     missing (exit code stays non-zero, MISSING is listed)
@@ -68,8 +67,6 @@ function run(cmd, argv, opts = {}) {
 function build() {
   const ps = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"];
   run("powershell", [...ps, path.join(root, "io", "build.ps1")]);
-  run("powershell", [...ps, path.join(root, "host", "build.ps1")]);
-  run(process.execPath, [path.join(root, "desktop", "native", "build.cjs")]);
 }
 function copy(from, to, { required = true } = {}) {
   if (!fs.existsSync(from)) {
@@ -149,9 +146,10 @@ function firmware() {
           fs.readFileSync(file),
           fs.existsSync(sidecar) ? JSON.parse(fs.readFileSync(sidecar, "utf8")) : null,
         );
-        const prev = found.get(info.targetKind);
-        if (!prev || prev.info.version < info.version)
-          found.set(info.targetKind, { file, info });
+        const prev = found.get(info.targetKind), modified = fs.statSync(file).mtimeMs;
+        if (!prev || prev.info.version < info.version ||
+            (prev.info.version === info.version && prev.modified < modified))
+          found.set(info.targetKind, { file, info, modified });
       } catch (e) {
         log(`skip ${rel(file)}: ${e.message}`);
       }
@@ -192,7 +190,7 @@ fs.mkdirSync(out, { recursive: true });
 log("assembling", rel(out));
 
 // Native shell, loader, game IO and helpers
-copy(path.join(root, "host", "out", "ArcDeckStudio.exe"), path.join(out, "ArcDeckStudio.exe"));
+copy(path.join(root, "io", "out", "ArcDeckStudio.exe"), path.join(out, "ArcDeckStudio.exe"));
 copy(
   path.join(root, "third_party", "webview2", "build", "native", "x64", "WebView2Loader.dll"),
   path.join(out, "WebView2Loader.dll"),

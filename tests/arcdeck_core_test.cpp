@@ -109,5 +109,47 @@ int main() {
   boards[1].serial = serial;
   assert(choose(boards, primes, 1, binding).state == Choice::ambiguous);
   assert(choose(boards, primes, 1, {true, false}).state == Choice::invalid_binding);
+
+  const auto hub1 = L"USBROOT(0)#USB(1)", hub2 = L"USBROOT(0)#USB(2)";
+  Board first{1, false, serial, L"USB(1)#USB(1)", hub1};
+  Board second{2, false, L"0001020304050608", L"USB(2)#USB(1)", hub2};
+  first.psoc_link = second.psoc_link = 1;
+  const Prime touch1{L"USB(1)#USB(2)", hub1, L"COM12"}, touch2{L"USB(2)#USB(2)", hub2, L"COM13"};
+  boards = {first, second};
+  primes = {touch1, touch2};
+  for (int role : {1, 2})
+    assert(choose(boards, primes, role, {}).state == Choice::selected && !choose(boards, primes, role, {}).prime);
+  boards[1].declares_prime = true;
+  boards[1].psoc_link = 0;
+  assert(!choose(boards, primes, 1, {}).prime && choose(boards, primes, 2, {}).prime == &primes[1]);
+  boards[0].hub = hub2;
+  assert(!choose(boards, primes, 2, {}).prime);
+  assert(!choose(boards, primes, 1, {true, true, first.serial, touch2.location}).prime);
+  boards[0].hub = hub1;
+  boards[0].declares_prime = true;
+  assert(!choose(boards, primes, 1, {}).prime);
+  boards[0].psoc_link = -1;
+  assert(!choose(boards, primes, 1, {}).prime);
+  boards[0].psoc_link = 0;
+  assert(choose(boards, primes, 1, {}).prime == &primes[0]);
+  assert(choose(boards, primes, 2, {}).prime == &primes[1]);
+  primes[1].bootloader = true;
+  assert(!choose(boards, primes, 2, {}).prime);
+  primes[1].bootloader = false;
+  boards[1].role = 1;
+  assert(choose(boards, primes, 1, {}).state == Choice::ambiguous);
+  assert(paired_prime(boards[0], boards, primes, {}, {}) == &primes[0]);
+  assert(paired_prime(boards[1], boards, primes, {}, {}) == &primes[1]);
+  boards[1].role = 2;
+  boards[1].hub = primes[1].hub = hub1;
+  assert(!choose(boards, primes, 1, {}).prime && !choose(boards, primes, 2, {}).prime);
+  boards[1].hub = hub2;
+  assert(!choose(boards, primes, 1, {}).prime);
+  boards[1].hub.clear();
+  primes[1].hub.clear();
+  const Binding pinned{true, true, boards[1].serial, primes[1].location};
+  assert(!choose(boards, primes, 2, {}).prime);
+  assert(choose(boards, primes, 2, pinned).prime == &primes[1]);
+  assert(!choose(boards, primes, 2, pinned, {true, true, first.serial, primes[1].location}).prime);
   std::puts("PASS: Prime CDC 34 zones, startup/split/noise/expiry/recovery; HID isolation and mapping; LED framing; safe routing");
 }

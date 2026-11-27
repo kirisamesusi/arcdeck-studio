@@ -21,11 +21,11 @@
   // exactly one Prime-Keys board and no full Curva (mirrors io/core.cpp rule).
   function hubPairable(inventory, hub) {
     if (!hub) return false;
-    const primes = (inventory.primes || []).filter((p) => p.hub === hub),
+    const primes = (inventory.primes || []).filter((p) => p.hub === hub && p.mode !== "bootloader"),
       boards = (inventory.boards || []).filter((b) => online(b) && b.hub === hub);
     return (
       primes.length === 1 &&
-      boards.filter((b) => b.declaresPrime).length === 1 &&
+      boards.filter((b) => b.declaresPrime && (b.psocLink === 0 || b.psocLink === undefined)).length === 1 &&
       !boards.some((b) => !b.declaresPrime)
     );
   }
@@ -34,9 +34,9 @@
       (b) => online(b) && b.declaresPrime,
     );
     const unpaired = keys.filter(
-      (b) => !(b.pinned && b.primePort) && !hubPairable(inventory, b.hub),
+      (b) => b.pairNeeded ?? (!(b.pinned && b.primePort) && !hubPairable(inventory, b.hub)),
     );
-    const primes = inventory?.primes || [];
+    const primes = (inventory?.primes || []).filter((p) => p.mode !== "bootloader");
     if (!unpaired.length || !primes.length)
       return { needed: false, keys: unpaired, primes };
     const sharedHub = primes.some(
@@ -85,12 +85,12 @@
   // a pinned p<from>.ini binding to p<to>.ini.
   async function switchRole(api, board, role, options = {}) {
     const timers = options.timers || root,
-      state = options.onState || (() => {}),
-      waitMs = options.waitMs ?? 60000;
+      state = options.onState || (() => {});
     if (![1, 2].includes(role) || role === board.role)
       throw Error("目标角色无效");
     state({ step: "write", board });
     const connection = await api.call("connect", board.path);
+    let restarted = false;
     try {
       const info = connection?.info;
       if (
@@ -103,10 +103,13 @@
       const actual = await api.call("action", "apply", { ...config, role });
       if (actual?.role !== role) throw Error("角色写入读回不一致");
       await api.call("action", "save");
+      if (api.capabilities?.roleRestart)
+        restarted = (await api.call("action", "restart")) === true;
     } finally {
       await api.call("disconnect").catch(() => {});
     }
     state({ step: "replug", board });
+    const waitMs = options.waitMs ?? (restarted ? 10000 : 60000);
     let found = null;
     for (let t = 0; t < waitMs && !found; t += 1000) {
       if (options.cancelled?.()) throw Error("已取消；设备已保存为 " + role + "P，重新插拔后生效");

@@ -1,4 +1,5 @@
 #include "mai2.hpp"
+#include "device_io.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -6,22 +7,6 @@
 
 namespace {
 using namespace arcdeck;
-
-class Handle {
-  HANDLE value = INVALID_HANDLE_VALUE;
-public:
-  Handle() = default;
-  explicit Handle(HANDLE incoming) : value(incoming) {}
-  Handle(const Handle &) = delete;
-  Handle &operator=(const Handle &) = delete;
-  ~Handle() { reset(); }
-  operator HANDLE() const { return value; }
-  bool valid() const { return value && value != INVALID_HANDLE_VALUE; }
-  void reset(HANDLE incoming = INVALID_HANDLE_VALUE) {
-    if (valid()) CloseHandle(value);
-    value = incoming;
-  }
-};
 
 struct Link {
   Handle handle, event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
@@ -96,20 +81,14 @@ struct Link {
 };
 
 constexpr DWORD shared = FILE_SHARE_READ | FILE_SHARE_WRITE;
+constexpr std::array<uint8_t, 6> reset_touch{'{','R','S','E','T','}'};
+constexpr std::array<uint8_t, 6> halt_touch{'{','H','A','L','T','}'};
 constexpr std::array<uint8_t, 6> stat{'{','S','T','A','T','}'};
 
 bool open_prime(Link &link, const std::wstring &path) {
   if (!link.open(path, GENERIC_READ | GENERIC_WRITE, 0)) return false;
-  DCB config{sizeof config};
-  COMMTIMEOUTS timeouts{MAXDWORD, MAXDWORD, 20, 0, 25};
-  config.BaudRate = CBR_9600;
-  config.ByteSize = 8;
-  config.Parity = NOPARITY;
-  config.StopBits = ONESTOPBIT;
-  config.fBinary = TRUE;
-  config.fDtrControl = DTR_CONTROL_ENABLE;
-  if (!SetCommState(link.handle, &config) || !SetCommTimeouts(link.handle, &timeouts) ||
-      !PurgeComm(link.handle, PURGE_RXCLEAR) || !link.write(stat)) {
+  if (!configure_serial(link.handle, CBR_9600, 25) || !link.write(reset_touch) ||
+      !link.write(halt_touch) || !link.write(stat)) {
     link.close();
     return false;
   }
@@ -126,7 +105,8 @@ struct Player {
   std::atomic<bool> enabled{};
   std::mutex light_mutex, touch_mutex;
   PrimeStream touch_state;
-  std::array<Light, 3> lights;
+  std::wstring touch_path;
+  std::array<Light, 2> lights;
   std::array<uint8_t, 32> colors{};
   std::array<uint8_t, 24> last_rgb{};
 };
@@ -169,22 +149,36 @@ DWORD WINAPI prime_loop(void *context) {
   auto &state = runtime();
   const auto index = static_cast<size_t>(reinterpret_cast<uintptr_t>(context));
   auto &player = state.players[index];
-  const auto &binding = state.bindings[index];
   Link cdc;
+  Handle claim;
+  std::wstring current;
   PrimeStream prime;
   uint64_t retry{}, prime_data{};
   for (;;) {
     const auto now = GetTickCount64();
-    if (!cdc.handle.valid() && now >= retry) {
-      retry = now + 500;
-      std::wstring path;
+    if (now >= retry) {
+      retry = now + 150;
+      Prime target;
       {
         std::lock_guard guard(state.inventory_mutex);
         const auto &devices = state.devices;
-        const auto choice = choose(devices.boards, devices.primes, int(index) + 1, binding);
-        if (choice.prime) path = choice.prime->interface_path;
+        const auto choice = choose(devices.boards, devices.primes, int(index) + 1,
+                                   state.bindings[index], state.bindings[1 - index]);
+        if (choice.prime) target = *choice.prime;
       }
-      if (!path.empty() && open_prime(cdc, path)) prime_data = GetTickCount64();
+      if (current != target.interface_path) {
+        cdc.close();
+        claim.reset();
+        prime.clear();
+        current = target.interface_path;
+      }
+      if (!current.empty() && !prime_flash_active(target)) {
+        if (!claim.valid() && valid_location(target.location))
+          claim.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                         0, 1, prime_game_name(target.location).c_str()));
+        if (!cdc.handle.valid() && !prime_flash_active(target) && !prime_monitor_active(target) && open_prime(cdc, current))
+          prime_data = GetTickCount64();
+      }
     }
     cdc.read(256, [&](auto bytes) {
       const auto sample_time = GetTickCount64();
@@ -196,6 +190,7 @@ DWORD WINAPI prime_loop(void *context) {
     {
       std::lock_guard guard(player.touch_mutex);
       player.touch_state = prime;
+      player.touch_path = current;
     }
     if (cdc.handle.valid() && tick - prime_data >= 1000) cdc.close();
     if (cdc.reading) WaitForSingleObject(cdc.event, 5);
@@ -207,42 +202,54 @@ DWORD WINAPI player_loop(void *context) {
   auto &state = runtime();
   const auto index = static_cast<size_t>(reinterpret_cast<uintptr_t>(context));
   auto &player = state.players[index];
-  const auto &binding = state.bindings[index];
-  if (!binding.valid) return 0;
-  Binding route = binding;
-  bool latched = binding.present && !binding.prime_location.empty(),
-       prime_mode = latched, previous_enabled = false;
+  bool prime_mode = false, previous_enabled = false;
+  std::wstring serial, input_path, output_path, prime_path;
   Link input, output;
   HidState hid;
   Handle mapping;
   volatile LONG64 *publication{};
-  std::array<uint64_t, 3> sent{};
+  std::array<uint64_t, 2> sent{};
   uint64_t retry{}, heartbeat{};
   for (;;) {
     const auto now = GetTickCount64();
-    if (now >= retry && (!latched || !input.handle.valid() || !output.handle.valid())) {
-      retry = now + 500;
+    if (now >= retry) {
+      retry = now + 150;
       Board board;
       {
         std::lock_guard guard(state.inventory_mutex);
         const auto &devices = state.devices;
-        auto choice = choose(devices.boards, devices.primes, int(index) + 1, route);
-        if (!latched && choice.state == Choice::selected && !choice.board->input.empty()) {
-          route.present = true;
-          route.serial = choice.board->serial;
-          prime_mode = choice.uses_prime;
-          latched = true;
-        }
-        if (latched && choice.board) board = *choice.board;
+        auto choice = choose(devices.boards, devices.primes, int(index) + 1,
+                             state.bindings[index], state.bindings[1 - index]);
+        if (choice.board) board = *choice.board;
+        prime_mode = choice.uses_prime;
+        prime_path = choice.prime ? choice.prime->interface_path : L"";
       }
-      if (latched && !mapping.valid()) {
+      if (input_path != board.input) {
+        input.close();
+        hid = {};
+        input_path = board.input;
+      }
+      if (output_path != board.output) {
+        output.close();
+        output_path = board.output;
+      }
+      if (serial != board.serial) {
+        if (publication) {
+          InterlockedExchange64(publication, 0);
+          UnmapViewOfFile(const_cast<const LONG64 *>(publication));
+        }
+        publication = nullptr;
+        mapping.reset();
+        serial = board.serial;
+      }
+      if (!serial.empty() && !mapping.valid()) {
         mapping.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                                        0, 8, live_name(route.serial).c_str()));
+                                        0, 8, live_name(serial).c_str()));
         if (mapping.valid()) publication = static_cast<volatile LONG64 *>(
           MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 8));
       }
-      if (!input.handle.valid()) input.open(board.input, GENERIC_READ, shared);
-      if (!output.handle.valid() && output.open(board.output, GENERIC_WRITE, shared)) {
+      if (!input.handle.valid()) input.open(input_path, GENERIC_READ, shared);
+      if (!output.handle.valid() && output.open(output_path, GENERIC_WRITE, shared)) {
         heartbeat = 0;
         sent = {};
       }
@@ -253,9 +260,9 @@ DWORD WINAPI player_loop(void *context) {
     if (!input.handle.valid()) hid = {};
     hid.expire(tick);
     PrimeStream prime;
-    if (prime_mode) {
+    if (prime_mode && !prime_path.empty()) {
       std::lock_guard guard(player.touch_mutex);
-      prime = player.touch_state;
+      if (player.touch_path == prime_path) prime = player.touch_state;
     }
     prime.expire(GetTickCount64());
     player.input.store(static_cast<uint16_t>(hid.keys | (hid.functions << 8)));
@@ -274,7 +281,7 @@ DWORD WINAPI player_loop(void *context) {
       heartbeat = tick + 250;
     }
     if (output.handle.valid()) {
-      std::array<Light, 3> lights;
+      std::array<Light, 2> lights;
       {
         std::lock_guard guard(player.light_mutex);
         lights = player.lights;
@@ -297,15 +304,13 @@ BOOL CALLBACK start(PINIT_ONCE, PVOID, PVOID *) {
                           reinterpret_cast<LPCWSTR>(&start), &module)) return FALSE;
   auto &state = runtime();
   state.bindings = {load_binding(1), load_binding(2)};
-  const bool duplicate_prime = !state.bindings[0].prime_location.empty() &&
-      state.bindings[0].prime_location == state.bindings[1].prime_location;
   Handle discovery(CreateThread(nullptr, 0, discover_loop, &state, 0, nullptr));
   if (!discovery.valid()) return FALSE;
   for (uintptr_t index = 0; index < state.players.size(); ++index) {
     auto context = reinterpret_cast<void *>(index);
     Handle worker(CreateThread(nullptr, 0, player_loop, context, 0, nullptr));
     if (!worker.valid()) OutputDebugStringW(L"ArcDeck IO: Could not start player worker.\n");
-    if (!duplicate_prime && state.bindings[index].valid && !state.bindings[index].prime_location.empty()) {
+    if (state.bindings[index].valid) {
       Handle reader(CreateThread(nullptr, 0, prime_loop, context, 0, nullptr));
       if (!reader.valid()) OutputDebugStringW(L"ArcDeck IO: Could not start PRIME worker.\n");
     }
@@ -374,12 +379,7 @@ void mai2_io_led_billboard_set(uint8_t index, const uint8_t *rgb) {
   apply_light(player, 1, 0x15, pixels);
 }
 
-void mai2_io_led_set_fet_output(uint8_t index, const uint8_t *pwm) {
-  if (index >= 2 || !pwm) return;
-  auto &player = runtime().players[index];
-  std::lock_guard guard(player.light_mutex);
-  apply_light(player, 2, 0x16, {pwm, 3});
-}
+HRESULT mai2_io_led_set_fet_output(uint8_t, const uint8_t *) { return S_OK; }
 
 void mai2_io_led_cam_set() {}
 void mai2_io_led_dc_update() {}

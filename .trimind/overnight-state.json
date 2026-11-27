@@ -1,18 +1,23 @@
 {
   "startedAt": "2026-11-27T18:47:17.489Z",
   "pid": 51108,
-  "currentStage": "stage1_firmware",
+  "currentStage": "stage2_native_webview2",
   "completedStages": [
-    "stage0_contract"
+    "stage0_contract",
+    "stage1_firmware"
   ],
   "stageResults": {
     "stage0_contract": {
       "ok": true,
       "summary": "已冻结契约 -> .trimind/CONTRACT_FROZEN.md (参与: 4n · Gemini 4 Neon (XHigh 统领), 6.2sol · GPT-6.2 Sol (XHigh), opus · Claude Opus 5.5 (XHigh))"
+    },
+    "stage1_firmware": {
+      "ok": true,
+      "summary": "状态=DONE (共 2 轮) | 报告: .trimind\\runs\\run-20261128-063336.md"
     }
   },
   "notes": [
     "06:33 自动巡检修复了 Codex 0.169 移除 --full-auto 参数的问题（改用 --sandbox danger-full-access）并将单轮超时提升至 40 分钟；Stage 3 前端已完成 85/87 单测，现从 Stage 1 (M1 固件) 续跑补齐 M1 + M2A + M2B 最终打包！"
   ],
-  "updatedAt": "2026-11-27T22:33:36.787Z"
+  "updatedAt": "2026-11-27T22:51:00.219Z"
 }
