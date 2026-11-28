@@ -154,6 +154,7 @@
       kind,
       capabilities: host.capabilities,
       call: async (op, args) => host.handle(op, args),
+      dispose: host.dispose,
       hint: host.hint,
     };
   }
@@ -223,7 +224,7 @@
   function create(options = {}) {
     const env = options.env || root,
       listeners = new Map(EVENTS.map((name) => [name, new Set()]));
-    const emit = (name, data) => {
+    const deliver = (name, data) => {
       for (const fn of listeners.get(name) || []) {
         try {
           fn(data);
@@ -232,6 +233,25 @@
         }
       }
     };
+    let emit = deliver;
+    /* DEV_PREVIEW_START */
+    let realAdapter = null,
+      activeAdapter = null,
+      realKind = "pending",
+      realCaps = { desktop: false, prime: false },
+      previewEpoch = 0;
+    const emitFor = (cell) => (name, data) => {
+      if (
+        activeAdapter &&
+        cell.adapter !== activeAdapter &&
+        !(name === "window-state" && cell.adapter === realAdapter)
+      )
+        return;
+      deliver(name, data);
+    };
+    const realCell = { adapter: null };
+    emit = emitFor(realCell);
+    /* DEV_PREVIEW_END */
     const facade = {
       kind: "pending",
       capabilities: { desktop: false, prime: false },
@@ -243,15 +263,76 @@
       async call(op, ...args) {
         if (!OPS.includes(op)) throw Error("未知操作");
         const adapter = await facade.ready;
+        /* DEV_PREVIEW_START */
+        if (op === "toggle-maximize" && realAdapter)
+          return realAdapter.call(op, args);
+        if (activeAdapter) return activeAdapter.call(op, args);
+        /* DEV_PREVIEW_END */
         return adapter.call(op, args);
       },
       // Simulation-only side channel (e.g. "press" a zone in mock mode).
       hint(kind, data) {
-        facade.ready.then((a) => a.hint?.(kind, data)).catch(() => {});
+        facade.ready
+          .then((adapter) => {
+            /* DEV_PREVIEW_START */
+            if (activeAdapter) {
+              activeAdapter.hint?.(kind, data);
+              return;
+            }
+            /* DEV_PREVIEW_END */
+            adapter.hint?.(kind, data);
+          })
+          .catch(() => {});
       },
+      /* DEV_PREVIEW_START */
+      async setPreview(mode) {
+        const epoch = ++previewEpoch;
+        await facade.ready;
+        if (epoch !== previewEpoch) return;
+        if (activeAdapter && activeAdapter !== realAdapter) {
+          await activeAdapter.call("disconnect", []).catch(() => {});
+          activeAdapter.dispose?.();
+        }
+        if (epoch !== previewEpoch) return;
+        if (mode === "real") {
+          activeAdapter = realAdapter;
+          facade.kind = realKind;
+          facade.capabilities = { ...realCaps };
+          return;
+        }
+        if (
+          !["curva", "prime-combo", "prime-keys-only", "prime-touch-only"].includes(
+            mode,
+          )
+        )
+          throw Error("未知预览模式：" + mode);
+        if (!env.ArcDeckMockHost) await loadScript(env, "mock-host.js");
+        if (epoch !== previewEpoch) return;
+        const mockCell = { adapter: null };
+        const host = env.ArcDeckMockHost.create({
+          backend: mode,
+          scenario: "",
+          emit: emitFor(mockCell),
+          timers: options.timers || env,
+        });
+        const adapter = handlerAdapter("mock", host);
+        mockCell.adapter = adapter;
+        activeAdapter = adapter;
+        facade.kind = "mock";
+        facade.capabilities = {
+          desktop: !!host.capabilities?.desktop,
+          prime: !!host.capabilities?.prime,
+          ...host.capabilities,
+        };
+      },
+      /* DEV_PREVIEW_END */
     };
     facade.ready = (async () => {
       const adapter = await selectAdapter(env, emit, options);
+      /* DEV_PREVIEW_START */
+      realCell.adapter = adapter;
+      realAdapter = activeAdapter = adapter;
+      /* DEV_PREVIEW_END */
       let caps = adapter.capabilities;
       if (!caps)
         try {
@@ -266,6 +347,10 @@
         prime: !!caps?.prime,
         ...caps,
       };
+      /* DEV_PREVIEW_START */
+      realKind = facade.kind;
+      realCaps = { ...facade.capabilities };
+      /* DEV_PREVIEW_END */
       return adapter;
     })();
     return facade;

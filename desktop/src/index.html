@@ -21,17 +21,33 @@
           设备概览
         </button>
         <button data-page="config">参数与映射</button>
-        <button data-page="settings">设置</button>
+        <button data-page="settings">基础设置</button>
+        <button data-page="advanced">高级设置</button>
         <button data-page="update">固件与更新</button>
       </nav>
       <div class="header-actions">
-        <button
-          id="open-diagnostics"
-          class="text-button"
-          data-cap="curva-stats idle"
+        <!-- DEV_PREVIEW_START -->
+        <div
+          id="dev-preview-bar"
+          class="dev-preview-bar"
+          role="group"
+          aria-label="临时测试预览切换"
         >
-          高级诊断 ↗</button
-        ><span class="tag">ALPHA 12</span>
+          <span class="dev-preview-label">预览</span>
+          <button data-preview="real" aria-pressed="true">真实设备</button>
+          <button data-preview="curva" aria-pressed="false">Curva</button>
+          <button data-preview="prime-combo" aria-pressed="false">
+            Prime 合一
+          </button>
+          <button data-preview="prime-keys-only" aria-pressed="false">
+            Prime 按键
+          </button>
+          <button data-preview="prime-touch-only" aria-pressed="false">
+            Prime 触摸
+          </button>
+        </div>
+        <!-- DEV_PREVIEW_END -->
+        <span class="tag">ALPHA 12</span>
       </div>
       <div class="connection-panel">
         <span id="connection">未连接</span>
@@ -658,107 +674,147 @@
             <p id="lighting-note" class="hint">连接设备后读取灯光能力。</p>
           </div>
         </article>
-        <article class="card settings-card advanced-card" data-cap="keys idle">
-          <details id="advanced-settings">
-            <summary>
-              <span class="settings-title"
-                ><span class="settings-icon advanced-icon" aria-hidden="true"
-                  ><svg viewBox="0 0 24 24">
-                    <path
-                      d="M4 7h5m4 0h7M4 17h9m4 0h3M9 4v6m4 4v6m0-13h0m4 7v6"
-                    /></svg></span
-                ><span
-                  ><span class="advanced-title">高级设置</span
-                  ><small>按键识别与触摸数据格式</small></span
-                ></span
-              >
-              <span class="advanced-toggle"
-                ><span class="when-closed">展开</span
-                ><span class="when-open">收起</span
-                ><svg
-                  class="control-chevron"
-                  viewBox="0 0 16 16"
-                  aria-hidden="true"
-                >
-                  <path d="m3 6 5 5 5-5" /></svg
+        <button id="save-preferences" class="primary">保存软件设置</button>
+        <p class="hint">软件偏好保存在此电脑；设备参数使用“保存到设备”。</p>
+      </section>
+      <section id="page-advanced" class="page">
+        <div
+          id="advanced-diagnostics"
+          class="advanced-diagnostics"
+          data-cap="curva-stats idle"
+        >
+          <div class="diagnostic-stats">
+            <article class="card">
+              <span>有效采样帧</span><strong id="stat-frames">—</strong>
+            </article>
+            <article class="card">
+              <span>接收异常 / 丢字节</span><strong id="stat-errors">—</strong>
+            </article>
+          </div>
+          <article class="card">
+            <div class="card-heading">
+              <div>
+                <h2>高级诊断 · 原始信号</h2>
+                <p class="hint">
+                  实时采样 PSoC 原始计数与基线，最多保留 3000 帧并支持导出 CSV。
+                </p>
+              </div>
+              <div class="row">
+                <select id="wave-channel" aria-label="波形通道"></select
+                ><button id="pause-wave">暂停</button
+                ><button id="clear-wave">清空</button
+                ><button id="export-csv">导出 CSV</button>
+              </div>
+            </div>
+            <canvas id="waveform" width="1000" height="360"></canvas>
+            <p id="capture-count">0 / 3000 帧</p>
+          </article>
+          <article class="card"><pre id="diagnostics">等待连接</pre></article>
+        </div>
+        <article
+          id="advanced-link-card"
+          class="card settings-card"
+          data-cap="keys idle"
+        >
+          <div class="card-heading">
+            <div class="settings-title">
+              <span class="settings-icon advanced-icon" aria-hidden="true"
+                ><svg viewBox="0 0 24 24">
+                  <path
+                    d="M4 7h5m4 0h7M4 17h9m4 0h3M9 4v6m4 4v6m0-13h0m4 7v6"
+                  /></svg
               ></span>
-            </summary>
-            <section class="advanced-section" aria-labelledby="presence-title">
-              <div class="setting-section-heading">
-                <h3 id="presence-title">按键识别</h3>
-                <span class="setting-tag">软件设置</span>
-              </div>
-              <div class="settings-grid">
-                <div class="setting-field">
-                  <label for="presence-mode">识别方式</label
-                  ><span class="select-shell"
-                    ><select id="presence-mode">
-                      <option value="auto">自动识别</option>
-                      <option value="manual">手动指定已连接输入</option>
-                    </select></span
-                  >
-                </div>
-                <p id="presence-detail" class="hint">
-                  优先使用设备报告的连接信息；没有报告时，首次按下后识别。
+              <div>
+                <h2 data-cap="touch-curva idle">按键识别与底层链路</h2>
+                <h2 data-cap="!touch-curva !idle">按键识别</h2>
+                <p class="hint" data-cap="touch-curva idle">
+                  按键识别方式、PSoC 数据格式与接收速率
+                </p>
+                <p class="hint" data-cap="!touch-curva !idle">
+                  按键识别方式（自动识别或手动指定已连接输入）
                 </p>
               </div>
-              <div id="presence-inputs" class="presence-inputs" hidden></div>
-            </section>
-            <section
-              id="psoc-format-section"
-              class="advanced-section"
-              aria-labelledby="psoc-title"
-              data-cap="touch-curva idle"
-            >
-              <div class="setting-section-heading">
-                <h3 id="psoc-title">触摸数据格式</h3>
-                <span class="setting-tag device-setting-tag">设备参数</span>
+            </div>
+          </div>
+          <section class="advanced-section" aria-labelledby="presence-title">
+            <div class="setting-section-heading">
+              <h3 id="presence-title">按键识别</h3>
+              <span class="setting-tag">软件设置</span>
+            </div>
+            <div class="settings-grid">
+              <div class="setting-field">
+                <label for="presence-mode">识别方式</label
+                ><span class="select-shell"
+                  ><select id="presence-mode">
+                    <option value="auto">自动识别</option>
+                    <option value="manual">手动指定已连接输入</option>
+                  </select></span
+                >
               </div>
-              <div class="settings-grid">
-                <div class="setting-field">
-                  <label for="psoc-format">PSoC 数据格式</label
-                  ><span class="select-shell"
-                    ><select id="psoc-format" class="edit" disabled>
-                      <option value="0">旧格式</option>
-                      <option value="1">新格式（带校验）</option>
-                    </select></span
-                  >
-                </div>
-                <p class="hint">
-                  这是触摸板发送数据的格式，不影响灵敏度标度。现有面板保持当前值即可，通常无需修改。
-                </p>
+              <p id="presence-detail" class="hint">
+                优先使用设备报告的连接信息；没有报告时，首次按下后识别。
+              </p>
+            </div>
+            <div id="presence-inputs" class="presence-inputs" hidden></div>
+            <div class="row presence-actions">
+              <button id="save-presence" class="primary">保存软件设置</button>
+              <span class="hint">与基础设置共用同一份软件配置：按键识别与灯光偏好保存在此电脑，并向支持灯光策略的已连接设备同步灯光偏好。</span>
+            </div>
+          </section>
+          <section
+            id="psoc-format-section"
+            class="advanced-section"
+            aria-labelledby="psoc-title"
+            data-cap="touch-curva idle"
+          >
+            <div class="setting-section-heading">
+              <h3 id="psoc-title">触摸数据格式</h3>
+              <span class="setting-tag device-setting-tag">设备参数</span>
+            </div>
+            <div class="settings-grid">
+              <div class="setting-field">
+                <label for="psoc-format">PSoC 数据格式</label
+                ><span class="select-shell"
+                  ><select id="psoc-format" class="edit" disabled>
+                    <option value="0">旧格式</option>
+                    <option value="1">新格式（带校验）</option>
+                  </select></span
+                >
               </div>
-            </section>
-            <section
-              id="psoc-link-controls"
-              class="advanced-section"
-              data-cap="psoc-link"
-              hidden
-            >
-              <div class="setting-section-heading">
-                <h3>触摸接收</h3>
-                <span class="setting-tag device-setting-tag">设备参数</span>
+              <p class="hint">
+                这是触摸板发送数据的格式，不影响灵敏度标度。现有面板保持当前值即可，通常无需修改。
+              </p>
+            </div>
+          </section>
+          <section
+            id="psoc-link-controls"
+            class="advanced-section"
+            data-cap="psoc-link"
+            hidden
+          >
+            <div class="setting-section-heading">
+              <h3>触摸接收</h3>
+              <span class="setting-tag device-setting-tag">设备参数</span>
+            </div>
+            <p id="firmware-capabilities" class="hint"></p>
+            <div class="settings-grid">
+              <div class="setting-field">
+                <label for="psoc-baud">接收速率</label>
+                <span class="select-shell"
+                  ><select id="psoc-baud" class="edit" disabled>
+                    <option value="230400">230400（现有链路）</option>
+                    <option value="222222">222222（新版参考值）</option>
+                  </select></span
+                >
+                <button id="apply-psoc-baud" class="edit" disabled>
+                  应用并保存速率
+                </button>
               </div>
-              <p id="firmware-capabilities" class="hint"></p>
-              <div class="settings-grid">
-                <div class="setting-field">
-                  <label for="psoc-baud">接收速率</label>
-                  <span class="select-shell"
-                    ><select id="psoc-baud" class="edit" disabled>
-                      <option value="230400">230400（现有链路）</option>
-                      <option value="222222">222222（新版参考值）</option>
-                    </select></span
-                  >
-                  <button id="apply-psoc-baud" class="edit" disabled>
-                    应用并保存速率
-                  </button>
-                </div>
-                <p class="hint">
-                  用于匹配触摸板发送速率。正常采集时保持当前值；切换后检查有效采样和接收异常。
-                </p>
-              </div>
-            </section>
-          </details>
+              <p class="hint">
+                用于匹配触摸板发送速率。正常采集时保持当前值；切换后检查有效采样和接收异常。
+              </p>
+            </div>
+          </section>
         </article>
         <article
           id="prime-advanced-card"
@@ -947,43 +1003,13 @@
             </p>
           </div>
         </article>
-        <button id="save-preferences" class="primary">保存软件设置</button>
-        <p class="hint">软件偏好保存在此电脑；设备参数使用“保存到设备”。</p>
-      </section>
-      <section id="page-wave" class="page">
-        <div class="card-heading">
-          <h2>高级诊断</h2>
-          <button id="close-diagnostics">返回概览</button>
-        </div>
-        <div class="diagnostic-stats">
-          <article class="card">
-            <span>有效采样帧</span><strong id="stat-frames">—</strong>
-          </article>
-          <article class="card">
-            <span>接收异常 / 丢字节</span><strong id="stat-errors">—</strong>
-          </article>
-        </div>
-        <article class="card">
-          <div class="card-heading">
-            <h2>原始信号</h2>
-            <div class="row">
-              <select id="wave-channel" aria-label="波形通道"></select
-              ><button id="pause-wave">暂停</button
-              ><button id="clear-wave">清空</button
-              ><button id="export-csv">导出 CSV</button>
-            </div>
-          </div>
-          <canvas id="waveform" width="1000" height="360"></canvas>
-          <p id="capture-count">0 / 3000 帧</p>
-        </article>
-        <article class="card"><pre id="diagnostics">等待连接</pre></article>
       </section>
       <section id="page-update" class="page">
         <article class="card settings-card" data-cap="no-keys">
           <h2>固件更新</h2>
           <p class="hint">
             当前只连接了 PRIME 触摸板，它没有 RP2040 固件。PRIME
-            触摸固件请在“设置 → PRIME 高级调参与维护 → PRIME 固件更新”中写入。
+            触摸固件请在“高级设置 → PRIME 高级调参与维护 → PRIME 固件更新”中写入。
           </p>
         </article>
         <article class="card update-card" data-cap="uf2 idle">

@@ -53,7 +53,8 @@ let psocLinkReady = false;
 let inventory = { boards: [], primes: [] },
   connectPath = "",
   lastBoard = null,
-  refreshing = false;
+  refreshing = false,
+  refreshPromise = null;
 let lightingStatus = null,
   selectedEffect = "solid";
 let prefs = M.preferences(),
@@ -116,9 +117,13 @@ function updateControls() {
   document
     .querySelectorAll(".prime-edit")
     .forEach((el) => (el.disabled = !primeReady || busy));
+  const primeBodyOpen = !$("prime-advanced-body").hidden;
   document
     .querySelectorAll("#prime-advanced-body .prime-edit")
-    .forEach((el) => (el.disabled ||= !primeAdvanced));
+    .forEach((el) => (el.disabled ||= !primeAdvanced || !primeBodyOpen));
+  document
+    .querySelectorAll("#presence-inputs input")
+    .forEach((el) => (el.disabled = $("presence-inputs").hidden));
   document
     .querySelectorAll("#prime-zfilter .prime-edit, #prime-zfilter-apply")
     .forEach((el) => (el.disabled ||= !features.zoneFilter));
@@ -163,8 +168,9 @@ function updateControls() {
     .forEach((b) => (b.disabled = !primeReady || busy));
   $("prime-advanced-open").disabled = !primeLinked;
   // Flashing does not need readable touch params (e.g. a half-updated board).
-  $("prime-fw-choose").disabled = !primeLinked || busy;
-  $("prime-fw-flash").disabled = !primeLinked || busy || !primeImage?.ok;
+  $("prime-fw-choose").disabled = !primeLinked || !primeBodyOpen || busy;
+  $("prime-fw-flash").disabled =
+    !primeLinked || !primeBodyOpen || busy || !primeImage?.ok;
   $("open-role-wizard").disabled = busy;
   $("pairing-identify").disabled = $("pairing-touch").disabled =
     busy || !pairing.needed;
@@ -191,6 +197,11 @@ function updateControls() {
   document
     .querySelectorAll(".zone-prime-threshold")
     .forEach((el) => (el.disabled = !primeReady || busy));
+  /* DEV_PREVIEW_START */
+  document
+    .querySelectorAll("#dev-preview-bar button")
+    .forEach((b) => (b.disabled = busy || primeFlashing));
+  /* DEV_PREVIEW_END */
 }
 function activeMask() {
   return M.presence(reportedPresence, observedPresence, prefs);
@@ -278,12 +289,12 @@ function choosePage(name) {
     {
       overview: "设备概览",
       config: "参数与映射",
-      settings: "设置",
+      settings: "基础设置",
+      advanced: "高级设置",
       update: "固件与更新",
-      wave: "高级诊断",
     }[name],
   );
-  if (name === "wave") draw();
+  if (name === "advanced") draw();
   updatePrimeStream();
 }
 function addSVG(tag, attrs, parent) {
@@ -1489,7 +1500,9 @@ async function applyOptimiser() {
 function closePrimeAdvanced() {
   $("prime-advanced-warning").hidden = true;
   $("prime-advanced-body").hidden = true;
+  primeAdvanced = null;
   text("prime-advanced-open", "展开");
+  controls();
 }
 function togglePrimeAdvanced() {
   if (!$("prime-advanced-body").hidden) closePrimeAdvanced();
@@ -1991,8 +2004,6 @@ function onConnection(s) {
   resetPrimeFirmware();
   if (imageKind && Caps.UF2_KIND[backend] !== imageKind && backend !== "none")
     resetFirmwareImage();
-  if (page === "wave" && connected && !caps.has("curva-stats"))
-    choosePage("overview");
   selectFormat();
   if (caps.has("psoc-link")) {
     text(
@@ -2026,6 +2037,11 @@ function onConnection(s) {
   received = 0;
   last = null;
   rows = [];
+  paused = false;
+  text("pause-wave", "暂停");
+  text("capture-count", "0 / 3000 帧");
+  text("stat-frames", "—");
+  text("stat-errors", "—");
   listening = null;
   selected.clear();
   touchSelection = null;
@@ -2063,6 +2079,7 @@ function onConnection(s) {
   renderLightingNote();
   renderDeck();
   controls();
+  if (page === "advanced") draw();
   if (
     connected &&
     !sim &&
@@ -2234,7 +2251,7 @@ function snapshot(s) {
     rows.push([s.uptime, ...s.raw, ...s.baseline]);
     text("capture-count", rows.length + " / 3000 帧");
   }
-  if (page === "wave") draw();
+  if (page === "advanced" && caps.has("curva-stats")) draw();
 }
 function ensureInput(id) {
   const el = $(id);
@@ -2658,57 +2675,63 @@ function renderBindingChoices() {
   bindingOwner = owner;
 }
 async function refresh() {
-  if (refreshing) return;
+  if (refreshing) return refreshPromise;
   refreshing = true;
-  try {
-    const picker = $("ports");
-    const before = connectPath || picker.value;
-    const identity = selectedBoard();
-    const next = await api.call("inventory");
-    inventory = { ...next, boards: next?.boards || [], primes: next?.primes || [] };
-    const ports = inventory.boards.filter((board) => board.path);
-    // PRIME Touch boards the host can open on their own (no Prime Keys).
-    const touchOnly = inventory.primes.filter((p) => p.path);
-    picker.replaceChildren(
-      new Option(
-        ports.length || touchOnly.length
-          ? "选择管理接口"
-          : "未发现 RP2040 管理接口",
-        "",
-      ),
-    );
-    for (const port of ports) picker.add(new Option(port.label, port.path));
-    for (const p of touchOnly)
-      picker.add(
-        new Option(`${p.port || "HID"} · PRIME 触摸板（单独连接）`, p.path),
+  const epoch = editEpoch;
+  refreshPromise = (async () => {
+    try {
+      const picker = $("ports");
+      const before = connectPath || picker.value;
+      const identity = selectedBoard();
+      const next = await api.call("inventory");
+      if (epoch !== editEpoch) return;
+      inventory = { ...next, boards: next?.boards || [], primes: next?.primes || [] };
+      const ports = inventory.boards.filter((board) => board.path);
+      // PRIME Touch boards the host can open on their own (no Prime Keys).
+      const touchOnly = inventory.primes.filter((p) => p.path);
+      picker.replaceChildren(
+        new Option(
+          ports.length || touchOnly.length
+            ? "选择管理接口"
+            : "未发现 RP2040 管理接口",
+          "",
+        ),
       );
-    const same = identity?.serial
-      ? ports.filter(
-          (port) =>
-            port.serial === identity.serial && port.role === identity.role,
+      for (const port of ports) picker.add(new Option(port.label, port.path));
+      for (const p of touchOnly)
+        picker.add(
+          new Option(`${p.port || "HID"} · PRIME 触摸板（单独连接）`, p.path),
+        );
+      const same = identity?.serial
+        ? ports.filter(
+            (port) =>
+              port.serial === identity.serial && port.role === identity.role,
+          )
+        : ports.filter((port) => port.path === before);
+      if (same.length === 1) picker.value = same[0].path;
+      else if (!identity?.serial) {
+        const eligible = ports.filter((port) => port.selected === true);
+        if (touchOnly.some((p) => p.path === before)) picker.value = before;
+        else if (
+          eligible.length === 1 ||
+          (inventory.unavailable && ports.length === 1)
         )
-      : ports.filter((port) => port.path === before);
-    if (same.length === 1) picker.value = same[0].path;
-    else if (!identity?.serial) {
-      const eligible = ports.filter((port) => port.selected === true);
-      if (touchOnly.some((p) => p.path === before)) picker.value = before;
-      else if (
-        eligible.length === 1 ||
-        (inventory.unavailable && ports.length === 1)
-      )
-        picker.value = (eligible[0] || ports[0]).path;
-      else if (!ports.length && touchOnly.length === 1)
-        picker.value = touchOnly[0].path;
+          picker.value = (eligible[0] || ports[0]).path;
+        else if (!ports.length && touchOnly.length === 1)
+          picker.value = touchOnly[0].path;
+      }
+      lastBoard = ports.find((port) => port.path === picker.value) || lastBoard;
+      renderBindingChoices();
+      renderRoleBanner();
+      renderPairing();
+      renderDeck();
+      controls();
+    } finally {
+      refreshing = false;
+      refreshPromise = null;
     }
-    lastBoard = ports.find((port) => port.path === picker.value) || lastBoard;
-    renderBindingChoices();
-    renderRoleBanner();
-    renderPairing();
-    renderDeck();
-    controls();
-  } finally {
-    refreshing = false;
-  }
+  })();
+  return refreshPromise;
 }
 function bind(id, fn) {
   $(id).addEventListener("click", async () => {
@@ -2726,8 +2749,79 @@ document
   .forEach((btn) =>
     btn.addEventListener("click", () => choosePage(btn.dataset.page)),
   );
-$("open-diagnostics").addEventListener("click", () => choosePage("wave"));
-$("close-diagnostics").addEventListener("click", () => choosePage("overview"));
+/* DEV_PREVIEW_START */
+let previewMode = "real";
+function renderPreviewBar() {
+  document
+    .querySelectorAll("#dev-preview-bar button")
+    .forEach((b) =>
+      b.setAttribute("aria-pressed", String(b.dataset.preview === previewMode)),
+    );
+}
+async function reloadRealPreferences() {
+  const stored = await api.call("load-preferences").catch(() => null);
+  try {
+    prefs = stored ? M.validatePreferences(stored) : M.preferences();
+  } catch {
+    prefs = M.preferences();
+  }
+  selectedEffect = "solid";
+  showPreferences();
+}
+async function switchPreview(mode) {
+  if (mode === previewMode) return;
+  if (primeFlashing) throw Error("固件写入进行中，请等待完成后再切换预览");
+  if (connected) {
+    if (previewMode === "real") await api.call("disconnect");
+    else await api.call("disconnect").catch(() => {});
+  }
+  try {
+    await api.setPreview(mode);
+    previewMode = mode;
+    renderPreviewBar();
+    inventory = { boards: [], primes: [] };
+    lastBoard = null;
+    $("ports").value = "";
+    onConnection({ connected: false });
+    if (refreshPromise) await refreshPromise.catch(() => {});
+    comAvailable = !!(await api.call("com-capabilities"))?.available;
+    if (mode === "real") await reloadRealPreferences();
+    await refresh();
+    if (mode !== "real") {
+      const target = mode === "prime-touch-only" ? "PRIME:1" : "MOCK1";
+      if ([...$("ports").options].some((o) => o.value === target))
+        $("ports").value = target;
+      await api.call("connect", target);
+      toast("已切换到模拟预览：" + Caps.LABELS[mode]);
+    } else {
+      toast("已切回真实设备模式");
+    }
+  } catch (e) {
+    await api.setPreview("real").catch(() => {});
+    previewMode = "real";
+    renderPreviewBar();
+    inventory = { boards: [], primes: [] };
+    lastBoard = null;
+    $("ports").value = "";
+    onConnection({ connected: false });
+    if (refreshPromise) await refreshPromise.catch(() => {});
+    comAvailable = !!(await api.call("com-capabilities").catch(() => null))?.available;
+    await reloadRealPreferences();
+    await refresh().catch(() => {});
+    throw e;
+  }
+}
+if (new URLSearchParams(window.location.search).get("transport") === "mock") {
+  $("dev-preview-bar").hidden = true;
+} else {
+  document.querySelectorAll("#dev-preview-bar button").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      if (busy || btn.dataset.preview === previewMode) return;
+      run(() => switchPreview(btn.dataset.preview));
+    }),
+  );
+}
+/* DEV_PREVIEW_END */
 bind("refresh", refresh);
 bind("toggle-maximize", () => api.call("toggle-maximize"));
 bind("connect", async () => {
@@ -2996,22 +3090,25 @@ window.addEventListener(
   },
   true,
 );
-$("presence-mode").addEventListener(
-  "change",
-  () => ($("presence-inputs").hidden = $("presence-mode").value !== "manual"),
-);
+$("presence-mode").addEventListener("change", () => {
+  $("presence-inputs").hidden = $("presence-mode").value !== "manual";
+  controls();
+});
 $("light-brightness").addEventListener("input", () =>
   text("brightness-value", $("light-brightness").value + "%"),
 );
-bind("save-preferences", async () => {
+async function savePreferences() {
   prefs = M.validatePreferences(
     await api.call("save-preferences", M.validatePreferences(collectPreferences())),
   );
   showPreferences();
   renderPresence();
   renderLightingNote();
+  controls();
   toast("软件设置已保存");
-});
+}
+bind("save-preferences", savePreferences);
+bind("save-presence", savePreferences);
 bind("pause-wave", () => {
   paused = !paused;
   text("pause-wave", paused ? "继续" : "暂停");

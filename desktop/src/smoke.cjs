@@ -193,7 +193,7 @@ async function runSmoke(win, device, temp) {
   await require("./current-layout.cjs").captureLayouts(win, temp);
   win.setContentSize(1050, 760);
   await wait();
-  for (const name of ["overview", "config", "settings", "update"]) {
+  for (const name of ["overview", "config", "settings", "advanced", "update"]) {
     await nav(name);
     assert.ok(
       await js("document.documentElement.scrollWidth <= innerWidth"),
@@ -205,17 +205,16 @@ async function runSmoke(win, device, temp) {
   await js("window.arcdeckHost.call('connect','SIMULATOR')");
   await wait(700);
   assert.equal(await js("document.getElementById('psoc-link-controls').hidden"), false);
-  await nav("settings");
-  await js("document.getElementById('advanced-settings').open=true;document.getElementById('psoc-link-controls').scrollIntoView({block:'center'})");
+  await nav("advanced");
+  await js("document.getElementById('psoc-link-controls').scrollIntoView({block:'center'})");
   assert.equal(await js("document.getElementById('psoc-baud').value"), "230400");
   await js("document.getElementById('psoc-baud').value='222222'");
   await click("apply-psoc-baud");
   assert.equal(device.transport.savedPsocBaud,222222);
-  await captureDialog("advanced-settings", "arcdeck-alpha11-link-settings.png");
+  await captureDialog("advanced-link-card", "arcdeck-alpha11-link-settings.png");
   await js("document.getElementById('psoc-baud').value='230400'");
   await click("apply-psoc-baud");
   assert.equal(device.transport.savedPsocBaud,230400);
-  await js("document.getElementById('advanced-settings').open=false");
   await nav("overview");
   assert.equal(await js("document.getElementById('adapt-com').disabled"), true);
   assert.equal(
@@ -262,33 +261,20 @@ async function runSmoke(win, device, temp) {
     await js("document.getElementById('com-log').textContent"),
     /COM3 → COM38/,
   );
+  await nav("advanced");
+  assert.equal(
+    await js(
+      "document.getElementById('presence-mode').closest('#page-advanced')!==null",
+    ),
+    true,
+  );
+  assert.equal(
+    await js(
+      "document.getElementById('psoc-format').closest('#page-advanced')!==null",
+    ),
+    true,
+  );
   await nav("settings");
-  assert.equal(
-    await js("document.getElementById('advanced-settings').open"),
-    false,
-  );
-  assert.equal(
-    await js(
-      "document.getElementById('presence-mode').closest('#advanced-settings')!==null",
-    ),
-    true,
-  );
-  assert.equal(
-    await js(
-      "document.getElementById('psoc-format').closest('#advanced-settings')!==null",
-    ),
-    true,
-  );
-  await js("document.querySelector('#advanced-settings summary').click()");
-  assert.equal(
-    await js("document.getElementById('advanced-settings').open"),
-    true,
-  );
-  await js("document.querySelector('#advanced-settings summary').click()");
-  assert.equal(
-    await js("document.getElementById('advanced-settings').open"),
-    false,
-  );
   await js(
     `currentCom={role:1,current:{touch:'COM20',lighting:'COM36',management:'COM35'}};renderComTargets();window._review={plan:{role:1,touch:'COM3',lighting:'COM21',management:'COM35',changes:[{kind:'conflict',label:'Other device',from:'COM3',to:'COM38'}]},current:currentCom.current};void confirmCom(window._review).then(v=>window._choice=v)`,
   );
@@ -715,7 +701,7 @@ async function runSmoke(win, device, temp) {
     await js("document.getElementById('stat-inputs').textContent"),
     "8 个按键 / 2 个功能键",
   );
-  await click("open-diagnostics");
+  await nav("advanced");
   await click("pause-wave");
   const count = await js(
     "document.getElementById('capture-count').textContent",
@@ -728,9 +714,8 @@ async function runSmoke(win, device, temp) {
   await click("pause-wave");
   win.setSize(1460, 1160);
   await wait();
-  for (const page of ["overview", "config", "settings", "wave", "update"]) {
-    if (page === "wave") await click("open-diagnostics");
-    else await nav(page);
+  for (const page of ["overview", "config", "settings", "advanced", "update"]) {
+    await nav(page);
     await js("document.getElementById('toast').hidden=true");
     await wait();
     await fs.writeFile(

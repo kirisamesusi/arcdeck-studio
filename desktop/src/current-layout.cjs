@@ -18,7 +18,7 @@ async function captureLayouts(win, temp) {
         )
       : null;
     win.webContents.send("window-state", { maximized: portrait, cabinet });
-    for (const page of ["overview", "config", "settings", "update"]) {
+    for (const page of ["overview", "config", "settings", "advanced", "update"]) {
       await js(
         `document.querySelector('nav [data-page="${page}"]').click();window.scrollTo(0,0);document.querySelector('.content').scrollTop=0`,
       );
@@ -39,54 +39,34 @@ async function captureLayouts(win, temp) {
           })
         ).toPNG(),
       );
-      if (page === "settings") {
-        await js(
-          "document.querySelector('#advanced-settings summary').click();document.getElementById('advanced-settings').scrollIntoView({block:'end'})",
-        );
-        await wait();
-        assert.equal(
-          await js("document.getElementById('advanced-settings').open"),
-          true,
-        );
+      if (page === "advanced") {
         const bounds = await js(
-          `(()=>{const d=document.getElementById('advanced-settings').getBoundingClientRect(),p=document.getElementById('presence-mode').getBoundingClientRect(),s=document.getElementById('psoc-format').getBoundingClientRect();return {visible:p.width>0&&s.width>0,inside:p.left>=d.left&&p.right<=d.right&&s.left>=d.left&&s.right<=d.right,overflow:document.documentElement.scrollWidth>innerWidth}})()`,
+          `(()=>{const d=document.getElementById('advanced-link-card').getBoundingClientRect(),p=document.getElementById('presence-mode').getBoundingClientRect(),s=document.getElementById('psoc-format').getBoundingClientRect();return {visible:p.width>0&&s.width>0,inside:p.left>=d.left&&p.right<=d.right&&s.left>=d.left&&s.right<=d.right,overflow:document.documentElement.scrollWidth>innerWidth}})()`,
         );
         assert.ok(
           bounds.visible && bounds.inside && !bounds.overflow,
           JSON.stringify(bounds),
         );
-        await fs.writeFile(
-          path.join(temp, `arcdeck-alpha11-${orientation}-advanced.png`),
-          (
-            await win.webContents.capturePage(undefined, {
-              stayHidden: true,
-              stayAwake: true,
-            })
-          ).toPNG(),
+      }
+      if (page === "settings" && portrait) {
+        const rect = await js(
+          `(()=>{const a=document.querySelector('.lighting-card').getBoundingClientRect();return{x:a.x-8,y:a.y-8,width:a.width+20,height:a.height+20,viewport:innerWidth}})()`,
         );
-        if (portrait) {
-          const rect = await js(
-            `(()=>{const a=document.querySelector('.lighting-card').getBoundingClientRect(),b=document.querySelector('.advanced-card').getBoundingClientRect();return{x:a.x-8,y:a.y-8,width:a.width+20,height:b.bottom-a.y+20,viewport:innerWidth}})()`,
-          );
-          const shot = await win.webContents.capturePage(undefined, {
-            stayHidden: true,
-            stayAwake: true,
-          });
-          const scale = shot.getSize().width / rect.viewport;
-          await fs.writeFile(
-            path.join(temp, "arcdeck-alpha11-settings-detail.png"),
-            shot
-              .crop({
-                x: Math.floor(rect.x * scale),
-                y: Math.floor(rect.y * scale),
-                width: Math.ceil(rect.width * scale),
-                height: Math.ceil(rect.height * scale),
-              })
-              .toPNG(),
-          );
-        }
-        await js(
-          "document.getElementById('advanced-settings').open=false;window.scrollTo(0,0)",
+        const shot = await win.webContents.capturePage(undefined, {
+          stayHidden: true,
+          stayAwake: true,
+        });
+        const scale = shot.getSize().width / rect.viewport;
+        await fs.writeFile(
+          path.join(temp, "arcdeck-alpha11-settings-detail.png"),
+          shot
+            .crop({
+              x: Math.floor(rect.x * scale),
+              y: Math.floor(rect.y * scale),
+              width: Math.ceil(rect.width * scale),
+              height: Math.ceil(rect.height * scale),
+            })
+            .toPNG(),
         );
       }
     }

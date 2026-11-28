@@ -85,6 +85,11 @@ const MATRIX = {
   // 3. lighting
   "light-color": [true, true, true, false],
   // 4. advanced
+  "advanced-diagnostics": [true, false, false, false],
+  waveform: [true, false, false, false],
+  "export-csv": [true, false, false, false],
+  "presence-mode": [true, true, true, false],
+  "save-presence": [true, true, true, false],
   "psoc-link-controls": [true, false, false, false],
   "psoc-format": [true, false, false, false],
   "prime-advanced-card": [false, true, false, true],
@@ -195,6 +200,36 @@ test("config file formats are offered per backend only", () => {
   assert.deepEqual(offered("prime-combo"), ["prime-json"]);
   assert.deepEqual(offered("prime-touch-only"), ["prime-json"]);
   assert.deepEqual(offered("prime-keys-only"), ["keys-json"]);
+});
+
+test("top navigation splits settings into basic and advanced and absorbs diagnostics", () => {
+  const nav = all.find((n) => n.tag === "nav");
+  assert.ok(nav, "<nav> exists");
+  const pages = nav.children
+    .filter((c) => c.tag === "button")
+    .map((b) => b.attrs["data-page"]);
+  assert.deepEqual(pages, ["overview", "config", "settings", "advanced", "update"]);
+  assert.equal(all.find((n) => n.attrs.id === "open-diagnostics"), undefined);
+  assert.equal(all.find((n) => n.attrs.id === "page-wave"), undefined);
+  const inside = (id, pageId) => {
+    for (let n = byId(id); n; n = n.parent) if (n.attrs.id === pageId) return true;
+    return false;
+  };
+  for (const id of ["pairing-guide", "deck-binding", "adapt-com", "light-color", "save-preferences"])
+    assert.ok(inside(id, "page-settings"), `#${id} belongs in #page-settings`);
+  for (const id of [
+    "advanced-diagnostics",
+    "waveform",
+    "export-csv",
+    "diagnostics",
+    "presence-mode",
+    "save-presence",
+    "psoc-format",
+    "psoc-link-controls",
+    "prime-advanced-card",
+    "prime-fw-choose",
+  ])
+    assert.ok(inside(id, "page-advanced"), `#${id} belongs in #page-advanced`);
 });
 
 // ---- syncCapabilities on a tiny fake DOM ----

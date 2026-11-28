@@ -96,6 +96,21 @@
       tapUntil = 0,
       liveTimer = null,
       streamTimer = null;
+    const flashTimers = new Set(),
+      boardTimers = new Set();
+    function schedule(bucket, fn, ms) {
+      let id;
+      id = timers.setTimeout(() => {
+        bucket.delete(id);
+        fn();
+      }, ms);
+      bucket.add(id);
+      return id;
+    }
+    function clearBucket(bucket) {
+      for (const id of bucket) timers.clearTimeout(id);
+      bucket.clear();
+    }
     const board = () => boards.find((b) => b.path === current);
     // Connected straight to a PRIME board (prime-touch-only or DIY pairing).
     const touchOnly = () => String(current ?? "").startsWith("PRIME:");
@@ -191,6 +206,12 @@
       timers.clearInterval(liveTimer);
       timers.clearInterval(streamTimer);
       liveTimer = streamTimer = null;
+      clearBucket(flashTimers);
+    }
+    function dispose() {
+      stop();
+      clearBucket(boardTimers);
+      current = null;
     }
     const unsupported = () => {
       throw Error("模拟模式不支持此操作");
@@ -210,7 +231,7 @@
         case "save": {
           const b = board();
           if (b && config.role !== b.role)
-            timers.setTimeout(() => (b.role = config.role), 1500);
+            schedule(boardTimers, () => (b.role = config.role), 1500);
           return true;
         }
         case "calibrate":
@@ -372,7 +393,8 @@
             throw Error("固件 MD5 校验未通过，为防止变砖已禁止写入");
           hidLog.push("isp", "erase", "write", "verify", "reboot");
           for (let i = 1; i <= 10; i++)
-            timers.setTimeout(
+            schedule(
+              flashTimers,
               () => emit("prime-flash-progress", { stage: i < 10 ? "write" : "done", percent: i * 10 }),
               i * 150,
             );
@@ -386,6 +408,7 @@
       capabilities: { desktop: true, prime: touchPrime || diy, mock: true, rolePreflight: true },
       hidLog,
       handle: (op, args) => handle.call(host, op, args),
+      dispose,
       hint(kind, data) {
         if (kind === "press") pressed = Number.isInteger(data) ? data : null;
         if (kind === "tap") tapUntil = Date.now() + 800;

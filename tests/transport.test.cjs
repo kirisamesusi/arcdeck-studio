@@ -290,8 +290,12 @@ test("mock transport: touch-to-identify finds the PRIME board the player touches
 
 test("mock transport: one-click 2P re-enumerates the board as 2P (double Curva, double Prime)", async () => {
   const Deck = require("../desktop/src/deck-model.js");
-  // Saved roles take effect on the next tick instead of after 1.5 s.
-  const soon = { ...quietTimers, setTimeout: (fn) => setImmediate(fn) };
+  // Saved roles take effect on the next tick and MUST survive disconnect (clearTimeout is real).
+  const soon = {
+    ...quietTimers,
+    setTimeout: (fn) => setImmediate(fn),
+    clearTimeout: (id) => clearImmediate(id),
+  };
   for (const backend of ["curva", "prime-combo"]) {
     const t = T.create({
       env: env({
@@ -360,3 +364,109 @@ test("compatibility (Electron) host declares the BOOTSEL CURRENT.UF2 check", asy
     assert.ok(!other.capabilities.bootselVerify, other.kind);
   }
 });
+
+/* DEV_PREVIEW_START */
+test("dev preview switching swaps between real WebView2 and all four mock backends cleanly", async () => {
+  const wv = fakeWebview((req) =>
+    req.op === "toggle-maximize" ? { ok: true, result: true } : hostHandler(req),
+  );
+  const activeTimers = new Map();
+  let nextTimerId = 1;
+  const trackedTimers = {
+    setTimeout(fn) {
+      const id = nextTimerId++;
+      activeTimers.set(id, fn);
+      return id;
+    },
+    clearTimeout(id) {
+      activeTimers.delete(id);
+    },
+    setInterval(fn) {
+      const id = nextTimerId++;
+      activeTimers.set(id, fn);
+      return id;
+    },
+    clearInterval(id) {
+      activeTimers.delete(id);
+    },
+  };
+  const t = T.create({
+    env: env({ chrome: { webview: wv }, ArcDeckMockHost: MockHost }),
+    timers: trackedTimers,
+  });
+  await t.ready;
+  assert.equal(t.kind, "webview2");
+  const snapshots = [],
+    winStates = [];
+  t.on("snapshot", (s) => snapshots.push(s));
+  t.on("window-state", (s) => winStates.push(s));
+
+  for (const [mode, path] of [
+    ["curva", "MOCK1"],
+    ["prime-combo", "MOCK1"],
+    ["prime-keys-only", "MOCK1"],
+    ["prime-touch-only", "PRIME:1"],
+  ]) {
+    await t.setPreview(mode);
+    assert.equal(t.kind, "mock", mode);
+    const s = await t.call("connect", path);
+    assert.equal(s.backend, mode);
+    // Window maximize stays routed to the real native host during preview.
+    assert.equal(await t.call("toggle-maximize"), true, `maximize in ${mode}`);
+    // Pending mock role-save & flash timeouts must be cleared when switching away (dispose).
+    if (mode === "curva") {
+      const cfg = await t.call("action", "read");
+      await t.call("action", "apply", { ...cfg, role: 2 });
+      await t.call("action", "save");
+    }
+    if (mode === "prime-combo") {
+      const img = await t.call("prime-firmware-choose");
+      await t.call("prime-firmware-flash", {
+        token: img.token,
+        size: img.size,
+        md5: img.md5,
+        sha256: img.sha256,
+      });
+    }
+    // Real host snapshot events are ignored while previewing, but window-state still arrives.
+    const beforeSnap = snapshots.length,
+      beforeWin = winStates.length;
+    wv.push("snapshot", { buttons: 99 });
+    wv.push("window-state", { maximized: true });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(snapshots.length, beforeSnap, `real snapshot leaked during ${mode}`);
+    assert.equal(winStates.length, beforeWin + 1, `window-state lost during ${mode}`);
+  }
+
+  await t.setPreview("real");
+  assert.equal(activeTimers.size, 0, "all mock intervals and timeouts cleared on switch");
+  assert.equal(t.kind, "webview2");
+  assert.equal(t.capabilities.desktop, true);
+  assert.deepEqual(await t.call("inventory"), { boards: [{ path: "HID#1" }], primes: [] });
+  const beforeBack = snapshots.length;
+  wv.push("snapshot", { buttons: 7 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(snapshots.length, beforeBack + 1);
+  assert.equal(snapshots.at(-1).buttons, 7);
+
+  // Concurrent setPreview race: an older slow loadScript must not override a newer switch to real.
+  let pendingScript;
+  const raceEnv = env({
+    document: {
+      createElement: () => ({}),
+      head: { append: (s) => (pendingScript = s) },
+    },
+  });
+  const r = T.create({ env: raceEnv, timers: quietTimers });
+  await r.ready;
+  const older = r.setPreview("curva");
+  await Promise.resolve();
+  assert.equal(pendingScript.src, "mock-host.js");
+  await r.setPreview("real");
+  assert.equal(r.kind, "unavailable");
+  raceEnv.ArcDeckMockHost = MockHost;
+  pendingScript.onload();
+  await older;
+  assert.equal(r.kind, "unavailable");
+});
+/* DEV_PREVIEW_END */

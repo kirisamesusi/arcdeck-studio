@@ -43,8 +43,10 @@ const CUTE_FONTS = {
   "DMMono-Medium.woff2": 20888,
   "DMMono-Regular.woff2": 20708,
 };
-// Front-end assets shipped to app/ (dev-only files such as mock-host.js,
-// smoke.cjs, simulator.cjs and the Electron main process are excluded).
+// Front-end assets shipped to app/ (dev-only files such as smoke.cjs,
+// simulator.cjs and the Electron main process are excluded).
+// NOTE: mock-host.js is temporarily bundled solely for the DEV_PREVIEW header
+// switcher — remove the DEV_PREVIEW block before final production release.
 const FRONTEND = [
   "index.html",
   "style.css",
@@ -56,6 +58,9 @@ const FRONTEND = [
   "deck-model.js",
   "transport.js",
   "renderer.js",
+  /* DEV_PREVIEW_START */
+  "mock-host.js",
+  /* DEV_PREVIEW_END */
 ];
 const LEGACY_NAME = /(^|[\\/])(curva|CurvaComHelper|CurvaStudio)/i;
 const LEGACY_TEXT =
