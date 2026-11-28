@@ -218,7 +218,13 @@ function updateControls() {
   const board = selectedBoard();
   $("bind-board").disabled =
     connected || busy || !board?.path || !board.serial || board.live >= 0;
-  for (const id of ["calibrate", "batch-all", "batch-threshold", "psoc-format"])
+  for (const id of [
+    "calibrate",
+    "curva-calibrate-auto",
+    "batch-all",
+    "batch-threshold",
+    "psoc-format",
+  ])
     $(id).disabled = !rp || busy || !curva;
   $("prime-optimise").disabled = !primeReady || busy;
   $("prime-presets").classList.toggle("is-disabled", !primeReady || busy);
@@ -1811,17 +1817,58 @@ function renderTouchStats() {
   text("stats-mask", f ? M.triggerMask(f.active) : "—");
 }
 
-// ---------- ZoneOptimiser: 8 s idle noise + per-zone held press ----------
+// ---------- ZoneOptimiser (PRIME) & Auto-Calibrate (Curva) ----------
 const OPT_POLL_MS = 40,
   OPT_STUCK_RELEASE_MS = 3000,
   OPT_MOCK_WAIT_MS = 240,
-  OPT_MOCK_RELEASE_MS = 320;
+  OPT_MOCK_RELEASE_MS = 320,
+  OPT_CURVA_FRAME_TIMEOUT_MS = 1200;
+let curvaFrameWaiter = null;
 const optNow = () =>
   typeof performance !== "undefined" ? performance.now() : Date.now();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const simulate = (kind, data) => {
   if (api.kind === "mock") api.hint(kind, data);
 };
+function cancelCurvaFrameWaiter(err) {
+  if (!curvaFrameWaiter) return;
+  const w = curvaFrameWaiter;
+  curvaFrameWaiter = null;
+  w.reject(err);
+}
+function waitNextCurvaFrame(run, timeoutMs = OPT_CURVA_FRAME_TIMEOUT_MS) {
+  optimiserAlive(run);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (curvaFrameWaiter?.timer === timer) curvaFrameWaiter = null;
+      reject(Error("PSoC 实时触摸帧中断，请检查连接后重试"));
+    }, timeoutMs);
+    curvaFrameWaiter = {
+      timer,
+      resolve(s) {
+        clearTimeout(timer);
+        resolve(s);
+      },
+      reject(err) {
+        clearTimeout(timer);
+        reject(err);
+      },
+    };
+  }).then((s) => {
+    optimiserAlive(run);
+    if (!connected || !caps.has("touch-curva") || !config)
+      throw Error("Curva 设备已断开");
+    if (
+      !s?.psocOnline ||
+      !Array.isArray(s.raw) ||
+      s.raw.length !== 34 ||
+      (typeof s.age === "number" && s.age > 500)
+    )
+      throw Error("PSoC 触摸帧未在线，自动校准已停止");
+    if (s.game) throw Error("检测到游戏正在运行，自动校准已停止");
+    return s;
+  });
+}
 function setOptLive(mode, message, holdPct = 0, holdText = "") {
   const box = $("opt-live");
   box.hidden = !mode;
@@ -1831,36 +1878,72 @@ function setOptLive(mode, message, holdPct = 0, holdText = "") {
   $("opt-hold").value = Math.max(0, Math.min(100, Math.round(holdPct)));
   text("opt-hold-label", holdText);
 }
-function openOptimiser() {
+function renderOptProfileButtons(profile) {
+  document.querySelectorAll("#opt-profiles button").forEach((b) => {
+    b.setAttribute("aria-pressed", String(b.dataset.profile === profile));
+  });
+}
+function setOptApplyLocked(locked) {
+  $("opt-apply").disabled = locked;
+  $("opt-start").disabled = locked;
+  $("opt-cancel").disabled = locked;
+  document
+    .querySelectorAll("#opt-profiles button")
+    .forEach((b) => (b.disabled = locked));
+}
+function openOptimiser(mode = "prime") {
   cancelPresetDrag();
-  if (!primeDraft) throw Error("请先连接 PRIME 触摸板");
-  if (primeChanges().length)
-    throw Error("还有未应用的 PRIME 参数修改，请先应用或从设备读取");
+  const isCurva = mode === "curva";
+  if (isCurva) {
+    if (!connected || !caps.has("touch-curva") || !config || !draft)
+      throw Error("请先连接 Curva 控制器");
+    if (!last?.psocOnline || Date.now() - received > 1000)
+      throw Error("PSoC 触摸帧未在线，请先检查触摸连接");
+    if (last.game) throw Error("游戏运行中，请先退出游戏再进行自动校准");
+    if (JSON.stringify(draft) !== JSON.stringify(config))
+      throw Error("还有未应用的参数修改，请先应用或从设备读取");
+  } else {
+    if (!primeDraft) throw Error("请先连接 PRIME 触摸板");
+    if (primeChanges().length)
+      throw Error("还有未应用的 PRIME 参数修改，请先应用或从设备读取");
+  }
   const zones = selected.size
     ? [...selected].sort((a, b) => a - b)
     : Array.from({ length: 34 }, (_, i) => i);
   optimiser = {
+    mode,
+    profile: "standard",
+    baseThresholds: isCurva ? [...config.threshold] : null,
     zones,
     results: new Map(),
     cancelled: false,
     running: false,
+    applying: false,
     releasing: false,
     skip: false,
     skipRelease: false,
   };
-  updatePrimeStream(); // raw sampling (0x47) never overlaps the 0x46 stream
+  if (!isCurva) updatePrimeStream(); // raw sampling (0x47) never overlaps the 0x46 stream
+  text("opt-badge", isCurva ? "Curva 自校准" : "ZoneOptimiser");
+  text("opt-title", isCurva ? "一键自动校准 (Curva)" : "一键自动优化 (PRIME)");
   text(
     "opt-zone",
     zones.length === 34 ? "全部 34 区" : zones.length + " 个分区",
   );
+  const idleSec = isCurva ? M.CURVA_CAL_IDLE_SECONDS : P.OPT_IDLE_SECONDS;
   text(
     "opt-step",
-    `先 ${P.OPT_IDLE_SECONDS} 秒静置测噪：请让手离开面板。随后按提示逐区按住约 1 秒；达到校准条件并松开手后自动进入下一区（未按会持续等待，按错会提示且不计入校准）。` +
+    `先 ${idleSec} 秒静置测噪：请让手离开面板。随后按提示逐区按住约 1 秒；达到校准条件并松开手后自动进入下一区（未按会持续等待，按错会提示且不计入校准）。` +
       (api.kind === "mock"
         ? " 当前为模拟预览模式，会自动模拟每区按住 1 秒与松开。"
-        : " 在参数页勾选分区可只优化部分区域。"),
+        : isCurva
+          ? " 完成后可在结果页切换手感档位并一键保存；在参数页勾选分区可只校准部分区域。"
+          : " 在参数页勾选分区可只优化部分区域。"),
   );
   setOptLive(null);
+  setOptApplyLocked(false);
+  $("opt-profiles").hidden = true;
+  renderOptProfileButtons("standard");
   $("opt-progress").value = 0;
   $("opt-results").hidden = true;
   $("opt-apply").hidden = true;
@@ -1871,12 +1954,19 @@ function openOptimiser() {
   text("opt-start", "开始");
   $("prime-optimiser").showModal();
 }
-function stopOptimiser() {
+function stopOptimiser({ force = false } = {}) {
   if (!optimiser) return;
+  if (optimiser.applying && !force) return;
   optimiser.cancelled = true;
   optimiser = null;
+  cancelCurvaFrameWaiter(
+    Object.assign(Error("已取消自动校准"), { cancelled: true }),
+  );
   simulate("press", null);
+  simulate("curva-cal", false);
   setOptLive(null);
+  setOptApplyLocked(false);
+  $("opt-profiles").hidden = true;
   $("opt-skip").disabled = false;
   text("opt-skip", "跳过此区");
   touchSelection = null;
@@ -1899,6 +1989,7 @@ async function readRaw(run) {
 async function runOptimiser() {
   const run = optimiser;
   if (!run || run.running) return;
+  if (run.mode === "curva") return runCurvaOptimiser(run);
   run.running = true;
   run.releasing = false;
   run.skip = false;
@@ -1908,6 +1999,7 @@ async function runOptimiser() {
   $("opt-start").hidden = true;
   $("opt-apply").hidden = true;
   $("opt-results").hidden = true;
+  $("opt-profiles").hidden = true;
   $("opt-skip").hidden = true;
   $("opt-skip").disabled = false;
   text("opt-skip", "跳过此区");
@@ -2065,7 +2157,7 @@ async function runOptimiser() {
             simulate("press", null);
           }
           const raw = await readRaw(run);
-          if (raw[z] <= onLevel) break;
+          if (run.skipRelease || raw[z] <= onLevel) break;
           if (optNow() - releaseStart >= OPT_STUCK_RELEASE_MS) {
             $("opt-skip").disabled = false;
             text("opt-skip", "继续下一区");
@@ -2081,8 +2173,258 @@ async function runOptimiser() {
   optimiserAlive(run);
   showOptimiserResults(run);
 }
-function showOptimiserResults(run) {
-  const lines = [];
+async function runCurvaOptimiser(run) {
+  run.running = true;
+  run.releasing = false;
+  run.skip = false;
+  run.skipRelease = false;
+  run.results = new Map();
+  $("opt-start").hidden = true;
+  $("opt-apply").hidden = true;
+  $("opt-results").hidden = true;
+  $("opt-profiles").hidden = true;
+  $("opt-skip").hidden = true;
+  $("opt-skip").disabled = false;
+  text("opt-skip", "跳过此区");
+  setOptLive(null);
+  const map = [...config.map];
+  const mapRaw = (s) => map.map((ch) => s.raw[ch]);
+  const mapBase = (s) =>
+    Array.isArray(s.baseline) && s.baseline.length === 34
+      ? map.map((ch) => s.baseline[ch])
+      : null;
+  simulate("press", null);
+  simulate("curva-cal", true);
+  try {
+    if (
+      api.kind !== "mock" &&
+      run.zones.some((z) => last?.active?.[z])
+    ) {
+      text("opt-step", "检测到目标分区处于触发状态，请松开双手，稍后自动重置基线…");
+      setOptLive("wrong", "检测到目标分区处于触发状态，请先松开双手", 0, "请先松手");
+      const waitStart = optNow();
+      while (optNow() - waitStart < 1500) {
+        const s = await waitNextCurvaFrame(run);
+        if (!Array.isArray(s.active) || run.zones.every((z) => !s.active[z]))
+          break;
+      }
+      setOptLive(null);
+    }
+    text("opt-step", "正在重置硬件基线并静置测噪，请不要触摸面板…");
+    await api.call("action", "calibrate");
+    optimiserAlive(run);
+    for (let k = 0; k < 2; k++) await waitNextCurvaFrame(run);
+    const idle = Array.from({ length: 34 }, () => []),
+      idleFwDeltas = Array.from({ length: 34 }, () => []),
+      idleMs = M.CURVA_CAL_IDLE_SECONDS * 1000,
+      t0 = optNow();
+    do {
+      const s = await waitNextCurvaFrame(run),
+        rawMapped = mapRaw(s),
+        baseMapped = mapBase(s);
+      rawMapped.forEach((v, i) => {
+        idle[i].push(v);
+        if (baseMapped) idleFwDeltas[i].push(Math.max(0, v - baseMapped[i]));
+      });
+      const elapsed = optNow() - t0;
+      $("opt-progress").value = Math.min(25, (elapsed / idleMs) * 25);
+      text(
+        "opt-zone",
+        `测噪 ${(Math.max(0, idleMs - elapsed) / 1000).toFixed(1)} s`,
+      );
+    } while (optNow() - t0 < idleMs);
+    const idleStats = M.curvaIdleStats(idle, idleFwDeltas);
+    const unstable = M.curvaIdleUnstableZone(
+      idleStats,
+      M.CURVA_CAL_MAX_IDLE_NOISE,
+      run.zones,
+    );
+    if (unstable !== null)
+      throw Error(
+        `静置测噪期间检测到 ${names[unstable]} 信号波动或基线偏移过大（${idleStats.noiseMax[unstable]}），请确保双手完全离开面板后重新开始`,
+      );
+    for (const [n, z] of run.zones.entries()) {
+      optimiserAlive(run);
+      const onMargin = idleStats.onMargin[z];
+      touchSelection = z;
+      refreshSelection();
+      text("opt-zone", `${names[z]} · ${n + 1}/${run.zones.length}`);
+      text(
+        "opt-step",
+        `请按住 ${names[z]} 约 1 秒，达标后松开手自动进入下一区；按不到可点“跳过此区”。` +
+          (api.kind === "mock" ? "（模拟预览自动演示中）" : ""),
+      );
+      run.releasing = false;
+      run.skip = false;
+      run.skipRelease = false;
+      $("opt-skip").hidden = false;
+      $("opt-skip").disabled = false;
+      text("opt-skip", "跳过此区");
+      setOptLive("waiting", `等待按住 ${names[z]}…`, 0, "0.0 / 1.0 s");
+      const samples = [];
+      let zoneStart = optNow(),
+        measured = null,
+        simPressed = false,
+        checkedInitial = false,
+        needReleaseBeforeHold = false,
+        baselineDropFrames = 0,
+        retryReason = "";
+      try {
+        while (!measured && !run.skip) {
+          if (
+            api.kind === "mock" &&
+            !simPressed &&
+            !needReleaseBeforeHold &&
+            optNow() - zoneStart >= OPT_MOCK_WAIT_MS
+          ) {
+            simPressed = true;
+            simulate("press", z);
+          }
+          const s = await waitNextCurvaFrame(run),
+            t = optNow();
+          if (run.skip) break;
+          const rawMapped = mapRaw(s),
+            baseMapped = mapBase(s),
+            frame = M.classifyCurvaFrame(rawMapped, idleStats, z, {
+              fwBaseMapped: baseMapped,
+            });
+          if (
+            frame.kind === "idle" &&
+            idleStats.base[z] - rawMapped[z] > onMargin
+          ) {
+            baselineDropFrames++;
+            if (baselineDropFrames >= 8)
+              throw Error(
+                `检测到静置测噪期间 ${names[z]} 可能被触碰导致基线偏高，请保持双手离开面板后重新开始`,
+              );
+          } else {
+            baselineDropFrames = 0;
+          }
+          if (!checkedInitial) {
+            checkedInitial = true;
+            if (frame.targetDelta > onMargin) {
+              needReleaseBeforeHold = true;
+              retryReason = `检测到 ${names[z]} 处于按压状态，请先松开手再重新按住 ${names[z]} 约 1 秒`;
+            }
+          }
+          if (frame.kind === "wrong") {
+            samples.length = 0;
+            if (frame.targetDelta <= onMargin) {
+              needReleaseBeforeHold = false;
+              retryReason = "";
+            }
+            const wrongName = names[frame.wrongZone];
+            setOptLive(
+              "wrong",
+              frame.reason === "stronger-other"
+                ? `按偏了！检测到主要按到了 ${wrongName}，请只按住 ${names[z]}（不计入校准）`
+                : `按错了！当前按到的是 ${wrongName}，请松开并按住 ${names[z]}（不计入校准）`,
+              0,
+              "未计入",
+            );
+          } else if (frame.kind === "idle") {
+            samples.length = 0;
+            needReleaseBeforeHold = false;
+            retryReason = "";
+            setOptLive(
+              "waiting",
+              `等待按住 ${names[z]}（未按将持续等待，按错不会计入）`,
+              0,
+              "0.0 / 1.0 s",
+            );
+          } else if (needReleaseBeforeHold) {
+            samples.length = 0;
+            setOptLive("wrong", retryReason, 0, "请先松手");
+          } else {
+            if (
+              samples.length &&
+              t - samples[samples.length - 1].t > M.CURVA_CAL_MAX_SAMPLE_GAP_MS
+            )
+              samples.length = 0;
+            samples.push({ t, v: frame.targetDelta });
+            const hold = M.curvaPressHoldProgress(samples, onMargin);
+            const sec = (
+              Math.floor(Math.min(0.99, hold.ratio) * 10) / 10
+            ).toFixed(1);
+            setOptLive(
+              "holding",
+              `已触发 ${names[z]}，请保持按住…`,
+              Math.min(99, hold.ratio * 100),
+              `${sec} / 1.0 s`,
+            );
+            const press = M.curvaPressWindow(samples, onMargin);
+            if (press) {
+              const candidate = M.curvaMeasureZone(
+                idleStats.base[z],
+                idleStats.noiseMax[z],
+                press,
+                { zone: z },
+              );
+              if (candidate) {
+                measured = candidate;
+                break;
+              }
+              samples.length = 0;
+              needReleaseBeforeHold = true;
+              if (simPressed) {
+                simPressed = false;
+                simulate("press", null);
+                zoneStart = optNow();
+              }
+              retryReason = `本次按压信号余量不足，未计入校准；请松开后稳稳重新按住 ${names[z]} 约 1 秒`;
+              setOptLive("wrong", retryReason, 0, "需重按");
+            }
+          }
+        }
+        optimiserAlive(run);
+        run.results.set(z, measured || { failed: "已跳过" });
+        $("opt-progress").value = 25 + ((n + 1) / run.zones.length) * 75;
+        if (measured) {
+          const preview = M.curvaSolveThreshold(measured, run.profile);
+          run.releasing = true;
+          run.skipRelease = false;
+          $("opt-skip").disabled = true;
+          setOptLive(
+            "ok",
+            `已采集 ${names[z]}（推荐灵敏度 ${preview.display}），请松开手进入下一区…`,
+            100,
+            "已达标",
+          );
+          const releaseStart = optNow();
+          while (!run.skipRelease) {
+            if (simPressed && optNow() - releaseStart >= OPT_MOCK_RELEASE_MS) {
+              simPressed = false;
+              simulate("press", null);
+            }
+            const s = await waitNextCurvaFrame(run);
+            if (run.skipRelease) break;
+            const rawMapped = mapRaw(s),
+              baseMapped = mapBase(s),
+              fromIdle = rawMapped[z] - idleStats.base[z],
+              fromFw = baseMapped ? rawMapped[z] - baseMapped[z] : fromIdle,
+              delta = Math.max(0, Math.min(fromIdle, fromFw));
+            if (delta <= onMargin) break;
+            if (optNow() - releaseStart >= OPT_STUCK_RELEASE_MS) {
+              $("opt-skip").disabled = false;
+              text("opt-skip", "继续下一区");
+            }
+          }
+          run.releasing = false;
+        }
+      } finally {
+        if (simPressed) simulate("press", null);
+      }
+    }
+    optimiserAlive(run);
+    showOptimiserResults(run);
+  } finally {
+    simulate("press", null);
+    simulate("curva-cal", false);
+  }
+}
+function renderOptimiserResults(run) {
+  const isCurva = run.mode === "curva",
+    lines = [];
   let ok = 0;
   for (const z of run.zones) {
     const r = run.results.get(z),
@@ -2092,12 +2434,32 @@ function showOptimiserResults(run) {
       continue;
     }
     ok++;
-    lines.push(
-      `${name}  死区 ${prime.gates[z]}→${r.gate}  增益 ${prime.gains[z]}→${r.gain}  按压 Level ${r.info.pressOut} / 静置 ${r.info.idleOut}`,
-    );
+    if (isCurva) {
+      const solved = M.curvaSolveThreshold(r, run.profile),
+        oldRaw = run.baseThresholds
+          ? run.baseThresholds[z]
+          : config
+            ? config.threshold[z]
+            : null,
+        oldDisplay = oldRaw !== null ? M.thresholdDisplay(oldRaw) : "—";
+      lines.push(
+        `${name}  灵敏度 ${oldDisplay}→${solved.display}  按压强度 ${solved.pressDisplay} / 底噪 ${solved.noiseDisplay}`,
+      );
+    } else {
+      lines.push(
+        `${name}  死区 ${prime.gates[z]}→${r.gate}  增益 ${prime.gains[z]}→${r.gain}  按压 Level ${r.info.pressOut} / 静置 ${r.info.idleOut}`,
+      );
+    }
   }
-  setOptLive(null);
   text("opt-results", lines.join("\n"));
+  $("opt-profiles").hidden = !isCurva || !ok;
+  if (isCurva) renderOptProfileButtons(run.profile);
+  return ok;
+}
+function showOptimiserResults(run) {
+  const isCurva = run.mode === "curva";
+  setOptLive(null);
+  const ok = renderOptimiserResults(run);
   $("opt-results").hidden = false;
   $("opt-skip").hidden = true;
   $("opt-skip").disabled = false;
@@ -2107,7 +2469,9 @@ function showOptimiserResults(run) {
   text(
     "opt-step",
     ok
-      ? "确认结果后点“应用并保存”：写入触摸板并保存到 Flash（只改死区与增益，阈值不变）。"
+      ? isCurva
+        ? "可在下方切换触发手感实时预览新灵敏度；确认后点“应用并保存”写入设备并保存到 Flash。"
+        : "确认结果后点“应用并保存”：写入触摸板并保存到 Flash（只改死区与增益，阈值不变）。"
       : "没有可用结果；请检查接线与按压后重新开始。",
   );
   $("opt-apply").hidden = !ok;
@@ -2120,7 +2484,82 @@ function showOptimiserResults(run) {
 }
 async function applyOptimiser() {
   const run = optimiser;
-  if (!run || run.running) return;
+  if (!run || run.running || run.applying) return;
+  if (run.mode === "curva") {
+    if (!connected || !caps.has("touch-curva") || !config)
+      throw Error("Curva 设备已断开");
+    if (last?.game) throw Error("游戏运行中，请先退出游戏再保存校准结果");
+    const measuredZones = run.zones.filter(
+      (z) => run.results.get(z) && !run.results.get(z).failed,
+    );
+    if (!measuredZones.length) throw Error("没有可应用的校准结果");
+    const hasOtherDirty =
+      otherRamDirty || (!inlineSavePending && (last === null || !!last.dirty));
+    let save = true;
+    if (hasOtherDirty) {
+      save = window.confirm(
+        "参数与映射中有尚未保存的试用修改，是否一并保存到设备 Flash？取消则仅将本次校准灵敏度应用到 RAM。",
+      );
+    }
+    const profile = run.profile,
+      profileLabel = (
+        M.CURVA_CAL_PROFILES[profile] || M.CURVA_CAL_PROFILES.standard
+      ).label;
+    const next = structuredClone(config);
+    for (const z of measuredZones) {
+      const solved = M.curvaSolveThreshold(run.results.get(z), profile);
+      next.threshold[z] = solved.raw;
+    }
+    run.applying = true;
+    setOptApplyLocked(true);
+    setOptLive(null);
+    const epoch = editEpoch;
+    try {
+      const actual = await api.call("action", "apply", next);
+      if (epoch !== editEpoch) return;
+      fill(actual);
+      if (optimiser !== run || run.cancelled) {
+        if (save) inlineSavePending = true;
+        toast("校准灵敏度已应用到设备 RAM，请点击“保存到设备”以断电保留。");
+        return;
+      }
+      if (save) {
+        try {
+          await api.call("action", "save");
+        } catch (e) {
+          if (epoch === editEpoch) inlineSavePending = true;
+          const msg = "校准灵敏度已生效，但写入 Flash 失败：" + e.message;
+          if (optimiser === run && !run.cancelled)
+            setOptLive(
+              "wrong",
+              msg + "；可再点“应用并保存”重试。",
+              0,
+              "保存失败",
+            );
+          throw Error(msg);
+        }
+        if (epoch !== editEpoch) return;
+        otherRamDirty = false;
+        inlineSavePending = false;
+      }
+      run.applying = false;
+      setOptApplyLocked(false);
+      if (optimiser === run && !run.cancelled) stopOptimiser({ force: true });
+      toast(
+        save
+          ? `已校准并保存 ${measuredZones.length} 个分区的 Curva 灵敏度（${profileLabel}）`
+          : `已将 ${measuredZones.length} 个分区的校准灵敏度应用到 RAM（保留参数页未保存试用状态）`,
+      );
+      return;
+    } catch (e) {
+      if (optimiser === run && !run.cancelled && $("opt-live").hidden)
+        setOptLive("wrong", "应用失败：" + e.message, 0, "未保存");
+      throw e;
+    } finally {
+      run.applying = false;
+      if (optimiser === run) setOptApplyLocked(false);
+    }
+  }
   const zones = run.zones
     .filter((z) => run.results.get(z) && !run.results.get(z).failed)
     .map((z) => ({
@@ -2129,12 +2568,28 @@ async function applyOptimiser() {
       gain: run.results.get(z).gain,
     }));
   if (!zones.length) throw Error("没有可应用的优化结果");
-  const { actual } = await writePrimeZones(zones, true);
-  otherRamDirty = false;
-  inlineSavePending = false;
-  stopOptimiser();
-  setPrime(actual);
-  toast(`已优化并保存 ${zones.length} 个分区的死区与增益`);
+  run.applying = true;
+  setOptApplyLocked(true);
+  setOptLive(null);
+  const epoch = editEpoch;
+  try {
+    const { actual } = await writePrimeZones(zones, true);
+    if (epoch !== editEpoch) return;
+    otherRamDirty = false;
+    inlineSavePending = false;
+    run.applying = false;
+    setOptApplyLocked(false);
+    if (optimiser === run && !run.cancelled) stopOptimiser({ force: true });
+    setPrime(actual);
+    toast(`已优化并保存 ${zones.length} 个分区的死区与增益`);
+  } catch (e) {
+    if (optimiser === run && !run.cancelled)
+      setOptLive("wrong", "应用失败：" + e.message, 0, "未保存");
+    throw e;
+  } finally {
+    run.applying = false;
+    if (optimiser === run) setOptApplyLocked(false);
+  }
 }
 
 // ---------- PRIME advanced drawer (second click to open) ----------
@@ -2644,7 +3099,7 @@ function onConnection(s) {
   primeReceived = 0;
   primeStreamFailed = 0;
   touchFrame = null;
-  if (optimiser) stopOptimiser();
+  if (optimiser) stopOptimiser({ force: true });
   for (let i = 0; i < 34; i++)
     $("strength-" + i).max = caps.has("touch-prime") ? 255 : 999;
   closePrimeAdvanced();
@@ -2914,6 +3369,11 @@ function snapshot(s) {
   last = s;
   render(s);
   renderDeck();
+  if (curvaFrameWaiter) {
+    const w = curvaFrameWaiter;
+    curvaFrameWaiter = null;
+    w.resolve(s);
+  }
   // A game session owns the PRIME board: release the 0x46 stream (§5.4).
   if (gameChanged) updatePrimeStream();
   if (!paused && caps.has("curva-stats")) {
@@ -3857,7 +4317,21 @@ bind("prime-batch-selected", () => applyPrimeBatch([...selected]));
 bind("prime-batch-all", () =>
   applyPrimeBatch(Array.from({ length: 34 }, (_, i) => i)),
 );
-bind("prime-optimise", async () => openOptimiser());
+bind("curva-calibrate-auto", async () => openOptimiser("curva"));
+bind("prime-optimise", async () => openOptimiser("prime"));
+document.querySelectorAll("#opt-profiles button").forEach((btn) =>
+  btn.addEventListener("click", () => {
+    if (
+      !optimiser ||
+      optimiser.mode !== "curva" ||
+      optimiser.running ||
+      optimiser.applying
+    )
+      return;
+    optimiser.profile = btn.dataset.profile;
+    renderOptimiserResults(optimiser);
+  }),
+);
 $("opt-start").addEventListener("click", () =>
   run(async () => {
     try {
@@ -3868,13 +4342,17 @@ $("opt-start").addEventListener("click", () =>
         optimiser.running = false;
         optimiser.releasing = false;
         simulate("press", null);
+        simulate("curva-cal", false);
         setOptLive(null);
+        $("opt-profiles").hidden = true;
         $("opt-skip").hidden = true;
         $("opt-skip").disabled = false;
         text("opt-skip", "跳过此区");
         $("opt-start").hidden = false;
         text("opt-start", "重新开始");
         text("opt-step", "采集失败：" + e.message);
+        touchSelection = null;
+        refreshSelection();
       }
       throw e;
     }
@@ -3886,8 +4364,11 @@ $("opt-skip").addEventListener("click", () => {
   else optimiser.skip = true;
 });
 $("opt-apply").addEventListener("click", () => run(applyOptimiser));
-$("opt-cancel").addEventListener("click", stopOptimiser);
-$("prime-optimiser").addEventListener("close", stopOptimiser);
+$("opt-cancel").addEventListener("click", () => stopOptimiser());
+$("prime-optimiser").addEventListener("cancel", (e) => {
+  if (optimiser?.applying) e.preventDefault();
+});
+$("prime-optimiser").addEventListener("close", () => stopOptimiser({ force: true }));
 $("prime-advanced-open").addEventListener("click", togglePrimeAdvanced);
 $("prime-advanced-cancel").addEventListener("click", closePrimeAdvanced);
 bind("prime-advanced-confirm", openPrimeAdvanced);

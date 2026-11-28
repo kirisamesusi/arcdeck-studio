@@ -158,6 +158,13 @@
                 >
                   全局触摸校准</button
                 ><button
+                  id="curva-calibrate-auto"
+                  class="primary"
+                  data-cap="touch-curva idle"
+                  disabled
+                >
+                  一键自动校准 (Curva)</button
+                ><button
                   id="prime-optimise"
                   class="primary"
                   data-cap="touch-prime"
@@ -1080,7 +1087,7 @@
     >
       <div class="card-heading">
         <div>
-          <span class="page-badge">ZoneOptimiser</span>
+          <span id="opt-badge" class="page-badge">ZoneOptimiser</span>
           <h2 id="opt-title">一键自动优化 (PRIME)</h2>
         </div>
         <span id="opt-zone" class="pill">准备</span>
@@ -1097,6 +1104,24 @@
         <progress id="opt-hold" max="100" value="0"></progress>
       </div>
       <progress id="opt-progress" max="100" value="0"></progress>
+      <div
+        id="opt-profiles"
+        class="opt-profiles"
+        role="group"
+        aria-label="Curva 触发手感档位"
+        hidden
+      >
+        <span class="opt-profiles-label">触发手感：</span>
+        <button type="button" data-profile="sensitive" aria-pressed="false">
+          偏灵敏 (25%)
+        </button>
+        <button type="button" data-profile="standard" aria-pressed="true">
+          标准 (35% · 推荐)
+        </button>
+        <button type="button" data-profile="firm" aria-pressed="false">
+          防误触 (45%)
+        </button>
+      </div>
       <pre id="opt-results" class="opt-results" hidden></pre>
       <div class="dialog-actions">
         <button id="opt-cancel">取消</button

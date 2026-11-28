@@ -93,6 +93,7 @@
     let current = null,
       config = defaults(),
       pressed = null,
+      curvaCal = false,
       tapUntil = 0,
       liveTimer = null,
       streamTimer = null;
@@ -154,6 +155,24 @@
             ? 1
             : 0;
       const curva = backend === "curva";
+      const pressPhys =
+        curva && curvaCal && Number.isInteger(pressed) && pressed >= 0 && pressed < 34
+          ? config.map[pressed]
+          : null;
+      const rawArr = Array.from({ length: 34 }, (_, i) => {
+        if (!curva) return 0;
+        const base = 14000 + i * 57;
+        if (curvaCal) {
+          const noise = Math.round(12 + 12 * Math.abs(Math.sin(t / 170 + i)));
+          const touch =
+            pressPhys === i ? Math.round(3200 + 180 * Math.sin(t / 90)) : 0;
+          return base + noise + touch;
+        }
+        return Math.round(base + (Math.floor(t / 600) % 34 === i ? 3400 : 0));
+      });
+      const baseArr = Array.from({ length: 34 }, (_, i) =>
+        curva ? 14000 + i * 57 : 0,
+      );
       return {
         uptime: t,
         frames: curva ? Math.floor(t / 5) : 0,
@@ -166,16 +185,14 @@
         dirty: false,
         game: false,
         psocOnline: curva,
-        raw: Array.from({ length: 34 }, (_, i) =>
-          curva
-            ? Math.round(14000 + i * 57 + (Math.floor(t / 600) % 34 === i ? 3400 : 0))
-            : 0,
-        ),
-        baseline: Array.from({ length: 34 }, (_, i) => (curva ? 14000 + i * 57 : 0)),
-        active: Array.from(
-          { length: 34 },
-          (_, i) => curva && Math.floor(t / 600) % 34 === i,
-        ),
+        raw: rawArr,
+        baseline: baseArr,
+        active: Array.from({ length: 34 }, (_, i) => {
+          if (!curva) return false;
+          if (curvaCal)
+            return rawArr[config.map[i]] - baseArr[config.map[i]] > config.threshold[i];
+          return Math.floor(t / 600) % 34 === i;
+        }),
       };
     }
     function state() {
@@ -206,6 +223,8 @@
       timers.clearInterval(liveTimer);
       timers.clearInterval(streamTimer);
       liveTimer = streamTimer = null;
+      curvaCal = false;
+      pressed = null;
       clearBucket(flashTimers);
     }
     function dispose() {
@@ -411,6 +430,7 @@
       dispose,
       hint(kind, data) {
         if (kind === "press") pressed = Number.isInteger(data) ? data : null;
+        if (kind === "curva-cal") curvaCal = !!data;
         if (kind === "tap") tapUntil = Date.now() + 800;
         if (kind === "touch-board" && typeof data === "string") touchTarget = data;
       },

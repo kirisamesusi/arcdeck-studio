@@ -64,6 +64,7 @@ const BACKENDS = ["curva", "prime-combo", "prime-keys-only", "prime-touch-only"]
 const MATRIX = {
   // 1. overview
   calibrate: [true, false, false, false],
+  "curva-calibrate-auto": [true, false, false, false],
   "prime-optimise": [false, true, false, true],
   "prime-preset-bar": [false, true, false, true],
   topology: [true, true, false, true],

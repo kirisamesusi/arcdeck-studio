@@ -2467,6 +2467,32 @@ body[data-backend="prime-touch-only"] .backend-badge {
     transition: none;
   }
 }
+.opt-profiles {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 2px solid var(--ink);
+  border-radius: 14px;
+  background: #f6f1ff;
+}
+.opt-profiles-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.opt-profiles button {
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+}
+.opt-profiles button[aria-pressed="true"] {
+  background: var(--yellow);
+  box-shadow: inset 2px 2px 0 #2b243822;
+}
 .optimiser-dialog {
   width: min(720px, calc(100vw - 48px));
 }

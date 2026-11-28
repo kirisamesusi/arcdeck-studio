@@ -70,3 +70,102 @@ test("overview statistics: 34-bit trigger bitmask and the zone they describe", (
   assert.equal(M.focusZone(0, null), 0);
   assert.equal(M.focusZone(null, null), null);
 });
+
+test("Curva self-calibration: idle stats, wrong-zone detection, gap guard, and 3-profile solver", () => {
+  const idleRows = Array.from({ length: 34 }, (_, i) =>
+    Array.from({ length: 20 }, (_, k) => 14000 + i * 50 + (k % 5) * 10),
+  );
+  const stats = M.curvaIdleStats(idleRows);
+  assert.equal(stats.base[0], 14020);
+  assert.equal(stats.noiseMax[0], 40); // peak-to-peak (14040 - 14000)
+  assert.ok(stats.onMargin[0] >= 200);
+
+  // Downward dip during idle is captured in peak-to-peak noiseMax
+  const dipRows = idleRows.map((arr, i) =>
+    i === 0 ? [...Array(19).fill(14000), 13700] : arr,
+  );
+  assert.equal(M.curvaIdleStats(dipRows).noiseMax[0], 300);
+  // Firmware baseline glitch stuck low after calibrate is captured via idleFwDeltas
+  const fwDeltas = Array.from({ length: 34 }, (_, i) =>
+    Array(20).fill(i === 2 ? 400 : 10),
+  );
+  const glitchStats = M.curvaIdleStats(idleRows, fwDeltas);
+  assert.equal(glitchStats.noiseMax[2], 400);
+  assert.equal(M.curvaIdleUnstableZone(glitchStats), 2);
+  assert.equal(M.curvaIdleUnstableZone(stats), null);
+
+  // Idle frame
+  const idleFrame = stats.base.map((b) => b + 15);
+  assert.equal(M.classifyCurvaFrame(idleFrame, stats, 5).kind, "idle");
+
+  // Gradual ramp absorbed by firmware baseline (raw +800 vs idle, only +160 vs fw baseline)
+  const rampRaw = [...stats.base];
+  const rampFwBase = [...stats.base];
+  rampRaw[10] += 800;
+  rampFwBase[10] += 640;
+  assert.equal(
+    M.classifyCurvaFrame(rampRaw, stats, 10, { fwBaseMapped: rampFwBase }).kind,
+    "idle",
+  );
+
+  // Clean target press on zone 5 with mild crosstalk (+250) on neighbor 6
+  const targetFrame = [...stats.base];
+  targetFrame[5] += 2800;
+  targetFrame[6] += 250;
+  assert.equal(M.classifyCurvaFrame(targetFrame, stats, 5).kind, "target");
+
+  // Wrong zone pressed while target is idle
+  const wrongFrame = [...stats.base];
+  wrongFrame[4] += 2600;
+  const w1 = M.classifyCurvaFrame(wrongFrame, stats, 5);
+  assert.equal(w1.kind, "wrong");
+  assert.equal(w1.reason, "other-zone");
+  assert.equal(w1.wrongZone, 4);
+
+  // Neighbor much stronger than target (> dominanceGap)
+  const bleedFrame = [...stats.base];
+  bleedFrame[4] += 2600;
+  bleedFrame[5] += 500;
+  const w2 = M.classifyCurvaFrame(bleedFrame, stats, 5);
+  assert.equal(w2.kind, "wrong");
+  assert.equal(w2.reason, "stronger-other");
+  assert.equal(w2.wrongZone, 4);
+
+  // Hold progress + gap reset
+  const samples = [];
+  for (let t = 0; t <= 1120; t += 40) samples.push({ t, v: 2600 });
+  const win = M.curvaPressWindow(samples, stats.onMargin[5]);
+  assert.ok(win && win.length >= 20);
+  const gapped = [
+    { t: 0, v: 2600 },
+    { t: 40, v: 2600 },
+    { t: 500, v: 2600 },
+    { t: 1100, v: 2600 },
+  ];
+  assert.equal(M.curvaPressWindow(gapped, stats.onMargin[5]), null);
+  assert.equal(M.curvaPressHoldProgress(gapped, stats.onMargin[5]).elapsedMs, 0);
+
+  // Measurement quality gate & 3 feel profiles
+  assert.equal(M.curvaMeasureZone(14000, 20, [2600, 2600], { zone: 0 }), null); // too few samples
+  assert.equal(M.curvaMeasureZone(14000, 20, Array(20).fill(300), { zone: 0 }), null); // too weak
+  // B/C/E weak press (500) or shaky press dipping below absorption window (p10 < 650) is rejected
+  assert.equal(M.curvaMeasureZone(14000, 10, Array(20).fill(500), { zone: 10 }), null);
+  assert.equal(M.curvaMeasureZone(14000, 10, Array(20).fill(500), { zone: 16 }), null);
+  const shakyBE = [...Array(4).fill(520), ...Array(16).fill(780)];
+  assert.equal(M.curvaMeasureZone(14000, 10, shakyBE, { zone: 10 }), null);
+  // Excessive noise whose minSafeRaw > thresholdRaw(999) is rejected
+  assert.equal(M.curvaMeasureZone(14000, 8500, Array(20).fill(50000), { zone: 0 }), null);
+
+  const measured = M.curvaMeasureZone(14000, 40, win, { zone: 5 });
+  assert.ok(measured);
+  const sens = M.curvaSolveThreshold(measured, "sensitive");
+  const std = M.curvaSolveThreshold(measured, "standard");
+  const firm = M.curvaSolveThreshold(measured, "firm");
+  assert.ok(sens.display < std.display && std.display < firm.display);
+  assert.equal(M.thresholdDisplay(std.raw), std.display);
+  assert.ok(std.raw >= measured.minSafeRaw && std.raw < measured.pressMed);
+  // Quantization never rounds below minSafeRaw
+  const lowMeasured = M.curvaMeasureZone(14000, 10, Array(20).fill(700), { zone: 0 });
+  assert.ok(lowMeasured);
+  assert.ok(M.curvaSolveThreshold(lowMeasured, "sensitive").raw >= lowMeasured.minSafeRaw);
+});

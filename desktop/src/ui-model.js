@@ -1,7 +1,268 @@
 (function (root) {
   "use strict";
   const SCALE = 16384,
-    STEPS = 999;
+    STEPS = 999,
+    CURVA_ZONES = 34,
+    CURVA_CAL_IDLE_SECONDS = 4.0,
+    CURVA_CAL_PRESS_WINDOW_MS = 900,
+    CURVA_CAL_PRESS_SETTLE_MS = 150,
+    CURVA_CAL_MAX_SAMPLE_GAP_MS = 300,
+    CURVA_CAL_MIN_PRESS_SAMPLES = 5,
+    CURVA_CAL_DOMINANCE_GAP = 350,
+    CURVA_CAL_MAX_IDLE_NOISE = 350;
+  const CURVA_CAL_PROFILES = Object.freeze({
+    sensitive: Object.freeze({
+      id: "sensitive",
+      label: "偏灵敏 (25%)",
+      ratio: 0.25,
+    }),
+    standard: Object.freeze({
+      id: "standard",
+      label: "标准 (35% · 推荐)",
+      ratio: 0.35,
+    }),
+    firm: Object.freeze({
+      id: "firm",
+      label: "防误触 (45%)",
+      ratio: 0.45,
+    }),
+  });
+  function curvaPct(sorted, q) {
+    return sorted[Math.min(Math.trunc(sorted.length * q), sorted.length - 1)];
+  }
+  // Firmware baseline absorption window (firmware/src/core.c):
+  // A/D (0..7, 18..25) track upward only <= 128; C1/C2 (16..17) <= 500; B/E <= 600.
+  function curvaBaselineWindow(zone) {
+    if (zone < 8 || (zone >= 18 && zone < 26)) return 128;
+    if (zone >= 16 && zone < 18) return 500;
+    return 600;
+  }
+  // Idle baseline, full peak-to-peak / firmware-baseline noise span and trigger-detection margin per logical zone.
+  function curvaIdleStats(idleRows, idleFwDeltas = null) {
+    if (
+      !Array.isArray(idleRows) ||
+      idleRows.length !== CURVA_ZONES ||
+      idleRows.some((arr) => !Array.isArray(arr) || !arr.length)
+    )
+      throw Error("Curva 静置采样数据无效");
+    const base = Array(CURVA_ZONES),
+      noiseMax = Array(CURVA_ZONES),
+      onMargin = Array(CURVA_ZONES);
+    for (let i = 0; i < CURVA_ZONES; i++) {
+      const sorted = [...idleRows[i]].sort((a, b) => a - b);
+      const med = curvaPct(sorted, 0.5),
+        min = sorted[0],
+        max = sorted[sorted.length - 1],
+        fwMax =
+          Array.isArray(idleFwDeltas?.[i]) && idleFwDeltas[i].length
+            ? Math.max(...idleFwDeltas[i])
+            : 0,
+        // Bound both peak-to-peak raw swings and any live firmware (raw - baseline) offset.
+        noise = Math.max(0, max - min, fwMax);
+      base[i] = med;
+      noiseMax[i] = noise;
+      onMargin[i] = Math.max(200, Math.ceil(noise * 2.5 + 120));
+    }
+    return { base, noiseMax, onMargin };
+  }
+  // Returns the worst unstable zone index among `zones` if idle noise/baseline offset exceeds maxNoise, else null.
+  function curvaIdleUnstableZone(
+    idleStats,
+    maxNoise = CURVA_CAL_MAX_IDLE_NOISE,
+    zones = null,
+  ) {
+    if (!idleStats || !Array.isArray(idleStats.noiseMax)) return null;
+    const indices = Array.isArray(zones)
+      ? zones
+      : Array.from({ length: CURVA_ZONES }, (_, i) => i);
+    let worst = null,
+      worstNoise = maxNoise;
+    for (const i of indices) {
+      if (idleStats.noiseMax[i] > worstNoise) {
+        worst = i;
+        worstNoise = idleStats.noiseMax[i];
+      }
+    }
+    return worst;
+  }
+  // Classify one mapped 34-zone raw frame during Curva per-zone capture.
+  // When `options.fwBaseMapped` is provided, target delta is bounded by live
+  // firmware `(raw - baseline)` so gradual presses absorbed by firmware baseline
+  // are never mistaken for sustained triggerable presses.
+  function classifyCurvaFrame(rawMapped, idleStats, target, options = {}) {
+    if (
+      !Array.isArray(rawMapped) ||
+      rawMapped.length !== CURVA_ZONES ||
+      !idleStats ||
+      !Array.isArray(idleStats.base) ||
+      idleStats.base.length !== CURVA_ZONES ||
+      !Array.isArray(idleStats.onMargin) ||
+      idleStats.onMargin.length !== CURVA_ZONES ||
+      !Number.isInteger(target) ||
+      target < 0 ||
+      target >= CURVA_ZONES
+    )
+      throw Error("Curva 校准采样帧无效");
+    const dominanceGap = options.dominanceGap ?? CURVA_CAL_DOMINANCE_GAP,
+      fwBase =
+        Array.isArray(options.fwBaseMapped) &&
+        options.fwBaseMapped.length === CURVA_ZONES
+          ? options.fwBaseMapped
+          : null;
+    const deltaOf = (i) => {
+      const fromIdle = rawMapped[i] - idleStats.base[i];
+      const fromFw = fwBase ? rawMapped[i] - fwBase[i] : fromIdle;
+      return Math.max(0, Math.min(fromIdle, fromFw));
+    };
+    const targetDelta = deltaOf(target),
+      targetActive = targetDelta > idleStats.onMargin[target];
+    let wrongZone = null,
+      wrongDelta = -Infinity;
+    for (let i = 0; i < CURVA_ZONES; i++) {
+      if (i === target) continue;
+      const d = deltaOf(i);
+      if (d > idleStats.onMargin[i] && d > wrongDelta) {
+        wrongZone = i;
+        wrongDelta = d;
+      }
+    }
+    if (!targetActive && wrongZone !== null)
+      return {
+        kind: "wrong",
+        reason: "other-zone",
+        wrongZone,
+        wrongDelta,
+        targetDelta,
+      };
+    if (
+      targetActive &&
+      wrongZone !== null &&
+      wrongDelta > targetDelta + dominanceGap
+    )
+      return {
+        kind: "wrong",
+        reason: "stronger-other",
+        wrongZone,
+        wrongDelta,
+        targetDelta,
+      };
+    if (targetActive)
+      return {
+        kind: "target",
+        reason: null,
+        wrongZone: null,
+        wrongDelta: 0,
+        targetDelta,
+      };
+    return {
+      kind: "idle",
+      reason: null,
+      wrongZone: null,
+      wrongDelta: 0,
+      targetDelta,
+    };
+  }
+  function curvaPressHoldProgress(samples, onMargin, options = {}) {
+    const windowMs = options.windowMs ?? CURVA_CAL_PRESS_WINDOW_MS,
+      settleMs = options.settleMs ?? CURVA_CAL_PRESS_SETTLE_MS,
+      maxGapMs = options.maxGapMs ?? CURVA_CAL_MAX_SAMPLE_GAP_MS,
+      totalMs = settleMs + windowMs;
+    if (!Array.isArray(samples) || !samples.length)
+      return { elapsedMs: 0, totalMs, ratio: 0 };
+    const last = samples[samples.length - 1];
+    if (last.v <= onMargin) return { elapsedMs: 0, totalMs, ratio: 0 };
+    let start = last.t;
+    for (let i = samples.length - 2; i >= 0; i--) {
+      if (samples[i].v <= onMargin) break;
+      if (samples[i + 1].t - samples[i].t > maxGapMs) break;
+      start = samples[i].t;
+    }
+    const elapsedMs = Math.max(0, last.t - start);
+    return {
+      elapsedMs,
+      totalMs,
+      ratio: totalMs > 0 ? Math.max(0, Math.min(1, elapsedMs / totalMs)) : 1,
+    };
+  }
+  function curvaPressWindow(samples, onMargin, options = {}) {
+    const windowMs = options.windowMs ?? CURVA_CAL_PRESS_WINDOW_MS,
+      settleMs = options.settleMs ?? CURVA_CAL_PRESS_SETTLE_MS,
+      maxGapMs = options.maxGapMs ?? CURVA_CAL_MAX_SAMPLE_GAP_MS;
+    let start = null,
+      prevT = null;
+    for (const { t, v } of samples) {
+      if (v <= onMargin || (prevT !== null && t - prevT > maxGapMs)) {
+        start = v > onMargin ? t : null;
+        prevT = v > onMargin ? t : null;
+        continue;
+      }
+      if (start === null) start = t;
+      prevT = t;
+      if (t - start >= settleMs + windowMs) {
+        const from = start + settleMs;
+        return samples
+          .filter((s) => s.t >= from && s.t <= from + windowMs)
+          .map((s) => s.v);
+      }
+    }
+    return null;
+  }
+  // Validate a 1 s steady press on one Curva zone and summarize signal/noise.
+  // Returns null if samples are too few, noise floor exceeds representable range,
+  // or signal headroom above noise / firmware baseline-absorption window is insufficient.
+  function curvaMeasureZone(idleBase, noiseMax, pressDeltas, options = {}) {
+    const minSamples = options.minSamples ?? CURVA_CAL_MIN_PRESS_SAMPLES;
+    if (!Array.isArray(pressDeltas) || pressDeltas.length < minSamples)
+      return null;
+    const sorted = [...pressDeltas].sort((a, b) => a - b);
+    const pressP10 = curvaPct(sorted, 0.1),
+      pressMed = curvaPct(sorted, 0.5),
+      pressP90 = curvaPct(sorted, 0.9);
+    // Keep threshold >= 4*noiseMax + 160 so even A/D dynamic release (threshold/2)
+    // stays safely above peak-to-peak idle noise without sticking.
+    const minSafeRaw = Math.max(250, Math.ceil(noiseMax * 4 + 160)),
+      maxThresholdRaw = thresholdRaw(STEPS);
+    if (minSafeRaw > maxThresholdRaw) return null;
+    const fwWindow = Number.isInteger(options.zone)
+      ? curvaBaselineWindow(options.zone)
+      : 600;
+    if (fwWindow >= 500 && pressP10 < fwWindow + 50) return null;
+    const minPress = Math.max(
+      minSafeRaw + 200,
+      Math.ceil(minSafeRaw * 1.4),
+      fwWindow >= 500 ? fwWindow + 150 : 0,
+    );
+    if (pressMed < minPress) return null;
+    return { idleBase, noiseMax, pressMed, pressP90, minSafeRaw };
+  }
+  // Convert a measured Curva zone into a concrete threshold for a feel profile.
+  function curvaSolveThreshold(measurement, profile = "standard") {
+    const p = CURVA_CAL_PROFILES[profile] || CURVA_CAL_PROFILES.standard;
+    const maxThresholdRaw = thresholdRaw(STEPS),
+      lo = Math.min(maxThresholdRaw, measurement.minSafeRaw),
+      hi = Math.min(
+        maxThresholdRaw,
+        Math.max(lo, Math.round(measurement.pressMed * 0.75)),
+      );
+    const targetRaw = Math.max(
+      lo,
+      Math.min(hi, Math.round(measurement.pressMed * p.ratio)),
+    );
+    let display = Math.max(1, Math.min(STEPS, thresholdDisplay(targetRaw)));
+    while (display < STEPS && thresholdRaw(display) < lo) display++;
+    return {
+      display,
+      raw: thresholdRaw(display),
+      pressDisplay: intensity(
+        measurement.idleBase + measurement.pressMed,
+        measurement.idleBase,
+      ),
+      noiseDisplay: intensity(
+        measurement.idleBase + measurement.noiseMax,
+        measurement.idleBase,
+      ),
+    };
+  }
   function thresholdDisplay(raw) {
     return raw === 65535
       ? 0
@@ -160,9 +421,25 @@
     return p;
   }
   const api = {
+    CURVA_CAL_IDLE_SECONDS,
+    CURVA_CAL_PRESS_WINDOW_MS,
+    CURVA_CAL_PRESS_SETTLE_MS,
+    CURVA_CAL_MAX_SAMPLE_GAP_MS,
+    CURVA_CAL_MIN_PRESS_SAMPLES,
+    CURVA_CAL_DOMINANCE_GAP,
+    CURVA_CAL_MAX_IDLE_NOISE,
+    CURVA_CAL_PROFILES,
     thresholdDisplay,
     thresholdRaw,
     intensity,
+    curvaBaselineWindow,
+    curvaIdleStats,
+    curvaIdleUnstableZone,
+    classifyCurvaFrame,
+    curvaPressHoldProgress,
+    curvaPressWindow,
+    curvaMeasureZone,
+    curvaSolveThreshold,
     swapMapping,
     keyUsage,
     keyName,
