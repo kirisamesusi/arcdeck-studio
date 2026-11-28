@@ -35,22 +35,54 @@ let primeInlineTimer,
   otherRamDirty = false,
   inlineSavePending = false,
   pointerDown = false,
+  lastPointerId = null,
   comAdapting = false,
   comStatusPinned = false;
-window.addEventListener("pointerdown", () => (pointerDown = true), true);
+const activePointers = new Set();
+window.addEventListener(
+  "pointerdown",
+  (e) => {
+    activePointers.add(e.pointerId);
+    lastPointerId = e.pointerId;
+    pointerDown = true;
+  },
+  true,
+);
 for (const ev of ["pointerup", "pointercancel"])
-  window.addEventListener(ev, () => (pointerDown = false), true);
-function deferFlushAfterPointer(flushFn) {
+  window.addEventListener(
+    ev,
+    (e) => {
+      activePointers.delete(e.pointerId);
+      if (lastPointerId === e.pointerId)
+        lastPointerId = [...activePointers].at(-1) ?? null;
+      pointerDown = activePointers.size > 0;
+    },
+    true,
+  );
+window.addEventListener("blur", () => {
+  activePointers.clear();
+  pointerDown = false;
+  lastPointerId = null;
+});
+function deferFlushAfterPointer(flushFn, pointerId = lastPointerId) {
+  if (pointerId !== null && !activePointers.has(pointerId)) {
+    setTimeout(flushFn, 0);
+    return;
+  }
   let done = false;
-  const finish = () => {
+  const finish = (e) => {
     if (done) return;
+    if (e && pointerId !== null && e.pointerId !== pointerId) return;
     done = true;
     window.removeEventListener("pointerup", finish, true);
     window.removeEventListener("pointercancel", finish, true);
+    window.removeEventListener("blur", finishBlur);
     setTimeout(flushFn, 0);
   };
+  const finishBlur = () => finish(null);
   window.addEventListener("pointerup", finish, true);
   window.addEventListener("pointercancel", finish, true);
+  window.addEventListener("blur", finishBlur);
 }
 let connected = false,
   sim = false,
@@ -189,6 +221,7 @@ function updateControls() {
   for (const id of ["calibrate", "batch-all", "batch-threshold", "psoc-format"])
     $(id).disabled = !rp || busy || !curva;
   $("prime-optimise").disabled = !primeReady || busy;
+  $("prime-presets").classList.toggle("is-disabled", !primeReady || busy);
   document
     .querySelectorAll("#prime-presets button")
     .forEach((b) => (b.disabled = !primeReady || busy));
@@ -298,6 +331,7 @@ function updatePrimeStream() {
     });
 }
 function choosePage(name) {
+  if (name !== "overview" && presetDrag) cancelPresetDrag();
   document.body.dataset.page = name;
   document.activeElement?.blur();
   page = name;
@@ -412,10 +446,13 @@ function makePrimeInlineEditor(group, index, x, y) {
       return;
     }
     if (!pendingPrime.size) return;
-    if (pointerDown && event.relatedTarget?.closest?.("button"))
-      deferFlushAfterPointer(() => {
-        if (pendingPrime.size) flushPrimeInline();
-      });
+    if (pointerDown && (event.relatedTarget?.closest?.("button") || presetDrag))
+      deferFlushAfterPointer(
+        () => {
+          if (pendingPrime.size) flushPrimeInline();
+        },
+        presetDrag?.pointerId ?? lastPointerId,
+      );
     else flushPrimeInline();
   });
 }
@@ -444,7 +481,8 @@ async function flushPrimeInline() {
     )
     .map(([index, threshold]) => ({ index, threshold }));
   if (!zones.length) return true;
-  const hasOtherDirty = otherRamDirty || (!!prime?.dirty && !inlineSavePending);
+  const hasOtherDirty =
+    otherRamDirty || primePresetUncertain || (!!prime?.dirty && !inlineSavePending);
   let save = true;
   if (hasOtherDirty) {
     save = window.confirm(
@@ -459,9 +497,7 @@ async function flushPrimeInline() {
         save,
       });
       if (epoch !== editEpoch) return;
-      for (const z of zones)
-        primeDraft.thresholds[z.index] = actual.thresholds[z.index];
-      prime = actual;
+      adoptPrime(actual, zones);
       if (save) {
         otherRamDirty = false;
         inlineSavePending = false;
@@ -474,8 +510,15 @@ async function flushPrimeInline() {
       );
     } catch (e) {
       if (save && epoch === editEpoch) inlineSavePending = true;
-      if (epoch === editEpoch && connected && caps.has("touch-prime"))
-        await loadPrime().catch(() => {});
+      if (epoch === editEpoch && connected && caps.has("touch-prime")) {
+        const current = await api.call("prime-read").catch(() => null);
+        if (current && epoch === editEpoch && connected && caps.has("touch-prime")) {
+          try {
+            adoptPrime(current);
+            controls();
+          } catch {}
+        }
+      }
       throw e;
     } finally {
       if (epoch === editEpoch) renderPrime();
@@ -982,7 +1025,114 @@ function renderKeys() {
   }
   if (draft) $("debounce").value = draft.debounceMs;
 }
+let presetDrag = null,
+  suppressPresetClickCount = 0,
+  lastJellyLevel = null,
+  jellySynced = false,
+  primePresetUncertain = false;
+const suppressedPresetPointers = new Set(),
+  suppressedPresetClickIds = new Map();
+function clearSuppressedPresetClicks() {
+  for (const t of suppressedPresetClickIds.values()) clearTimeout(t);
+  suppressedPresetClickIds.clear();
+  suppressPresetClickCount = 0;
+}
+function suppressNextPresetClick(pointerId) {
+  if (typeof pointerId === "number") {
+    clearTimeout(suppressedPresetClickIds.get(pointerId));
+    suppressedPresetClickIds.set(
+      pointerId,
+      setTimeout(() => suppressedPresetClickIds.delete(pointerId), 500),
+    );
+  }
+  suppressPresetClickCount++;
+  setTimeout(() => {
+    suppressPresetClickCount = Math.max(0, suppressPresetClickCount - 1);
+  }, 0);
+}
+function cancelPresetDrag() {
+  if (!presetDrag) return;
+  const cancelledId = presetDrag.pointerId;
+  resetPresetDrag();
+  suppressedPresetPointers.add(cancelledId);
+  renderPrime();
+}
+function resetPresetDrag({ clearLast = false } = {}) {
+  const track = $("prime-presets"),
+    jelly = $("prime-preset-jelly"),
+    drag = presetDrag;
+  presetDrag = null;
+  if (drag && track?.hasPointerCapture?.(drag.pointerId)) {
+    try {
+      track.releasePointerCapture(drag.pointerId);
+    } catch {}
+  }
+  if (track) {
+    track.classList.remove("is-dragging");
+    track
+      .querySelectorAll("button.is-preview")
+      .forEach((b) => b.classList.remove("is-preview"));
+  }
+  if (clearLast) {
+    suppressedPresetPointers.clear();
+    clearSuppressedPresetClicks();
+    lastJellyLevel = null;
+    jellySynced = false;
+    primePresetUncertain = false;
+    jelly?.classList.remove("is-wobble");
+  }
+}
+function setPresetJelly(pos, level, { wobble = false, visible = true } = {}) {
+  const track = $("prime-presets"),
+    jelly = $("prime-preset-jelly");
+  if (!track || !jelly) return;
+  track.classList.toggle("is-custom", !visible);
+  if (!visible) return;
+  jelly.style.setProperty("--jelly-pos", String(pos));
+  jelly.dataset.tone = level < 0 ? "cool" : level > 0 ? "warm" : "neutral";
+  const reducedMotion = window.matchMedia?.(
+    "(prefers-reduced-motion: reduce)",
+  )?.matches;
+  if (reducedMotion) {
+    jelly.classList.remove("is-wobble");
+    return;
+  }
+  if (wobble) {
+    jelly.classList.remove("is-wobble");
+    void jelly.offsetWidth;
+    jelly.classList.add("is-wobble");
+  }
+}
+function presetLevelAtClientX(clientX) {
+  const track = $("prime-presets"),
+    rect = track.getBoundingClientRect(),
+    pad = parseFloat(getComputedStyle(track).paddingLeft) || 4,
+    inner = Math.max(1, track.clientWidth - pad * 2),
+    col = inner / 11,
+    rel = Math.max(0, Math.min(inner, clientX - rect.left - track.clientLeft - pad)),
+    rawPos = Math.max(0, Math.min(10, (rel - col / 2) / col)),
+    level = Math.max(-5, Math.min(5, Math.round(rawPos) - 5));
+  return { rawPos, level };
+}
 function makePrimePanels() {
+  const track = $("prime-presets");
+  const jelly = document.createElement("span");
+  jelly.id = "prime-preset-jelly";
+  jelly.className = "preset-jelly";
+  jelly.setAttribute("aria-hidden", "true");
+  const body = document.createElement("span");
+  body.className = "preset-jelly-body";
+  const clearWobble = () => {
+    if (
+      !body.getAnimations ||
+      !body.getAnimations().some((a) => a.playState === "running")
+    )
+      jelly.classList.remove("is-wobble");
+  };
+  body.addEventListener("animationend", clearWobble);
+  body.addEventListener("animationcancel", clearWobble);
+  jelly.append(body);
+  track.append(jelly);
   for (let level = -5; level <= 5; level++) {
     const b = document.createElement("button");
     b.dataset.level = level;
@@ -993,9 +1143,162 @@ function makePrimePanels() {
       level === 0
         ? "出厂标准灵敏度"
         : `阈值 ${level < 0 ? "+" : "−"}${Math.abs(level) * 10}%（${level < 0 ? "更低敏" : "更高敏"}）`;
-    b.addEventListener("click", () => runAfterInline(() => applyPreset(level)));
-    $("prime-presets").append(b);
+    b.addEventListener("click", (e) => {
+      if (page !== "overview" || track.clientWidth <= 0) return;
+      const isPointer =
+        typeof e.pointerId === "number"
+          ? e.pointerId >= 0
+          : e.detail !== 0;
+      if (
+        typeof e.pointerId === "number" &&
+        suppressedPresetClickIds.has(e.pointerId)
+      ) {
+        clearTimeout(suppressedPresetClickIds.get(e.pointerId));
+        suppressedPresetClickIds.delete(e.pointerId);
+        return;
+      }
+      if (
+        isPointer &&
+        (presetDrag ||
+          suppressedPresetPointers.size ||
+          suppressPresetClickCount > 0)
+      )
+        return;
+      runAfterInline(() => applyPreset(level));
+    });
+    track.append(b);
   }
+  const clearPreviewHighlight = () =>
+    track
+      .querySelectorAll("button.is-preview")
+      .forEach((b) => b.classList.remove("is-preview"));
+  track.addEventListener("pointerdown", (e) => {
+    if (suppressedPresetPointers.size || presetDrag) {
+      suppressedPresetPointers.add(e.pointerId);
+      return;
+    }
+    if (
+      !e.isPrimary ||
+      e.button !== 0 ||
+      busy ||
+      !primeDraft ||
+      !connected ||
+      primeFlashing
+    )
+      return;
+    clearTimeout(suppressedPresetClickIds.get(e.pointerId));
+    suppressedPresetClickIds.delete(e.pointerId);
+    const { rawPos, level } = presetLevelAtClientX(e.clientX);
+    presetDrag = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
+      level,
+      rawPos,
+    };
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!presetDrag || e.pointerId !== presetDrag.pointerId) return;
+    if (
+      busy ||
+      !primeDraft ||
+      !connected ||
+      primeFlashing ||
+      page !== "overview" ||
+      track.clientWidth <= 0
+    ) {
+      cancelPresetDrag();
+      return;
+    }
+    const dx = Math.abs(e.clientX - presetDrag.startX),
+      dy = Math.abs(e.clientY - presetDrag.startY);
+    if (!presetDrag.moved) {
+      if (dy >= 8 && dy > dx) {
+        const rejectedId = presetDrag.pointerId;
+        resetPresetDrag();
+        suppressedPresetPointers.add(rejectedId);
+        return;
+      }
+      if (dx < 5 || dx < dy) return;
+      presetDrag.moved = true;
+      track.classList.add("is-dragging");
+      try {
+        track.setPointerCapture(e.pointerId);
+      } catch {}
+    }
+    const { rawPos, level } = presetLevelAtClientX(e.clientX);
+    presetDrag.level = level;
+    presetDrag.rawPos = rawPos;
+    setPresetJelly(rawPos, level, { visible: true });
+    clearPreviewHighlight();
+    track
+      .querySelector(`button[data-level="${level}"]`)
+      ?.classList.add("is-preview");
+    text(
+      "prime-preset-status",
+      "松开应用：" + (level === 0 ? "标准档" : levelText(level)),
+    );
+  });
+  const finishDrag = (e, commit) => {
+    if (!presetDrag || e.pointerId !== presetDrag.pointerId) return;
+    const drag = presetDrag;
+    resetPresetDrag();
+    const blocked =
+      !commit ||
+      busy ||
+      !primeDraft ||
+      !connected ||
+      primeFlashing ||
+      page !== "overview" ||
+      track.clientWidth <= 0;
+    if (!drag.moved) {
+      if (blocked) suppressNextPresetClick(e.pointerId);
+      return;
+    }
+    suppressNextPresetClick(e.pointerId);
+    if (blocked) {
+      renderPrime();
+      return;
+    }
+    const level = drag.level;
+    setPresetJelly(level + 5, level, { wobble: true, visible: true });
+    if (
+      !primePresetUncertain &&
+      !prime?.dirty &&
+      !inlineSavePending &&
+      presetLevel(prime) === level &&
+      !pendingPrime.size &&
+      !inlineFlushPromise
+    ) {
+      renderPrime();
+      return;
+    }
+    runAfterInline(() => applyPreset(level));
+  };
+  const onPointerEnd = (e, commit) => {
+    if (suppressedPresetPointers.delete(e.pointerId)) {
+      suppressNextPresetClick(e.pointerId);
+      return;
+    }
+    finishDrag(e, commit);
+  };
+  window.addEventListener("pointerup", (e) => onPointerEnd(e, true));
+  window.addEventListener("pointercancel", (e) => onPointerEnd(e, false));
+  track.addEventListener("lostpointercapture", (e) => {
+    if (e.target !== track) return;
+    finishDrag(e, false);
+  });
+  window.addEventListener("blur", () => {
+    const hadDrag = !!presetDrag?.moved;
+    suppressedPresetPointers.clear();
+    clearSuppressedPresetClicks();
+    resetPresetDrag();
+    if (hadDrag) renderPrime();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && presetDrag?.moved) cancelPresetDrag();
+  });
   for (const [value, label] of P.FILTER_LEVELS)
     $("prime-filter").add(new Option(label, value));
   for (const [value, label] of P.RECIPE_LEVELS)
@@ -1186,6 +1489,7 @@ function checkPrime(value) {
 }
 function setPrime(value) {
   checkPrime(value);
+  primePresetUncertain = false;
   prime = structuredClone(value);
   primeDraft = structuredClone(value);
   pendingPrime.clear();
@@ -1198,15 +1502,26 @@ function setPrime(value) {
   controls();
   updatePrimeStream();
 }
-// Adopts a host read-back for `indices` only, keeping other unapplied edits.
-function adoptPrime(actual, indices) {
+// Adopts a full host read-back: syncs all untouched draft fields with `actual`,
+// preserves per-field parameter-page edits, and updates only the written fields.
+function adoptPrime(actual, writtenZones = []) {
   checkPrime(actual);
+  const kept = [];
+  if (prime && primeDraft)
+    for (let i = 0; i < 34; i++)
+      for (const f of PRIME_FIELDS)
+        if (primeDraft[f][i] !== prime[f][i])
+          kept.push([f, i, primeDraft[f][i]]);
+  primePresetUncertain = false;
   prime = structuredClone(actual);
-  primeDraft ||= structuredClone(actual);
-  for (const i of indices)
-    for (const f of PRIME_FIELDS) primeDraft[f][i] = actual[f][i];
-  primeDraft.fw = actual.fw;
-  primeDraft.dirty = actual.dirty;
+  primeDraft = structuredClone(actual);
+  for (const [f, i, val] of kept) primeDraft[f][i] = val;
+  for (const z of writtenZones) {
+    if (z.threshold !== undefined)
+      primeDraft.thresholds[z.index] = actual.thresholds[z.index];
+    if (z.gate !== undefined) primeDraft.gates[z.index] = actual.gates[z.index];
+    if (z.gain !== undefined) primeDraft.gains[z.index] = actual.gains[z.index];
+  }
   renderPrime();
 }
 async function loadPrime() {
@@ -1287,7 +1602,7 @@ function renderPrime() {
       editor.value = d ? d.thresholds[i] : "";
     if (touch) text("sensor-value-" + i, d ? String(d.thresholds[i]) : "—");
   }
-  const level = presetLevel(prime);
+  const level = primePresetUncertain ? null : presetLevel(prime);
   document
     .querySelectorAll("#prime-presets button")
     .forEach((b) =>
@@ -1296,14 +1611,37 @@ function renderPrime() {
         String(level !== null && Number(b.dataset.level) === level),
       ),
     );
-  text(
-    "prime-preset-status",
-    !prime
-      ? "当前：—"
-      : level === null
-        ? "当前：自定义"
-        : "当前：" + (level === 0 ? "标准档" : levelText(level)),
-  );
+  if (!presetDrag?.moved) {
+    const targetPos = String((level ?? 0) + 5),
+      jelly = $("prime-preset-jelly"),
+      track = $("prime-presets"),
+      alreadyAt =
+        jelly?.style.getPropertyValue("--jelly-pos") === targetPos &&
+        !track?.classList.contains("is-custom");
+    const wobble =
+      jellySynced && level !== null && lastJellyLevel !== level && !alreadyAt;
+    setPresetJelly((level ?? 0) + 5, level ?? 0, {
+      wobble,
+      visible: level !== null,
+    });
+    if (prime) {
+      jellySynced = true;
+      lastJellyLevel = level;
+    } else {
+      jellySynced = false;
+      lastJellyLevel = null;
+    }
+    text(
+      "prime-preset-status",
+      !prime
+        ? "当前：—"
+        : primePresetUncertain
+          ? "当前：状态待同步"
+          : level === null
+            ? "当前：自定义"
+            : "当前：" + (level === 0 ? "标准档" : levelText(level)),
+    );
+  }
   if (touch)
     text(
       "config-status",
@@ -1343,15 +1681,35 @@ async function applyPreset(level) {
     !window.confirm(
       "灵敏度档位使用出厂死区与增益，会覆盖当前（含自动优化得到的）死区与增益。继续吗？",
     )
-  )
+  ) {
+    renderPrime();
     return;
+  }
   const zones = P.presetThresholds(level).map((threshold, index) => ({
     index,
     threshold,
     gate: gates[index],
     gain: P.FACTORY.gains[index],
   }));
-  const { actual } = await writePrimeZones(zones, true);
+  let actual;
+  const epoch = editEpoch;
+  try {
+    ({ actual } = await writePrimeZones(zones, true));
+  } catch (e) {
+    primePresetUncertain = true;
+    otherRamDirty = true;
+    if (connected && caps.has("touch-prime")) {
+      const current = await api.call("prime-read").catch(() => null);
+      if (current && epoch === editEpoch && connected && caps.has("touch-prime")) {
+        try {
+          adoptPrime(current);
+          controls();
+        } catch {}
+      }
+    }
+    renderPrime();
+    throw e;
+  }
   otherRamDirty = false;
   inlineSavePending = false;
   setPrime(actual);
@@ -1391,7 +1749,15 @@ async function applyPrimeBatch(indices) {
   });
   const { actual } = await writePrimeZones(zones, false);
   otherRamDirty = true;
-  adoptPrime(actual, indices);
+  adoptPrime(
+    actual,
+    indices.map((index) => ({
+      index,
+      threshold: v.threshold,
+      gate: v.gate,
+      gain: v.gain,
+    })),
+  );
   toast("已修改 " + indices.length + " 个分区；保存到设备后断电保留。");
 }
 function onPrimeLevels(frame) {
@@ -1454,6 +1820,7 @@ const simulate = (kind, data) => {
   if (api.kind === "mock") api.hint(kind, data);
 };
 function openOptimiser() {
+  cancelPresetDrag();
   if (!primeDraft) throw Error("请先连接 PRIME 触摸板");
   if (primeChanges().length)
     throw Error("还有未应用的 PRIME 参数修改，请先应用或从设备读取");
@@ -2123,6 +2490,7 @@ function onConnection(s) {
   config = draft = null;
   prime = primeDraft = primeAdvanced = null;
   primeImage = null;
+  resetPresetDrag({ clearLast: true });
   pendingPrime.clear();
   clearTimeout(primeInlineTimer);
   otherRamDirty = false;
