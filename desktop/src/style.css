@@ -1932,27 +1932,51 @@ footer span:last-child {
     min-height: 0;
     max-width: none;
     overflow: auto;
-    padding-bottom: 24px;
+    padding: 14px 20px 18px;
+    gap: 12px;
+  }
+  body[data-page="overview"] .page-heading {
+    margin-bottom: 4px;
+  }
+  body[data-page="overview"] h1 {
+    font-size: 28px;
   }
   body[data-page="overview"] .overview-layout {
     display: block;
   }
   body[data-page="overview"] .touch-card {
-    border: 0;
-    border-radius: 0;
-    box-shadow: none;
-    background: none;
-    padding: 0;
-  }
-  body[data-page="overview"] .touch-toolbar {
     position: relative;
     z-index: 2;
     border: 2px solid var(--ink);
-    border-radius: 24px;
-    box-shadow: 5px 5px 0 var(--ink);
+    border-radius: 20px;
+    box-shadow: 4px 4px 0 var(--ink);
     background: #fff;
-    padding: 22px;
-    margin-bottom: 0;
+    padding: 14px 16px;
+  }
+  body[data-page="overview"] .touch-toolbar {
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background: transparent;
+    padding: 0;
+    margin-bottom: 10px;
+  }
+  body[data-page="overview"] .touch-toolbar h2 {
+    font-size: 20px;
+  }
+  body[data-page="overview"] .touch-toolbar p {
+    margin-top: 2px;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  body[data-page="overview"] .touch-action-row {
+    margin: 0;
+    gap: 10px;
+  }
+  body[data-page="overview"] .touch-auto-btn {
+    min-height: 44px;
+    padding: 6px 14px;
+    font-size: 13px;
   }
   body[data-page="overview"] .touch-stage {
     position: fixed;
@@ -1984,12 +2008,34 @@ footer span:last-child {
     z-index: 2;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 24px;
-    margin-top: 24px;
+    gap: 14px;
+    margin-top: 14px;
+  }
+  body[data-page="overview"] .device-state-card,
+  body[data-page="overview"] .function-card {
+    padding: 14px 16px;
+    border-radius: 20px;
   }
   body[data-page="overview"] .device-state-card {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  body[data-page="overview"] .device-state-card h2,
+  body[data-page="overview"] .function-card h2 {
+    font-size: 18px;
+  }
+  body[data-page="overview"] .function-card .card-heading {
+    margin-bottom: 10px;
+    gap: 6px;
+  }
+  body[data-page="overview"] .status-card {
+    padding: 9px 11px;
+    border-radius: 12px;
+  }
+  body[data-page="overview"] .status-card strong {
+    font-size: 18px;
+    line-height: 1.3;
   }
   body[data-page="overview"] .device-state-card h2,
   body[data-page="overview"] .touch-stats {
@@ -1997,6 +2043,11 @@ footer span:last-child {
   }
   body[data-page="overview"] .function-keys {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  body[data-page="overview"] .function-key {
+    padding: 8px 6px;
+    border-radius: 12px;
   }
   body[data-page="overview"] .legend,
   body[data-page="overview"] footer {
@@ -2255,10 +2306,16 @@ body[data-backend="prime-touch-only"] .backend-badge {
     min-height: 42px;
   }
 }
-@media (max-width: 900px), (orientation: portrait) {
+@media (max-width: 720px) {
   .touch-action-row {
     flex-direction: column;
     align-items: stretch;
+  }
+}
+@media (max-width: 900px), (orientation: portrait) {
+  .preset-bar {
+    padding: 8px 12px;
+    gap: 6px 10px;
   }
   .preset-steps {
     grid-template-columns: repeat(11, minmax(0, 1fr));
@@ -2854,42 +2911,61 @@ body[data-backend="prime-touch-only"] .backend-badge {
 /* ---------- Cozy Eye-Friendly Candy Dark Mode ---------- */
 html[data-theme="dark"] {
   color-scheme: dark;
-  --ink: #eae3f6;
+  --ink: #ece6f7;
   --bg: #171422;
-  --muted: #b3a8ca;
-  --line: #3d3554;
+  --muted: #b7add0;
+  --line: #3e3656;
   --dm-surface: #231e33;
-  --dm-surface-2: #2b2540;
-  --dm-border: #554a75;
-  --dm-shadow: #0d0a15;
+  --dm-surface-2: #2c2642;
+  --dm-surface-inset: #1b1729;
+  --dm-border: #5a4f7c;
+  --dm-shadow: #0c0914;
   --dm-ink-candy: #231c30;
 }
 html[data-theme="dark"] body {
   color: var(--ink);
-  background: var(--bg) radial-gradient(#2c2542 1.4px, transparent 1.4px) 0 0 /
+  background: var(--bg) radial-gradient(#2d2645 1.4px, transparent 1.4px) 0 0 /
     24px 24px;
+}
+html[data-theme="dark"] #device-detail,
+html[data-theme="dark"] .config-general .hint {
+  color: #cfc6e4;
+}
+html[data-theme="dark"] .signal-cell {
+  color: var(--muted);
 }
 html[data-theme="dark"] .app-header,
 html[data-theme="dark"] .card,
 html[data-theme="dark"] .studio-dialog,
 html[data-theme="dark"] .color-popover,
+html[data-theme="dark"] .connection-panel,
 html[data-theme="dark"] .function-key,
-html[data-theme="dark"] .key-tile,
+html[data-theme="dark"] .key-test,
 html[data-theme="dark"] .meter-stat,
 html[data-theme="dark"] .meter-tap-badge,
-html[data-theme="dark"] .preset-steps,
 html[data-theme="dark"] .color-trigger,
 html[data-theme="dark"] .select-shell select,
-html[data-theme="dark"] .firmware-steps li {
+html[data-theme="dark"] .firmware-steps li,
+html[data-theme="dark"] .table-scroll {
   background: var(--dm-surface);
   border-color: var(--dm-border);
   box-shadow: 3px 3px 0 var(--dm-shadow);
   color: var(--ink);
 }
+html[data-theme="dark"] .card {
+  box-shadow: 5px 5px 0 var(--dm-shadow);
+}
+html[data-theme="dark"] .connection-panel {
+  background: var(--dm-surface-2);
+}
 html[data-theme="dark"] .app-header {
   box-shadow: none;
   border-bottom-color: var(--dm-border);
 }
+html[data-theme="dark"] .table-scroll {
+  box-shadow: none;
+}
+/* Base buttons in dark mode */
 html[data-theme="dark"] button {
   background: var(--dm-surface-2);
   border-color: var(--dm-border);
@@ -2897,32 +2973,19 @@ html[data-theme="dark"] button {
   color: var(--ink);
 }
 html[data-theme="dark"] button:hover:not(:disabled) {
-  background: #372f52;
+  background: #3a3256;
   box-shadow: 4px 4px 0 var(--dm-shadow);
 }
-html[data-theme="dark"] button.primary,
-html[data-theme="dark"] nav button.selected,
-html[data-theme="dark"] .tag,
-html[data-theme="dark"] .pill,
-html[data-theme="dark"] .device-tag,
-html[data-theme="dark"] .page-badge,
-html[data-theme="dark"] .settings-icon,
-html[data-theme="dark"] .guide-icon,
-html[data-theme="dark"] .update-icon,
-html[data-theme="dark"] .step-number,
-html[data-theme="dark"] .function-key.on,
-html[data-theme="dark"] .function-key.listening,
-html[data-theme="dark"] .key-tile.on,
-html[data-theme="dark"] .meter-mute-btn[aria-pressed="true"],
-html[data-theme="dark"] .opt-profiles button[aria-pressed="true"],
-html[data-theme="dark"] .wizard-item[aria-selected="true"],
-html[data-theme="dark"] .dev-preview-bar button[aria-pressed="true"] {
-  color: var(--dm-ink-candy);
+/* Primary candy buttons & selected navigation tabs MUST keep vivid candy fill + dark plum text */
+html[data-theme="dark"] button.primary {
+  background: var(--pink);
   border-color: #14101f;
   box-shadow: 3px 3px 0 var(--dm-shadow);
+  color: var(--dm-ink-candy);
 }
 html[data-theme="dark"] button.primary:hover:not(:disabled) {
-  background: #ffa3c5;
+  background: #ffa8c8;
+  color: var(--dm-ink-candy);
 }
 html[data-theme="dark"] nav button {
   background: transparent;
@@ -2931,36 +2994,148 @@ html[data-theme="dark"] nav button {
   color: var(--ink);
 }
 html[data-theme="dark"] nav button:hover:not(:disabled) {
-  background: #312a48;
+  background: #312a4a;
+  box-shadow: none;
+  transform: none;
 }
+html[data-theme="dark"] nav button.selected,
 html[data-theme="dark"] nav button.selected:hover:not(:disabled) {
   background: var(--page-color);
+  border-color: #14101f;
+  box-shadow: 3px 3px 0 var(--dm-shadow);
   color: var(--dm-ink-candy);
 }
+/* Vivid pastel badges, pills, icons, and active state buttons keep crisp dark text */
+html[data-theme="dark"] .tag,
+html[data-theme="dark"] .pill,
+html[data-theme="dark"] .page-badge,
+html[data-theme="dark"] .settings-icon,
+html[data-theme="dark"] .guide-icon,
+html[data-theme="dark"] .update-icon,
+html[data-theme="dark"] .is-current .step-number,
+html[data-theme="dark"] .function-key.on,
+html[data-theme="dark"] .function-key.listening,
+html[data-theme="dark"] .key-test.on,
+html[data-theme="dark"] .meter-mute-btn[aria-pressed="true"],
+html[data-theme="dark"] .opt-profiles button[aria-pressed="true"],
+html[data-theme="dark"] .wizard-item[aria-selected="true"],
+html[data-theme="dark"] .dev-preview-bar button[aria-pressed="true"] {
+  color: var(--dm-ink-candy);
+  border-color: #14101f;
+  box-shadow: 3px 3px 0 var(--dm-shadow);
+}
+html[data-theme="dark"] .meter-mute-btn[aria-pressed="true"],
+html[data-theme="dark"] .key-test.on,
+html[data-theme="dark"] .wizard-item[aria-selected="true"] {
+  background: var(--mint);
+}
+html[data-theme="dark"] .opt-profiles button[aria-pressed="true"] {
+  background: var(--yellow);
+}
+html[data-theme="dark"] .dev-preview-bar button[aria-pressed="true"] {
+  background: var(--lavender);
+}
+html[data-theme="dark"] .device-tag {
+  background: var(--dm-surface-2);
+  border-color: var(--dm-border);
+  color: var(--ink);
+  box-shadow: none;
+}
+html[data-theme="dark"] .backend-badge {
+  background: var(--dm-surface-2);
+  border-color: var(--dm-border);
+  color: var(--ink);
+}
+html[data-theme="dark"] body[data-backend="curva"] .backend-badge {
+  background: var(--sky);
+  border-color: #14101f;
+  color: var(--dm-ink-candy);
+}
+html[data-theme="dark"] body[data-backend="prime-combo"] .backend-badge {
+  background: linear-gradient(90deg, var(--mint), var(--lavender));
+  border-color: #14101f;
+  color: var(--dm-ink-candy);
+}
+html[data-theme="dark"] body[data-backend="prime-keys-only"] .backend-badge,
+html[data-theme="dark"] body[data-backend="prime-touch-only"] .backend-badge {
+  background: var(--lavender);
+  border-color: #14101f;
+  color: var(--dm-ink-candy);
+}
+/* Inputs, selects, checkboxes */
 html[data-theme="dark"] select,
 html[data-theme="dark"] input[type="number"],
-html[data-theme="dark"] input[type="text"] {
-  background: #1c182a;
+html[data-theme="dark"] input[type="text"],
+html[data-theme="dark"] #color-hex {
+  background: var(--dm-surface-inset);
   border-color: var(--dm-border);
   color: var(--ink);
 }
 html[data-theme="dark"] select:disabled,
 html[data-theme="dark"] input[type="number"]:disabled {
-  background: #1a1626;
+  background: #181424;
   border-color: #3a3252;
   color: #7d7396;
 }
 html[data-theme="dark"] input::placeholder {
   color: #8b80a6;
 }
+html[data-theme="dark"] .settings-card input[type="checkbox"] {
+  background: var(--dm-surface-inset);
+  border-color: var(--dm-border);
+  box-shadow: 2px 2px 0 var(--dm-shadow);
+}
+html[data-theme="dark"] .settings-card input[type="checkbox"]:hover {
+  background-color: #37253a;
+}
+html[data-theme="dark"] .settings-card input[type="checkbox"]:checked,
+html[data-theme="dark"] .settings-card input[type="checkbox"]:checked:hover {
+  background-color: var(--pink);
+  border-color: #14101f;
+}
+html[data-theme="dark"] .select-shell::after {
+  border-right-color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+/* SVG 34-zone sensing circle in dark mode */
+html[data-theme="dark"] .touch-backdrop {
+  fill: #141021;
+}
+html[data-theme="dark"] .touch-outer-ring {
+  stroke: var(--dm-border);
+}
+html[data-theme="dark"] .sensor path.zone {
+  stroke: #141021;
+}
+html[data-theme="dark"] .sensor.selected text,
+html[data-theme="dark"] .sensor.touch-on text,
+html[data-theme="dark"] .sensor.button-on text {
+  fill: var(--dm-ink-candy);
+}
+html[data-theme="dark"] .sensor.selected path.button-divider,
+html[data-theme="dark"] .sensor.touch-on path.button-divider,
+html[data-theme="dark"] .sensor.button-on path.button-divider {
+  stroke: var(--dm-ink-candy);
+}
+html[data-theme="dark"] .zone-threshold[type="number"],
+html[data-theme="dark"] .zone-prime-threshold[type="number"] {
+  background: transparent;
+  border-bottom-color: var(--dm-ink-candy);
+  color: var(--dm-ink-candy);
+}
+html[data-theme="dark"] .legend i {
+  border-color: #14101f;
+}
+/* Candy-jelly preset bar */
 html[data-theme="dark"] .preset-bar {
   background: #2b2440;
   border-color: var(--dm-border);
 }
 html[data-theme="dark"] .preset-steps {
-  background: #1c182a;
+  background: var(--dm-surface-inset);
+  border-color: var(--dm-border);
   box-shadow:
-    inset 0 3px 0 #141020,
+    inset 0 3px 0 #120e1d,
     2px 2px 0 var(--dm-shadow);
 }
 html[data-theme="dark"] .preset-steps button {
@@ -2984,20 +3159,80 @@ html[data-theme="dark"] .preset-jelly-body {
     inset 0 2px 0 #ffffffa8,
     0 2px 0 var(--dm-shadow);
 }
-html[data-theme="dark"] .status-card:nth-of-type(1) {
+/* Overview status cards & function keys */
+html[data-theme="dark"] .status-card {
   background: #352130;
   border-color: var(--dm-border);
+  color: var(--ink);
 }
-html[data-theme="dark"] .status-card:nth-of-type(2),
 html[data-theme="dark"] .status-card.touch-stats {
   background: #332c22;
-  border-color: var(--dm-border);
 }
 html[data-theme="dark"] .status-card.input-count {
   background: #1e322f;
+}
+html[data-theme="dark"] .function-key button.key-bind {
+  background: transparent;
+  box-shadow: none;
+  border: 0;
+  color: var(--ink);
+}
+html[data-theme="dark"] .function-key.on {
+  background: var(--mint);
+}
+html[data-theme="dark"] .function-key.listening {
+  background: var(--lavender);
+}
+html[data-theme="dark"] .function-key.on button.key-bind,
+html[data-theme="dark"] .function-key.listening button.key-bind {
+  color: var(--dm-ink-candy);
+}
+html[data-theme="dark"] .function-key.on span,
+html[data-theme="dark"] .function-key.listening span {
+  color: #362c49;
+}
+/* Parameter table & config cards */
+html[data-theme="dark"] .config-general {
+  background: #2c263f;
   border-color: var(--dm-border);
 }
-html[data-theme="dark"] .status-card,
+html[data-theme="dark"] table,
+html[data-theme="dark"] tbody tr {
+  background: var(--dm-surface);
+  color: var(--ink);
+}
+html[data-theme="dark"] th,
+html[data-theme="dark"] td {
+  border-color: var(--line);
+  color: var(--ink);
+}
+html[data-theme="dark"] thead th {
+  background: #322a4b;
+  border-bottom-color: var(--dm-border);
+}
+html[data-theme="dark"] tbody tr:nth-child(even) {
+  background: #28223a;
+}
+html[data-theme="dark"] tbody tr.selected {
+  background: #3a2d5a;
+}
+html[data-theme="dark"] .zone-dot {
+  border-color: #14101f;
+}
+html[data-theme="dark"] .strength-meter::-webkit-meter-bar {
+  background: var(--dm-surface-inset);
+  border-color: var(--dm-border);
+}
+html[data-theme="dark"] .prime-edit.changed {
+  background: #3b3022;
+  border-color: var(--pink);
+  color: #ffe8a3;
+}
+html[data-theme="dark"] .key-row {
+  background: #1f1a2e;
+  border-color: var(--line);
+}
+/* Settings: COM targets, lighting, delay, banners */
 html[data-theme="dark"] .setting-panel {
   border-color: var(--dm-border);
   color: var(--ink);
@@ -3008,41 +3243,128 @@ html[data-theme="dark"] .light-common {
 html[data-theme="dark"] .light-idle {
   background: #1e322f;
 }
+html[data-theme="dark"] .sleep-field {
+  border-top-color: #3b5e57;
+}
 html[data-theme="dark"] .delay-touch-panel {
   background: #2b233f;
 }
 html[data-theme="dark"] .delay-btn-panel {
   background: #1e2b3e;
 }
-html[data-theme="dark"] .com-slot:nth-child(1) {
+html[data-theme="dark"] .com-targets > div,
+html[data-theme="dark"] .com-change-row {
   background: #2b233f;
   border-color: var(--dm-border);
+  color: var(--ink);
 }
-html[data-theme="dark"] .com-slot:nth-child(2) {
+html[data-theme="dark"] .com-targets > div:nth-child(2),
+html[data-theme="dark"] .com-change-row:nth-child(2) {
   background: #1e322f;
-  border-color: var(--dm-border);
 }
-html[data-theme="dark"] .com-slot:nth-child(3) {
+html[data-theme="dark"] .com-targets > div:nth-child(3),
+html[data-theme="dark"] .com-change-row:nth-child(3) {
   background: #332c22;
-  border-color: var(--dm-border);
 }
 html[data-theme="dark"] .guide-banner {
   background: #332c22;
   border-color: var(--dm-border);
+  box-shadow: 4px 4px 0 var(--dm-shadow);
   color: var(--ink);
 }
 html[data-theme="dark"] .guide-banner.pairing {
   background: #1e2b3e;
 }
+html[data-theme="dark"] .effect-tabs button {
+  background: var(--dm-surface-inset);
+}
+html[data-theme="dark"] .effect-tabs button[aria-pressed="true"] {
+  background: var(--pink);
+  border-color: #14101f;
+  color: var(--dm-ink-candy);
+}
+html[data-theme="dark"] .lighting-card input[type="range"]::-webkit-slider-runnable-track,
+html[data-theme="dark"] .delay-card input[type="range"]::-webkit-slider-runnable-track {
+  background: var(--dm-surface-inset);
+  border-color: var(--dm-border);
+}
+html[data-theme="dark"] .lighting-card input[type="range"]::-webkit-slider-thumb,
+html[data-theme="dark"] .delay-card input[type="range"]::-webkit-slider-thumb {
+  border-color: #14101f;
+  box-shadow: 2px 2px 0 var(--dm-shadow);
+}
+/* Advanced settings: PRIME cells, tags, presence, guard, waveform */
+html[data-theme="dark"] .zone-cell {
+  background: var(--dm-surface-inset);
+  border-color: var(--dm-border);
+  color: var(--ink);
+}
+html[data-theme="dark"] .setting-tag {
+  background: #3d2436;
+  border-color: var(--dm-border);
+  color: #ffd0e2;
+}
+html[data-theme="dark"] .device-setting-tag {
+  background: #3a3122;
+  border-color: var(--dm-border);
+  color: #ffe8a3;
+}
+html[data-theme="dark"] .advanced-toggle {
+  background: var(--dm-surface-2);
+  border-color: var(--dm-border);
+  color: var(--ink);
+}
+html[data-theme="dark"] .advanced-card summary:hover {
+  background: #2c2542;
+}
+html[data-theme="dark"] .presence-inputs label {
+  background: var(--dm-surface-inset);
+  border-color: var(--dm-border);
+  color: var(--ink);
+}
+html[data-theme="dark"] .presence-inputs label:has(:checked) {
+  background: #3d2436;
+}
+html[data-theme="dark"] .guard-panel {
+  background: #3a2130;
+  border-color: #c95b84;
+  color: var(--ink);
+}
+html[data-theme="dark"] canvas {
+  background: var(--dm-surface-inset);
+  border-color: var(--dm-border);
+}
+/* Update page & dialogs */
+html[data-theme="dark"] .version-line > div {
+  background: #352130;
+  border-color: var(--dm-border);
+  color: var(--ink);
+}
+html[data-theme="dark"] .version-line > div:last-child {
+  background: #1e322f;
+}
+html[data-theme="dark"] .firmware-steps li {
+  border-color: #4c4269;
+  box-shadow: none;
+}
+html[data-theme="dark"] .step-number {
+  border-color: #4c4269;
+  color: var(--ink);
+}
+html[data-theme="dark"] .is-current .step-number {
+  background: var(--pink);
+}
 html[data-theme="dark"] .meter-stage,
 html[data-theme="dark"] .opt-live,
 html[data-theme="dark"] .opt-profiles,
-html[data-theme="dark"] .config-general,
-html[data-theme="dark"] .advanced-group,
 html[data-theme="dark"] #diagnostics,
-html[data-theme="dark"] pre,
-html[data-theme="dark"] .key-config-row {
+html[data-theme="dark"] pre {
   background: #28223a;
+  border-color: var(--dm-border);
+  color: var(--ink);
+}
+html[data-theme="dark"] .color-details {
+  background: #332c22;
   border-color: var(--dm-border);
   color: var(--ink);
 }
@@ -3064,7 +3386,7 @@ html[data-theme="dark"] #connection.connected {
   color: #d4f7ec;
 }
 html[data-theme="dark"] #connection {
-  background: #2b2540;
+  background: var(--dm-surface-inset);
   border-color: var(--dm-border);
   color: var(--muted);
 }
@@ -3083,66 +3405,28 @@ html[data-theme="dark"] .firmware-steps li.is-current {
   border-color: var(--dm-border);
   color: #f7eac2;
 }
-html[data-theme="dark"] .effect-tabs button {
-  background: #1c182a;
-}
-html[data-theme="dark"] .effect-tabs button[aria-pressed="true"] {
-  background: var(--pink);
-  color: var(--dm-ink-candy);
-}
-html[data-theme="dark"] .lighting-card input[type="range"]::-webkit-slider-runnable-track,
-html[data-theme="dark"] .delay-card input[type="range"]::-webkit-slider-runnable-track {
-  background: #1a1628;
-  border-color: var(--dm-border);
-}
-html[data-theme="dark"] table,
-html[data-theme="dark"] th,
-html[data-theme="dark"] td {
-  border-color: var(--line);
+html[data-theme="dark"] .dev-preview-bar button {
+  background: var(--dm-surface-2);
   color: var(--ink);
 }
-html[data-theme="dark"] thead th {
-  background: #2b2540;
-}
-html[data-theme="dark"] tbody tr:nth-child(even) {
-  background: #201b2f;
-}
-html[data-theme="dark"] tbody tr.selected {
-  background: #33274a;
-}
-html[data-theme="dark"] .function-key button.key-bind {
-  background: transparent;
-  box-shadow: none;
-  border: 0;
-  color: var(--ink);
-}
-html[data-theme="dark"] .function-key.on button.key-bind,
-html[data-theme="dark"] .function-key.listening button.key-bind {
+html[data-theme="dark"] .dev-preview-bar button[aria-pressed="true"] {
+  background: var(--lavender);
   color: var(--dm-ink-candy);
-}
-html[data-theme="dark"] .function-key.on span,
-html[data-theme="dark"] .function-key.listening span {
-  color: #362c49;
-}
-html[data-theme="dark"] .zone-threshold,
-html[data-theme="dark"] .zone-prime-threshold {
-  color: #231c30;
-}
-html[data-theme="dark"] .backend-badge.curva,
-html[data-theme="dark"] .backend-badge.prime-combo,
-html[data-theme="dark"] .backend-badge.prime-keys-only,
-html[data-theme="dark"] .backend-badge.prime-touch-only {
-  color: var(--dm-ink-candy);
-}
-html[data-theme="dark"] .backend-badge {
-  background: #2b2540;
-  color: var(--ink);
-}
-html[data-theme="dark"] .com-confirm-row,
-html[data-theme="dark"] .com-diff {
-  background: #28223a;
-  border-color: var(--dm-border);
 }
 html[data-theme="dark"] footer {
   color: var(--muted);
+}
+html[data-theme="dark"] ::-webkit-scrollbar-track {
+  background: #181424;
+}
+html[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: #4b4169;
+  border-color: #181424;
+}
+@media (orientation: portrait) {
+  html[data-theme="dark"] body[data-page="overview"] .touch-card {
+    background: var(--dm-surface);
+    border-color: var(--dm-border);
+    box-shadow: 4px 4px 0 var(--dm-shadow);
+  }
 }
