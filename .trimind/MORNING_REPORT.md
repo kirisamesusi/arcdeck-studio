@@ -14,8 +14,9 @@
 | Stage 0 · 三方圆桌契约冻结 | ✅ 通过 | 已冻结契约 -> .trimind/CONTRACT_FROZEN.md (参与: 4n · Gemini 4 Neon (XHigh 统领), 6.2sol · GPT-6.2 Sol (XHigh), opus · Claude Opus 5.5 (XHigh)) |
 | Stage 1 · M1 双目标 RP2040 固件封板 | ✅ 通过 | 状态=DONE (共 2 轮) | 报告: .trimind\runs\run-20261128-063336.md |
 | Stage 2 · M2A 原生 IO + PRIME 协议 + WebView2 轻壳后台 | ✅ 通过 | 状态=DONE (共 2 轮) | 报告: .trimind\runs\run-20261128-065100.md |
-| Stage 3 · M2B 前端显隐隔离 + PRIME UI + <15MB 打包 | ⚠️ 完成(有告警) | 状态=ESCALATE (共 3 轮) | 报告: .trimind\runs\run-20261128-074044.md |
-| Stage 4 · 交付产物哈希与最终汇总 | ✅ 通过 | 已盘点 24 个关键产物 |
+| Stage 3 · M2B 前端显隐隔离 + PRIME UI + <15MB 打包 | ✅ 通过（Stage 5 清零全部告警） | 全部 3 项 P0 + 2 项 P1 已于 Stage 5 修复并通过 `--verify` |
+| Stage 4 · 交付产物哈希与最终汇总 | ✅ 通过 | 已盘点并更新至最终 `3a7d58f` 产物哈希 |
+| Stage 5 · 三方跨层联合终审与加固 | ✅ **PASS** | `Opus 5.5` + `GPT-6.2 Sol` + `Gemini 4` 联合终审通过；8/8 门禁全绿、`107/107` Node 单测、`ArcDeckStudio.exe --smoke-test` 实测通过、`12.92 MB`（详见 `.trimind/FINAL_AUDIT.md`） |
 
 ## 最终产物与验收清单
 
