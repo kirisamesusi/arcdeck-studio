@@ -1813,12 +1813,24 @@ function renderTouchStats() {
 
 // ---------- ZoneOptimiser: 8 s idle noise + per-zone held press ----------
 const OPT_POLL_MS = 40,
-  OPT_PRESS_TIMEOUT_MS = 15000,
-  OPT_RELEASE_MS = 3000;
+  OPT_STUCK_RELEASE_MS = 3000,
+  OPT_MOCK_WAIT_MS = 240,
+  OPT_MOCK_RELEASE_MS = 320;
+const optNow = () =>
+  typeof performance !== "undefined" ? performance.now() : Date.now();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const simulate = (kind, data) => {
   if (api.kind === "mock") api.hint(kind, data);
 };
+function setOptLive(mode, message, holdPct = 0, holdText = "") {
+  const box = $("opt-live");
+  box.hidden = !mode;
+  if (!mode) return;
+  box.className = "opt-live is-" + mode;
+  text("opt-feedback", message);
+  $("opt-hold").value = Math.max(0, Math.min(100, Math.round(holdPct)));
+  text("opt-hold-label", holdText);
+}
 function openOptimiser() {
   cancelPresetDrag();
   if (!primeDraft) throw Error("请先连接 PRIME 触摸板");
@@ -1827,7 +1839,15 @@ function openOptimiser() {
   const zones = selected.size
     ? [...selected].sort((a, b) => a - b)
     : Array.from({ length: 34 }, (_, i) => i);
-  optimiser = { zones, results: new Map(), cancelled: false, running: false };
+  optimiser = {
+    zones,
+    results: new Map(),
+    cancelled: false,
+    running: false,
+    releasing: false,
+    skip: false,
+    skipRelease: false,
+  };
   updatePrimeStream(); // raw sampling (0x47) never overlaps the 0x46 stream
   text(
     "opt-zone",
@@ -1835,12 +1855,18 @@ function openOptimiser() {
   );
   text(
     "opt-step",
-    `先 ${P.OPT_IDLE_SECONDS} 秒静置测噪：请让手离开面板。随后按提示逐区按住约 1 秒，按固件同款定点公式求出每区死区与增益（目标 Level ${P.UNIFORM_TARGET_OUT}）。在参数页勾选分区可只优化部分区域。`,
+    `先 ${P.OPT_IDLE_SECONDS} 秒静置测噪：请让手离开面板。随后按提示逐区按住约 1 秒；达到校准条件并松开手后自动进入下一区（未按会持续等待，按错会提示且不计入校准）。` +
+      (api.kind === "mock"
+        ? " 当前为模拟预览模式，会自动模拟每区按住 1 秒与松开。"
+        : " 在参数页勾选分区可只优化部分区域。"),
   );
+  setOptLive(null);
   $("opt-progress").value = 0;
   $("opt-results").hidden = true;
   $("opt-apply").hidden = true;
   $("opt-skip").hidden = true;
+  $("opt-skip").disabled = false;
+  text("opt-skip", "跳过此区");
   $("opt-start").hidden = false;
   text("opt-start", "开始");
   $("prime-optimiser").showModal();
@@ -1850,6 +1876,9 @@ function stopOptimiser() {
   optimiser.cancelled = true;
   optimiser = null;
   simulate("press", null);
+  setOptLive(null);
+  $("opt-skip").disabled = false;
+  text("opt-skip", "跳过此区");
   touchSelection = null;
   refreshSelection();
   if ($("prime-optimiser").open) $("prime-optimiser").close();
@@ -1871,72 +1900,182 @@ async function runOptimiser() {
   const run = optimiser;
   if (!run || run.running) return;
   run.running = true;
+  run.releasing = false;
+  run.skip = false;
+  run.skipRelease = false;
   run.results = new Map();
+  simulate("press", null);
   $("opt-start").hidden = true;
   $("opt-apply").hidden = true;
   $("opt-results").hidden = true;
+  $("opt-skip").hidden = true;
+  $("opt-skip").disabled = false;
+  text("opt-skip", "跳过此区");
+  setOptLive(null);
   const gateMax = P.gateMax(prime.fw);
   const idle = Array.from({ length: 34 }, () => []),
     idleMs = P.OPT_IDLE_SECONDS * 1000,
-    t0 = Date.now();
+    t0 = optNow();
   text("opt-step", "静置测噪中：请不要触摸面板…");
-  while (Date.now() - t0 < idleMs) {
+  do {
     (await readRaw(run)).forEach((v, i) => idle[i].push(v));
-    const elapsed = Date.now() - t0;
+    const elapsed = optNow() - t0;
     $("opt-progress").value = Math.min(30, (elapsed / idleMs) * 30);
     text(
       "opt-zone",
       `测噪 ${(Math.max(0, idleMs - elapsed) / 1000).toFixed(1)} s`,
     );
-    await sleep(OPT_POLL_MS);
-  }
+    if (elapsed < idleMs) await sleep(OPT_POLL_MS);
+  } while (optNow() - t0 < idleMs);
+  const idleMaxes = idle.map((arr) => Math.max(...arr)),
+    onLevels = idleMaxes.map((v) => v + P.OPT_PRESS_MARGIN);
   for (const [n, z] of run.zones.entries()) {
     optimiserAlive(run);
-    // A press must stay clearly above this zone's idle noise floor.
-    const onLevel = Math.max(...idle[z]) + 4;
+    const onLevel = onLevels[z];
     touchSelection = z;
     refreshSelection();
     text("opt-zone", `${names[z]} · ${n + 1}/${run.zones.length}`);
     text(
       "opt-step",
-      `请按住 ${names[z]} 约 1 秒，直到切换到下一区；按不到可点“跳过此区”。`,
+      `请按住 ${names[z]} 约 1 秒，达标后松开手自动进入下一区；按不到可点“跳过此区”。` +
+        (api.kind === "mock" ? "（模拟预览自动演示中）" : ""),
     );
-    $("opt-skip").hidden = false;
+    run.releasing = false;
     run.skip = false;
-    simulate("press", z);
-    const samples = [],
-      start = Date.now();
-    let press = null;
-    while (!press && !run.skip && Date.now() - start < OPT_PRESS_TIMEOUT_MS) {
-      samples.push({ t: Date.now(), v: (await readRaw(run))[z] });
-      press = P.pressWindow(samples, onLevel);
-      if (!press) await sleep(OPT_POLL_MS);
-    }
-    simulate("press", null);
-    const result = press
-      ? P.solve(idle[z], press, {
-          gateMax,
-          targetOut: P.UNIFORM_TARGET_OUT,
-          idleMargin: P.UNIFORM_IDLE_MARGIN,
-        })
-      : null;
-    run.results.set(
-      z,
-      result || {
-        failed: press
-          ? "信号余量不足"
-          : run.skip
-            ? "已跳过"
-            : "未检测到稳定按压",
-      },
-    );
-    $("opt-progress").value = 30 + ((n + 1) / run.zones.length) * 70;
-    if (press) {
-      text("opt-step", `已采集 ${names[z]}，请松开…`);
-      for (const until = Date.now() + OPT_RELEASE_MS; Date.now() < until; ) {
-        if ((await readRaw(run))[z] <= onLevel) break;
+    run.skipRelease = false;
+    $("opt-skip").hidden = false;
+    $("opt-skip").disabled = false;
+    text("opt-skip", "跳过此区");
+    setOptLive("waiting", `等待按住 ${names[z]}…`, 0, "0.0 / 1.0 s");
+    const samples = [];
+    let zoneStart = optNow(),
+      result = null,
+      simPressed = false,
+      checkedInitial = false,
+      needReleaseBeforeHold = false,
+      retryReason = "";
+    try {
+      while (!result && !run.skip) {
+        if (
+          api.kind === "mock" &&
+          !simPressed &&
+          !needReleaseBeforeHold &&
+          optNow() - zoneStart >= OPT_MOCK_WAIT_MS
+        ) {
+          simPressed = true;
+          simulate("press", z);
+        }
+        const raw = await readRaw(run),
+          t = optNow();
+        if (run.skip) break;
+        const frame = P.classifyOptimiserFrame(raw, idleMaxes, z);
+        if (!checkedInitial) {
+          checkedInitial = true;
+          if (raw[z] > onLevel) {
+            needReleaseBeforeHold = true;
+            retryReason = `检测到 ${names[z]} 处于按压状态，请先松开手再重新按住 ${names[z]} 约 1 秒`;
+          }
+        }
+        if (frame.kind === "wrong") {
+          samples.length = 0;
+          if (raw[z] <= onLevel) {
+            needReleaseBeforeHold = false;
+            retryReason = "";
+          }
+          const wrongName = names[frame.wrongZone];
+          setOptLive(
+            "wrong",
+            frame.reason === "stronger-other"
+              ? `按偏了！检测到主要按到了 ${wrongName}，请只按住 ${names[z]}（不计入校准）`
+              : `按错了！当前按到的是 ${wrongName}，请松开并按住 ${names[z]}（不计入校准）`,
+            0,
+            "未计入",
+          );
+        } else if (frame.kind === "idle") {
+          samples.length = 0;
+          needReleaseBeforeHold = false;
+          retryReason = "";
+          setOptLive(
+            "waiting",
+            `等待按住 ${names[z]}（未按将持续等待，按错不会计入）`,
+            0,
+            "0.0 / 1.0 s",
+          );
+        } else if (needReleaseBeforeHold) {
+          samples.length = 0;
+          setOptLive("wrong", retryReason, 0, "请先松手");
+        } else {
+          if (
+            samples.length &&
+            t - samples[samples.length - 1].t > P.OPT_MAX_SAMPLE_GAP_MS
+          )
+            samples.length = 0;
+          samples.push({ t, v: raw[z] });
+          const hold = P.pressHoldProgress(samples, onLevel);
+          const sec = (Math.floor(Math.min(0.99, hold.ratio) * 10) / 10).toFixed(
+            1,
+          );
+          setOptLive(
+            "holding",
+            `已触发 ${names[z]}，请保持按住…`,
+            Math.min(99, hold.ratio * 100),
+            `${sec} / 1.0 s`,
+          );
+          const press = P.pressWindow(samples, onLevel);
+          if (press) {
+            const candidate = P.solve(idle[z], press, {
+              gateMax,
+              targetOut: P.UNIFORM_TARGET_OUT,
+              idleMargin: P.UNIFORM_IDLE_MARGIN,
+            });
+            if (P.calibrationSatisfied(candidate, press)) {
+              result = candidate;
+              break;
+            }
+            samples.length = 0;
+            needReleaseBeforeHold = true;
+            if (simPressed) {
+              simPressed = false;
+              simulate("press", null);
+              zoneStart = optNow();
+            }
+            retryReason = `本次按压信号余量不足，未计入校准；请松开后稳稳重新按住 ${names[z]} 约 1 秒`;
+            setOptLive("wrong", retryReason, 0, "需重按");
+          }
+        }
         await sleep(OPT_POLL_MS);
       }
+      optimiserAlive(run);
+      run.results.set(z, result || { failed: "已跳过" });
+      $("opt-progress").value = 30 + ((n + 1) / run.zones.length) * 70;
+      if (result) {
+        run.releasing = true;
+        run.skipRelease = false;
+        $("opt-skip").disabled = true;
+        setOptLive(
+          "ok",
+          `已采集 ${names[z]}（死区 ${result.gate} / 增益 ${result.gain}），请松开手进入下一区…`,
+          100,
+          "已达标",
+        );
+        const releaseStart = optNow();
+        while (!run.skipRelease) {
+          if (simPressed && optNow() - releaseStart >= OPT_MOCK_RELEASE_MS) {
+            simPressed = false;
+            simulate("press", null);
+          }
+          const raw = await readRaw(run);
+          if (raw[z] <= onLevel) break;
+          if (optNow() - releaseStart >= OPT_STUCK_RELEASE_MS) {
+            $("opt-skip").disabled = false;
+            text("opt-skip", "继续下一区");
+          }
+          await sleep(OPT_POLL_MS);
+        }
+        run.releasing = false;
+      }
+    } finally {
+      if (simPressed) simulate("press", null);
     }
   }
   optimiserAlive(run);
@@ -1957,9 +2096,12 @@ function showOptimiserResults(run) {
       `${name}  死区 ${prime.gates[z]}→${r.gate}  增益 ${prime.gains[z]}→${r.gain}  按压 Level ${r.info.pressOut} / 静置 ${r.info.idleOut}`,
     );
   }
+  setOptLive(null);
   text("opt-results", lines.join("\n"));
   $("opt-results").hidden = false;
   $("opt-skip").hidden = true;
+  $("opt-skip").disabled = false;
+  text("opt-skip", "跳过此区");
   $("opt-progress").value = 100;
   text("opt-zone", `完成 ${ok}/${run.zones.length}`);
   text(
@@ -1972,6 +2114,7 @@ function showOptimiserResults(run) {
   $("opt-start").hidden = false;
   text("opt-start", "重新开始");
   run.running = false;
+  run.releasing = false;
   touchSelection = null;
   refreshSelection();
 }
@@ -3723,7 +3866,12 @@ $("opt-start").addEventListener("click", () =>
       if (e.cancelled) return;
       if (optimiser) {
         optimiser.running = false;
+        optimiser.releasing = false;
+        simulate("press", null);
+        setOptLive(null);
         $("opt-skip").hidden = true;
+        $("opt-skip").disabled = false;
+        text("opt-skip", "跳过此区");
         $("opt-start").hidden = false;
         text("opt-start", "重新开始");
         text("opt-step", "采集失败：" + e.message);
@@ -3733,7 +3881,9 @@ $("opt-start").addEventListener("click", () =>
   }),
 );
 $("opt-skip").addEventListener("click", () => {
-  if (optimiser) optimiser.skip = true;
+  if (!optimiser || !optimiser.running) return;
+  if (optimiser.releasing) optimiser.skipRelease = true;
+  else optimiser.skip = true;
 });
 $("opt-apply").addEventListener("click", () => run(applyOptimiser));
 $("opt-cancel").addEventListener("click", stopOptimiser);

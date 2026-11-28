@@ -2414,6 +2414,59 @@ body[data-backend="prime-touch-only"] .backend-badge {
   margin-top: 14px;
   accent-color: #ff6fa3;
 }
+.opt-live {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 2px solid var(--ink);
+  border-radius: 14px;
+  background: #f6f1ff;
+  box-shadow: 2px 2px 0 var(--ink);
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+.opt-live.is-holding {
+  background: #e6f4ff;
+}
+.opt-live.is-wrong {
+  background: #ffe3ee;
+  border-color: #b3164d;
+  color: #8f113d;
+}
+.opt-live.is-ok {
+  background: #ddf7ee;
+}
+.opt-live-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.opt-hold-label {
+  flex: none;
+  font:
+    600 13px "DM Mono",
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
+}
+#opt-hold {
+  width: 100%;
+  height: 10px;
+  margin-top: 8px;
+  accent-color: #579bff;
+}
+.opt-live.is-ok #opt-hold {
+  accent-color: #218468;
+}
+.opt-live.is-wrong #opt-hold {
+  accent-color: #d9386b;
+}
+@media (prefers-reduced-motion: reduce) {
+  .opt-live {
+    transition: none;
+  }
+}
 .optimiser-dialog {
   width: min(720px, calc(100vw - 48px));
 }

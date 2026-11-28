@@ -1087,9 +1087,15 @@
       </div>
       <p id="opt-step">
         先 8 秒静置测噪，再逐区按住约 1
-        秒采集按压信号，按固件同款定点公式求出每区死区与增益（目标 Level
-        100）。在参数页勾选分区可只优化部分区域。
+        秒采集按压信号；满足校准需求并松开手后自动进入下一区（未按会持续等待，按错会提示且不计入校准）。在参数页勾选分区可只优化部分区域。
       </p>
+      <div id="opt-live" class="opt-live is-waiting" hidden>
+        <div class="opt-live-head">
+          <span id="opt-feedback" role="status" aria-live="polite">等待按压…</span>
+          <span id="opt-hold-label" class="opt-hold-label">0.0 / 1.0 s</span>
+        </div>
+        <progress id="opt-hold" max="100" value="0"></progress>
+      </div>
       <progress id="opt-progress" max="100" value="0"></progress>
       <pre id="opt-results" class="opt-results" hidden></pre>
       <div class="dialog-actions">

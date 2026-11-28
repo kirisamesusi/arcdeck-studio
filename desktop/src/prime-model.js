@@ -12,6 +12,12 @@
     LEVEL_MAX = 255,
     OPT_IDLE_SECONDS = 8.0,
     OPT_PRESS_WINDOW_MS = 900,
+    OPT_PRESS_SETTLE_MS = 150,
+    OPT_PRESS_MARGIN = 4,
+    OPT_DOMINANCE_GAP = 8,
+    OPT_MAX_SAMPLE_GAP_MS = 250,
+    OPT_MIN_PRESS_SAMPLES = 5,
+    OPT_MIN_PRESS_OUT = 25,
     UNIFORM_TARGET_OUT = 100,
     UNIFORM_IDLE_MARGIN = 1,
     A_DELAY_MAX = 1000,
@@ -215,7 +221,7 @@
   // shorter than the settle time.
   function pressWindow(samples, onLevel, options = {}) {
     const windowMs = options.windowMs ?? OPT_PRESS_WINDOW_MS,
-      settleMs = options.settleMs ?? 150;
+      settleMs = options.settleMs ?? OPT_PRESS_SETTLE_MS;
     let start = null;
     for (const { t, v } of samples) {
       if (v <= onLevel) {
@@ -231,6 +237,110 @@
       }
     }
     return null;
+  }
+  // Classify one 34-zone raw frame during ZoneOptimiser per-zone capture:
+  // distinguishes waiting ("idle"), valid target hold ("target"), and pressing
+  // a wrong / stronger non-target zone ("wrong", never counted for calibration).
+  function classifyOptimiserFrame(raw, idleMaxes, target, options = {}) {
+    if (
+      !Array.isArray(raw) ||
+      raw.length !== ZONES ||
+      !Array.isArray(idleMaxes) ||
+      idleMaxes.length !== ZONES ||
+      !isInt(target, 0, ZONES - 1)
+    )
+      throw Error("PRIME 优化采样帧无效");
+    const margin = options.margin ?? OPT_PRESS_MARGIN,
+      dominanceGap = options.dominanceGap ?? OPT_DOMINANCE_GAP;
+    const targetDelta = raw[target] - idleMaxes[target],
+      targetActive = targetDelta > margin;
+    let wrongZone = null,
+      wrongDelta = -Infinity;
+    for (let i = 0; i < ZONES; i++) {
+      if (i === target) continue;
+      const d = raw[i] - idleMaxes[i];
+      if (d > margin && d > wrongDelta) {
+        wrongZone = i;
+        wrongDelta = d;
+      }
+    }
+    if (!targetActive && wrongZone !== null)
+      return {
+        kind: "wrong",
+        reason: "other-zone",
+        wrongZone,
+        wrongDelta,
+        targetDelta,
+      };
+    if (
+      targetActive &&
+      wrongZone !== null &&
+      wrongDelta > targetDelta + dominanceGap
+    )
+      return {
+        kind: "wrong",
+        reason: "stronger-other",
+        wrongZone,
+        wrongDelta,
+        targetDelta,
+      };
+    if (targetActive)
+      return {
+        kind: "target",
+        reason: null,
+        wrongZone: null,
+        wrongDelta: 0,
+        targetDelta,
+      };
+    return {
+      kind: "idle",
+      reason: null,
+      wrongZone: null,
+      wrongDelta: 0,
+      targetDelta,
+    };
+  }
+  // Live hold progress for the trailing contiguous run above `onLevel` without
+  // sampling gaps larger than `maxGapMs`.
+  function pressHoldProgress(samples, onLevel, options = {}) {
+    const windowMs = options.windowMs ?? OPT_PRESS_WINDOW_MS,
+      settleMs = options.settleMs ?? OPT_PRESS_SETTLE_MS,
+      maxGapMs = options.maxGapMs ?? OPT_MAX_SAMPLE_GAP_MS,
+      totalMs = settleMs + windowMs;
+    if (!Array.isArray(samples) || !samples.length)
+      return { elapsedMs: 0, totalMs, ratio: 0 };
+    const last = samples[samples.length - 1];
+    if (last.v <= onLevel) return { elapsedMs: 0, totalMs, ratio: 0 };
+    let start = last.t;
+    for (let i = samples.length - 2; i >= 0; i--) {
+      if (samples[i].v <= onLevel) break;
+      if (samples[i + 1].t - samples[i].t > maxGapMs) break;
+      start = samples[i].t;
+    }
+    const elapsedMs = Math.max(0, last.t - start);
+    return {
+      elapsedMs,
+      totalMs,
+      ratio: totalMs > 0 ? clamp(elapsedMs / totalMs, 0, 1) : 1,
+    };
+  }
+  // Checks whether a solved zone meets calibration requirements (sufficient
+  // steady samples, press median cleanly above gate, and clear shaped output).
+  function calibrationSatisfied(result, pressSamples = null, options = {}) {
+    const minSamples = options.minSamples ?? OPT_MIN_PRESS_SAMPLES,
+      minPressOut = options.minPressOut ?? OPT_MIN_PRESS_OUT;
+    if (
+      pressSamples !== null &&
+      (!Array.isArray(pressSamples) || pressSamples.length < minSamples)
+    )
+      return false;
+    return Boolean(
+      result &&
+        result.info &&
+        result.info.pressMed > result.gate &&
+        result.info.pressOut > result.info.idleOut &&
+        result.info.pressOut >= minPressOut,
+    );
   }
   function presetThresholds(level, base = FACTORY.thresholds) {
     const factor = PRESET_FACTORS[level];
@@ -414,6 +524,12 @@
     GATE_MAX_LEGACY,
     OPT_IDLE_SECONDS,
     OPT_PRESS_WINDOW_MS,
+    OPT_PRESS_SETTLE_MS,
+    OPT_PRESS_MARGIN,
+    OPT_DOMINANCE_GAP,
+    OPT_MAX_SAMPLE_GAP_MS,
+    OPT_MIN_PRESS_SAMPLES,
+    OPT_MIN_PRESS_OUT,
     UNIFORM_TARGET_OUT,
     UNIFORM_IDLE_MARGIN,
     A_DELAY_MAX,
@@ -434,6 +550,9 @@
     pct,
     solve,
     pressWindow,
+    classifyOptimiserFrame,
+    pressHoldProgress,
+    calibrationSatisfied,
     presetThresholds,
     validateZones,
     validateParams,

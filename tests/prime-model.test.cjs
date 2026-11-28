@@ -195,6 +195,65 @@ test("pressWindow keeps only the steady 900 ms after settling and ignores spikes
   assert.equal(P.pressWindow(samples.slice(0, 20), 10), null);
 });
 
+test("ZoneOptimiser frame classification detects idle, target hold, and wrong-zone presses", () => {
+  const idleMaxes = Array(34).fill(6);
+  const idleRaw = Array(34).fill(8);
+  assert.equal(P.classifyOptimiserFrame(idleRaw, idleMaxes, 12).kind, "idle");
+
+  // Clean target press on B5 (index 12) with mild neighbor crosstalk (+6 raw on E5)
+  const targetRaw = Array(34).fill(6);
+  targetRaw[12] = 52;
+  targetRaw[30] = 12;
+  assert.equal(P.classifyOptimiserFrame(targetRaw, idleMaxes, 12).kind, "target");
+
+  // Wrong zone pressed while target is idle
+  const wrongRaw = Array(34).fill(6);
+  wrongRaw[11] = 48;
+  const w1 = P.classifyOptimiserFrame(wrongRaw, idleMaxes, 12);
+  assert.equal(w1.kind, "wrong");
+  assert.equal(w1.reason, "other-zone");
+  assert.equal(w1.wrongZone, 11);
+
+  // Neighbor strongly pressed and bleeding weakly onto target (> dominance gap)
+  const bleedRaw = Array(34).fill(6);
+  bleedRaw[11] = 55;
+  bleedRaw[12] = 14;
+  const w2 = P.classifyOptimiserFrame(bleedRaw, idleMaxes, 12);
+  assert.equal(w2.kind, "wrong");
+  assert.equal(w2.reason, "stronger-other");
+  assert.equal(w2.wrongZone, 11);
+});
+
+test("ZoneOptimiser pressHoldProgress and calibrationSatisfied enforce 1 s hold and signal quality", () => {
+  const samples = [
+    { t: 0, v: 5 },
+    { t: 40, v: 40 },
+    { t: 200, v: 41 },
+    { t: 360, v: 42 },
+    { t: 540, v: 42 },
+  ];
+  const mid = P.pressHoldProgress(samples, 10);
+  assert.equal(mid.elapsedMs, 500);
+  assert.equal(mid.totalMs, P.OPT_PRESS_SETTLE_MS + P.OPT_PRESS_WINDOW_MS);
+  assert.ok(mid.ratio > 0.45 && mid.ratio < 0.55);
+  assert.equal(P.pressHoldProgress([...samples, { t: 580, v: 8 }], 10).elapsedMs, 0);
+  // A sampling stall larger than OPT_MAX_SAMPLE_GAP_MS breaks the hold run
+  const gapped = [...samples, { t: 540 + P.OPT_MAX_SAMPLE_GAP_MS + 100, v: 42 }];
+  assert.equal(P.pressHoldProgress(gapped, 10).elapsedMs, 0);
+
+  const idle = Array(20).fill(5);
+  const strongPress = Array(22).fill(48);
+  const good = P.solve(idle, strongPress, { gateMax: 60, targetOut: 100, idleMargin: 1 });
+  assert.equal(P.calibrationSatisfied(good, strongPress), true);
+  // Too few samples (e.g. USB stall) is rejected
+  assert.equal(P.calibrationSatisfied(good, [48, 48]), false);
+  // Flaky press where pressMed <= gate (pressOut === 0) is rejected
+  const flakyPress = [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 20, 20];
+  const flaky = P.solve(idle, flakyPress, { gateMax: 60, targetOut: 100, idleMargin: 1 });
+  assert.equal(P.calibrationSatisfied(flaky, flakyPress), false);
+  assert.equal(P.calibrationSatisfied(null, strongPress), false);
+});
+
 test("-5..+5 presets scale the factory thresholds with Python rounding", () => {
   assert.deepEqual(Object.keys(P.PRESET_FACTORS).map(Number).sort((a, b) => a - b), [
     -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5,
