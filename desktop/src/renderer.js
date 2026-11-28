@@ -167,12 +167,17 @@ function updateControls() {
   $("ports").disabled = connected || busy;
   $("refresh").disabled = busy;
   $("disconnect").disabled = busy;
+  const primeComReady =
+    caps.has("com-prime") &&
+    !!currentCom?.current?.touch &&
+    (!caps.has("rp2040") ||
+      (!!currentCom?.current?.lighting && !!currentCom?.current?.management));
   $("adapt-com").disabled =
     !connected ||
     sim ||
     busy ||
     !comAvailable ||
-    !(caps.has("serial-curva") || (caps.has("com-prime") && currentCom?.current?.touch));
+    !(caps.has("serial-curva") || primeComReady);
   $("com-prime-role").disabled = !connected || busy;
   $("psoc-baud").disabled = $("apply-psoc-baud").disabled =
     !connected || busy || !psocLinkReady;
@@ -2234,6 +2239,10 @@ function renderComTargets() {
 function renderComProgressDefault() {
   if (comStatusPinned) return;
   $("com-progress").classList.remove("error");
+  const primeReady =
+    !!currentCom?.current?.touch &&
+    (!caps.has("rp2040") ||
+      (!!currentCom?.current?.lighting && !!currentCom?.current?.management));
   text(
     "com-progress",
     !connected
@@ -2242,8 +2251,8 @@ function renderComProgressDefault() {
         ? "模拟预览模式不修改 Windows 真实端口。"
         : !comAvailable
           ? "当前宿主不支持 Windows 端口适配。"
-          : caps.has("com-prime") && !currentCom?.current?.touch
-            ? "已连接，未检测到 PRIME 虚拟串口（或正在识别端口）。"
+          : caps.has("com-prime") && !primeReady
+            ? "已连接，正在识别 PRIME 与 RP2040 端口（未完整识别时无法适配）。"
             : "已连接，点击“应用适配”可预览全部端口改动。",
   );
 }

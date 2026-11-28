@@ -204,8 +204,15 @@ test("style.css enforces CJK font fallback on every non-CJK font rule and preven
     }
   }
   assert.match(css, /\.zone-cell\s*>\s*select\s*\{[\s\S]*?min-width:\s*0/);
-  assert.match(html, /<span class="preset-end">低敏<\/span>/);
-  assert.match(html, /<span class="preset-end">高敏<\/span>/);
+  assert.match(html, /<span class="preset-end">低<\/span>/);
+  assert.match(html, /<span class="preset-end">高<\/span>/);
+  // PRIME combo adapts all three ports (PRIME touch + RP2040 lighting & management);
+  // prime-touch-only shows only touch.
+  for (const id of ["com-lighting", "com-management"]) {
+    assert.equal(shown(byId(id), capsOf("curva")), true, `#${id} on curva`);
+    assert.equal(shown(byId(id), capsOf("prime-combo")), true, `#${id} on prime-combo`);
+    assert.equal(shown(byId(id), capsOf("prime-touch-only")), false, `#${id} on prime-touch-only`);
+  }
 });
 
 test("config file formats are offered per backend only", () => {

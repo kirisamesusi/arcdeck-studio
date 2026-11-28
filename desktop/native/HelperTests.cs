@@ -18,12 +18,12 @@ public static class HelperTests {
         r.inventory.reserved=new[]{34,35,36};r.inventory.live=new[]{34,35,36};return r;
     }
     sealed class Fake : IPortSystem {
-        public Inventory data;public List<string> events=new List<string>();public int failWrite,writeCount;public bool busy,failEnable,failDisable,failClaim;
+        public Inventory data;public List<string> events=new List<string>();public int failWrite,writeCount,keepLive;public bool busy,failEnable,failDisable,failClaim;
         public Fake(Inventory i){data=Copy(i);}
         public Inventory Scan(){return Copy(data);}
         public void Probe(Port p){events.Add("probe");if(busy)throw new Exception("busy");}
-        public void Disable(Port p){events.Add("disable");data.ports.Single(x=>x.id==p.id).disabled=true;if(failDisable){failDisable=false;throw new Exception("partial disable failure");}}
-        public void Enable(Port p){events.Add("enable");data.ports.Single(x=>x.id==p.id).disabled=false;if(failEnable)throw new Exception("restart required");}
+        public void Disable(Port p){events.Add("disable");var row=data.ports.Single(x=>x.id==p.id);row.disabled=true;int n=Planner.Number(row.port);if(n!=keepLive)data.live=data.live.Where(x=>x!=n).ToArray();if(failDisable){failDisable=false;throw new Exception("partial disable failure");}}
+        public void Enable(Port p){events.Add("enable");var row=data.ports.Single(x=>x.id==p.id);row.disabled=false;int n=Planner.Number(row.port);if(!data.live.Contains(n))data.live=data.live.Concat(new[]{n}).ToArray();if(failEnable)throw new Exception("restart required");}
         public void Write(Port p,string number,string friendly){events.Add("write");var row=data.ports.Single(x=>x.id==p.id);row.port=number;row.friendly=friendly;if(++writeCount==failWrite)throw new Exception("partial write failure");}
         public void Claim(int n){events.Add("claim");if(failClaim){failClaim=false;throw new Exception("racing reservation");}if(data.reserved.Contains(n))throw new Exception("claimed");data.reserved=data.reserved.Concat(new[]{n}).ToArray();}
         public void Release(int n){events.Add("release");data.reserved=data.reserved.Where(x=>x!=n).ToArray();}
@@ -99,16 +99,69 @@ public static class HelperTests {
             r.inventory.ports.Add(new Port {id="OCCUPIED",parent="ROOT",port="COM4",present=true});
             r.inventory.reserved=r.inventory.reserved.Concat(new[]{4,43}).ToArray();
             r.inventory.live=r.inventory.reserved;
+            r.serial=null;r.managementPort=null;
             r.primeId=touch.id;r.primePort=touch.port;r.role=2;
             var plan=Planner.Build(r);
-            Check(plan.touch=="COM4" && plan.management==null && plan.lighting==null,"PRIME only assigns touch");
+            Check(plan.touch=="COM4" && plan.management==null && plan.lighting==null,"PRIME touch-only assigns touch");
             Check(plan.changes.Count==2 && plan.changes.Any(c=>c.id=="OCCUPIED" && Planner.Number(c.to)>=30),"PRIME moves only the target conflict");
             var fake=new Fake(r.inventory);
-            Check(Transaction.Run(r,fake,v=>{}).ok && fake.data.ports.Single(p=>p.id==touch.id).port=="COM4","PRIME transaction success");
+            Check(Transaction.Run(r,fake,v=>{}).ok && fake.data.ports.Single(p=>p.id==touch.id).port=="COM4","PRIME touch-only transaction success");
             r.primePort="COM42";
             bool refused=false;try{Planner.Build(r);}catch{refused=true;}Check(refused,"PRIME stale serial port refused");
             r.primeId=r.inventory.ports[0].id;r.primePort=r.inventory.ports[0].port;
             refused=false;try{Planner.Build(r);}catch{refused=true;}Check(refused,"PRIME request cannot select Curva");
+        }
+        foreach(int role in new[]{1,2}) {
+            var r=Fixture(role);
+            var touch=new Port {id=@"USB\VID_0416&PID_1100&MI_01\7&COMBO&0&0001",
+                parent=@"USB\VID_0416&PID_1100\6&COMBO&0&1",port="COM43",present=true,label="PRIME Touch"};
+            // Place RP2040 MI_00 on target touch COM and manager on low COM to verify full conflict eviction + combo assignment.
+            r.inventory.ports[0].port=role==1?"COM3":"COM4";
+            r.inventory.ports[1].port="COM8";r.managementPort="COM8";
+            r.inventory.ports.Add(touch);
+            r.inventory.ports.Add(new Port {id="LIGHT_CONFLICT",parent="ROOT",port=role==1?"COM21":"COM22",present=true});
+            r.inventory.reserved=new[]{role==1?3:4,8,36,43,role==1?21:22};
+            r.inventory.live=r.inventory.reserved;
+            r.primeId=touch.id;r.primePort=touch.port;
+            var plan=Planner.Build(r);
+            Check(plan.touch==(role==1?"COM3":"COM4") && plan.lighting==(role==1?"COM21":"COM22") && Planner.Number(plan.management)>=30,"PRIME combo targets");
+            Check(plan.changes.Any(c=>c.id==r.inventory.ports[0].id && c.kind=="conflict" && Planner.Number(c.to)>=30),"PRIME combo evicts RP2040 MI_00 from touch slot");
+            Check(plan.changes.Any(c=>c.id=="LIGHT_CONFLICT" && c.kind=="conflict" && Planner.Number(c.to)>=30),"PRIME combo evicts lighting conflict");
+            var fake=new Fake(r.inventory);
+            Check(Transaction.Run(r,fake,v=>{}).ok,"PRIME combo transaction success");
+            Check(fake.data.ports.Single(p=>p.id==touch.id).port==plan.touch,"PRIME combo touch assigned");
+            Check(fake.data.ports.Single(p=>p.id==r.inventory.ports[2].id).port==plan.lighting,"PRIME combo lighting assigned");
+            Check(fake.data.ports.Single(p=>p.id==r.inventory.ports[1].id).port==plan.management,"PRIME combo management assigned");
+            Check(fake.data.ports.Select(p=>p.port).Distinct().Count()==fake.data.ports.Count,"PRIME combo no duplicate ports");
+            var repeat=Copy(r);repeat.inventory=fake.Scan();repeat.primePort=plan.touch;repeat.managementPort=plan.management;
+            Check(!Planner.Build(repeat).needsAdmin,"PRIME combo idempotence");
+        }
+        {
+            // Disabled non-conflicting MI_00 does not block PRIME combo; live mapping behind a disabled port is refused.
+            var r=Fixture(1);
+            var touch=new Port {id=@"USB\VID_0416&PID_1100&MI_01\7&COMBO2&0&0001",
+                parent=@"USB\VID_0416&PID_1100\6&COMBO2&0&1",port="COM43",present=true,label="PRIME Touch"};
+            r.inventory.ports[0].disabled=true;
+            r.inventory.ports.Add(touch);
+            r.inventory.reserved=new[]{34,35,36,43};r.inventory.live=new[]{35,36,43};
+            r.primeId=touch.id;r.primePort=touch.port;
+            Check(Planner.Build(r).touch=="COM3","PRIME combo allows disabled non-conflicting MI_00");
+            r.inventory.ports.Add(new Port {id="DISABLED_OWNER",parent="ROOT",port="COM3",present=true,disabled=true});
+            r.inventory.live=r.inventory.live.Concat(new[]{3}).ToArray();
+            bool refused=false;try{Planner.Build(r);}catch{refused=true;}
+            Check(refused,"live target behind disabled port refused");
+        }
+        {
+            // Post-disable live occupant aborts with zero registry writes and re-enables disabled ports.
+            var r=Fixture(1);
+            r.inventory.ports.Add(new Port {id="OLD3",parent="ROOT",port="COM3",label="Other (COM3)",present=true});
+            r.inventory.reserved=r.inventory.reserved.Concat(new[]{3}).ToArray();
+            r.inventory.live=r.inventory.live.Concat(new[]{3}).ToArray();
+            var fake=new Fake(r.inventory){keepLive=3};
+            var result=Transaction.Run(r,fake,v=>{});
+            Check(!result.ok && result.rollbackComplete,"post-disable live occupant aborted cleanly");
+            Check(!fake.events.Contains("write") && !fake.events.Contains("release") && !fake.events.Contains("claim"),"post-disable live occupant does zero writes");
+            Check(fake.data.ports.All(p=>!p.disabled) && Planner.Fingerprint(fake.Scan())==Planner.Fingerprint(r.inventory),"post-disable live occupant re-enabled all ports");
         }
     }
 }

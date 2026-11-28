@@ -95,7 +95,7 @@ void save_preferences(const Json &prefs) {
   write_text_atomic(app_data() / L"preferences.json", prefs.dump() + "\n");
 }
 
-Json current_ports(const Json &scan, const Board &board) {
+Json current_ports(const Json &scan, const Board &board, bool require_touch = true) {
   const auto parent = std::wstring(L"USB\\VID_AFF1&PID_") + (board.role == 1 ? L"52A5\\" : L"52A6\\") + board.serial;
   Json current = Object{};
   for (const auto &port : scan.get("ports").array()) {
@@ -104,12 +104,15 @@ Json current_ports(const Json &scan, const Board &board) {
     for (const auto &[mi, kind] : {std::pair{L"&MI_00\\", "touch"},
                                   {L"&MI_02\\", "management"}, {L"&MI_04\\", "lighting"}}) {
       if (id.find(mi) == std::wstring::npos) continue;
+      if (!require_touch && std::string_view(kind) == "touch") continue;
       if (!current.get(kind).null()) throw std::runtime_error("COM 设备接口不唯一");
+      if (port.get("disabled").boolean()) throw std::runtime_error("COM 设备接口已禁用");
       current[kind] = port.get("port");
     }
   }
-  if (current.object().size() != 3 || current.get("management").string() != utf8(board.management))
-    throw std::runtime_error("未完整识别当前板卡的三个 COM 接口");
+  const size_t expected = require_touch ? 3 : 2;
+  if (current.object().size() != expected || current.get("management").string() != utf8(board.management))
+    throw std::runtime_error(require_touch ? "未完整识别当前板卡的三个 COM 接口" : "未完整识别当前板卡的灯光与管理 COM 接口");
   return current;
 }
 
@@ -588,26 +591,41 @@ Json StudioBackend::com(std::string_view op, const Json &arg) {
   const bool curva = backend_ == "curva";
   const auto *touch = prime_ && !prime_->device().bootloader && !prime_->device().port_instance.empty()
     ? &prime_->device() : nullptr;
+  const bool has_rp = channel_.connected() && !board_.serial.empty();
+  const bool combo = touch && has_rp;
+  const auto read_current = [&](const Json &scan) -> Json {
+    if (combo) {
+      auto rp = current_ports(scan, board_, false);
+      return Object{{"touch", utf8(touch->port)}, {"lighting", rp.get("lighting")}, {"management", rp.get("management")}};
+    }
+    if (touch) return Object{{"touch", utf8(touch->port)}};
+    return current_ports(scan, board_, true);
+  };
   if (op == "com-current") {
     if (!available) return {};
+    if (combo) {
+      return Object{{"current", read_current(port_helper(helper_, {L"--inventory"}))},
+        {"serial", serial()}, {"role", board_.role}};
+    }
     if (touch) return Object{{"current", Object{{"touch", utf8(touch->port)}}}, {"role", board_.role}};
-    if (!curva || !channel_.connected()) return {};
+    if (!curva || !has_rp) return {};
     return Object{{"current", current_ports(port_helper(helper_, {L"--inventory"}), board_)},
       {"serial", serial()}, {"role", board_.role}};
   }
   if (!available || (!curva && !touch)) throw std::runtime_error("COM 适配需要端口助手和可用的游戏串口");
   if (game() || (touch && prime_game_active(*touch))) throw std::runtime_error("请关闭游戏后再适配 COM 口");
-  if (channel_.connected() && decode_config(channel_.request(3)).get("role").integer() != unsigned(board_.role))
+  if (has_rp && decode_config(channel_.request(3)).get("role").integer() != unsigned(board_.role))
     throw std::runtime_error("请先保存角色并重启手台，再适配 COM 口");
   if (op == "com-preview") {
     auto scan = port_helper(helper_, {L"--inventory"});
-    const auto current = touch ? Json(Object{{"touch", utf8(touch->port)}}) : current_ports(scan, board_);
+    const auto current = read_current(scan);
     const auto role = touch && !board_.role ? arg.integer(1, 2) : unsigned(board_.role);
     Json request = Object{{"schema", 1}, {"role", role}, {"inventory", std::move(scan)}};
     if (touch) {
       request["primeId"] = utf8(touch->port_instance);
       request["primePort"] = utf8(touch->port);
-    } else {
+    }
+    if (curva || combo) {
       request["serial"] = serial();
       request["managementPort"] = path_;
     }
@@ -621,13 +639,38 @@ Json StudioBackend::com(std::string_view op, const Json &arg) {
   if (review.null() || review.get("ticket").string() != arg.string() || GetTickCount64() > com_expiry_)
     throw std::runtime_error("COM 适配方案已过期，请重新预览");
   const auto &request = review.get("request"), &plan = review.get("plan");
-  if (touch ? (request.get("primeId").string() != utf8(touch->port_instance) ||
-               request.get("primePort").string() != utf8(touch->port))
-            : (request.get("serial").string() != serial() || request.get("managementPort").string() != path_ ||
-               request.get("role").integer() != unsigned(board_.role)))
+  const bool req_prime = !request.get("primeId").null(), req_rp = !request.get("serial").null();
+  if (req_prime != bool(touch) || req_rp != (curva || combo) ||
+      (req_prime && (request.get("primeId").string() != utf8(touch->port_instance) ||
+                     request.get("primePort").string() != utf8(touch->port))) ||
+      (req_rp && (request.get("serial").string() != serial() || request.get("managementPort").string() != path_ ||
+                  request.get("role").integer() != unsigned(board_.role))))
     throw std::runtime_error("COM 适配目标已变化");
-  if (!plan.get("needsAdmin").boolean())
-    return Object{{"ok", true}, {"plan", plan}, {"reconnected", true}, {"message", "端口已经适配"}};
+  if (!plan.get("needsAdmin").boolean()) {
+    try {
+      Json live_request = request;
+      const auto live_inv = port_helper(helper_, {L"--inventory"});
+      live_request["inventory"] = live_inv;
+      const auto live_plan = port_helper(helper_, {L"--plan"}, live_request);
+      if (live_plan.get("needsAdmin").boolean())
+        throw std::runtime_error("COM 端口状态已变化，请重新预览");
+      const auto &live_nums = live_inv.get("live").array();
+      for (const char *key : {"touch", "lighting", "management"}) {
+        const auto &val = live_plan.get(key);
+        if (val.null()) continue;
+        const auto s = val.string();
+        if (s.size() <= 3) throw std::runtime_error("COM 端口状态已变化，请重新预览");
+        const auto num = std::stoul(s.substr(3));
+        bool online = false;
+        for (const auto &entry : live_nums)
+          if (entry.integer() == num) { online = true; break; }
+        if (!online) throw std::runtime_error("COM 端口状态已变化，请重新预览");
+      }
+      return Object{{"ok", true}, {"plan", live_plan}, {"reconnected", true}, {"message", "端口已经适配"}};
+    } catch (const std::exception &) {
+      throw std::runtime_error("COM 端口状态已变化，请重新预览");
+    }
+  }
   const auto board = board_;
   const auto original_path = path_;
   const auto original_touch = touch ? *touch : Prime{};
@@ -635,28 +678,55 @@ Json StudioBackend::com(std::string_view op, const Json &arg) {
   event_("com-status", Object{{"stage", "planned"}, {"plan", plan}, {"message", "等待 Windows 管理员授权"}});
   Json result;
   try { result = apply_port_plan(helper_, request); }
-  catch (const std::exception &e) { result = Object{{"ok", false}, {"error", e.what()}, {"message", "端口适配未完成"}}; }
-  const bool ok = result.get("ok").boolean();
+  catch (const std::exception &e) {
+    result = Object{{"ok", false}, {"rollbackComplete", false}, {"error", e.what()}, {"message", "端口适配未完成"}};
+  }
+  const bool ok = !result.get("ok").null() && result.get("ok").boolean();
+  const auto &rb = result.get("rollbackComplete");
+  const bool uncertain = !ok && (rb.null() || !rb.boolean());
   if (result.get("plan").null()) result["plan"] = plan;
-  const auto target = curva && ok ? plan.get("management").string() : original_path;
-  const auto touch_port = !curva && ok ? wide(plan.get("touch").string()) : original_touch.port;
+  const auto planned_mgmt = (curva || combo) && !plan.get("management").null()
+    ? plan.get("management").string() : original_path;
+  const auto target = ok ? planned_mgmt : original_path;
+  const auto planned_touch = !curva && !plan.get("touch").null()
+    ? wide(plan.get("touch").string()) : original_touch.port;
+  const auto touch_port = ok ? planned_touch : original_touch.port;
   event_("com-status", Object{{"stage", "reconnecting"}, {"plan", plan}, {"message", "正在重新识别管理接口"}});
   bool connected = false;
   for (unsigned tries = 0; tries < 8 && !connected; ++tries) {
     Sleep(tries ? 700 : 400);
     try {
       const auto devices = inventory();
+      std::string connect_path = target;
+      std::wstring expected_touch = touch_port;
       if (board.role) {
-        const auto &candidate = find_board(devices, wide(target));
-        if (candidate.serial != board.serial || candidate.role != board.role || candidate.location != board.location) continue;
+        const Board *matched = nullptr;
+        if (uncertain) {
+          for (const auto &b : devices.boards)
+            if (b.serial == board.serial && b.role == board.role && b.location == board.location &&
+                (utf8(b.management) == original_path || utf8(b.management) == planned_mgmt)) {
+              matched = &b;
+              break;
+            }
+        } else {
+          const auto &candidate = find_board(devices, wide(target));
+          if (candidate.serial == board.serial && candidate.role == board.role && candidate.location == board.location)
+            matched = &candidate;
+        }
+        if (!matched) continue;
+        connect_path = utf8(matched->management);
       }
       if (!curva) {
         const auto &candidate = find_prime(devices, original_touch.location, false);
-        if (candidate.port != touch_port || candidate.port_instance != original_touch.port_instance) continue;
+        if (candidate.port_instance != original_touch.port_instance) continue;
+        if (uncertain) {
+          if (candidate.port != original_touch.port && candidate.port != planned_touch) continue;
+          expected_touch = candidate.port;
+        } else if (candidate.port != touch_port) continue;
       }
-      connect(target);
+      connect(connect_path);
       connected = board_.serial == board.serial && board_.role == board.role &&
-        (curva || (prime_ && prime_->device().location == original_touch.location && prime_->device().port == touch_port));
+        (curva || (prime_ && prime_->device().location == original_touch.location && prime_->device().port == expected_touch));
       if (!connected) disconnect();
     } catch (const std::exception &) {}
   }

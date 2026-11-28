@@ -174,9 +174,9 @@
               role="group"
               aria-label="PRIME 全局灵敏度档位"
             >
-              <span class="preset-end">低敏</span>
+              <span class="preset-end">低</span>
               <div id="prime-presets" class="preset-steps"></div>
-              <span class="preset-end">高敏</span>
+              <span class="preset-end">高</span>
               <span id="prime-preset-status" class="preset-status"
                 >当前：—</span
               >
@@ -498,10 +498,10 @@
           </div>
           <div class="com-targets">
             <div><span>触摸</span><strong id="com-touch">—</strong></div>
-            <div data-cap="serial-curva idle">
+            <div data-cap="rp2040 idle">
               <span>灯光</span><strong id="com-lighting">—</strong>
             </div>
-            <div data-cap="serial-curva idle">
+            <div data-cap="rp2040 idle">
               <span>管理</span><strong id="com-management">—</strong>
             </div>
           </div>
@@ -510,8 +510,11 @@
             COM30 以上的空闲编号。
           </p>
           <p data-cap="com-prime !no-keys">
-            PRIME 触摸板的虚拟串口按 Keys 的角色改号：1P → COM3，2P →
-            COM4（与 Curva 相同的注册表逻辑）。
+            1P：PRIME 触摸 COM3、RP2040 灯光 COM21；2P：PRIME 触摸 COM4、RP2040
+            灯光 COM22。RP2040 管理接口使用 COM30 以上的空闲编号，一键同步适配两块板卡。
+          </p>
+          <p data-cap="com-prime no-keys">
+            单独连接 PRIME 触摸板时仅调整触摸板虚拟串口：1P → COM3，2P → COM4。
           </p>
           <label
             class="com-prime-role-field"

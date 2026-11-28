@@ -91,7 +91,7 @@ public static class Planner {
         }
         foreach(int n in TargetNumbers(plan)) {
             var owners=inv.ports.Where(p=>Number(p.port)==n).ToList();
-            if(inv.live.Contains(n) && !owners.Any(p=>p.present)) throw new Exception("COM"+n+" 正被无法识别的驱动使用，未修改任何端口");
+            if(inv.live.Contains(n) && !owners.Any(p=>p.present && !p.disabled)) throw new Exception("COM"+n+" 正被无法识别的驱动使用，未修改任何端口");
             if(inv.reserved.Contains(n) && owners.Count==0) plan.stale.Add(n);
             if(!inv.reserved.Contains(n)) plan.claims.Add(n);
         }
@@ -103,6 +103,8 @@ public static class Planner {
     }
     static Tuple<Port,string,string,string>[] SelectPorts(Request r,Plan plan) {
         var inv=r.inventory;
+        var list=new List<Tuple<Port,string,string,string>>();
+        Port primeTouch=null;
         if(r.primeId!=null) {
             Number(r.primePort);
             var port=inv.ports.SingleOrDefault(p=>String.Equals(p.id,r.primeId,StringComparison.OrdinalIgnoreCase));
@@ -110,7 +112,9 @@ public static class Planner {
                 !Regex.IsMatch(port.id,@"^USB\\VID_0416&PID_1100&MI_01\\",RegexOptions.IgnoreCase) ||
                 !Regex.IsMatch(port.parent,@"^USB\\VID_0416&PID_1100\\",RegexOptions.IgnoreCase))
                 throw new Exception("未识别到指定的 PRIME Touch 虚拟串口");
-            return new[]{Tuple.Create(port,plan.touch,"touch","PRIME Touch "+r.role+"P")};
+            primeTouch=port;
+            list.Add(Tuple.Create(port,plan.touch,"touch","PRIME Touch "+r.role+"P"));
+            if(r.serial==null) return list.ToArray();
         }
         if(r.serial==null || !Regex.IsMatch(r.serial,"^[0-9A-Fa-f]{16}$")) throw new Exception("设备身份无效");
         Number(r.managementPort);
@@ -121,16 +125,22 @@ public static class Planner {
             if(found.Count!=1) throw new Exception("没有完整识别同一块板的三个接口，请重新插拔设备后重试");
             return found[0];
         };
-        var game=find("00"); var manager=find("02"); var light=find("04");
+        var manager=find("02"); var light=find("04");
         if(!String.Equals(manager.port,r.managementPort,StringComparison.OrdinalIgnoreCase)) throw new Exception("管理接口身份不一致，请重新连接");
-        if(siblings.Count!=3 || siblings.Any(p=>p.disabled)) throw new Exception("设备接口不完整或已禁用");
+        if(primeTouch==null) {
+            var game=find("00");
+            if(siblings.Count!=3 || siblings.Any(p=>p.disabled)) throw new Exception("设备接口不完整或已禁用");
+            list.Add(Tuple.Create(game,plan.touch,"touch","ArcDeck "+r.role+"P 触摸"));
+        } else if(manager.disabled || light.disabled) {
+            throw new Exception("设备接口不完整或已禁用");
+        }
         plan.serial=r.serial.ToUpperInvariant();
         plan.managementId=manager.id;
         plan.lighting=r.role==1?"COM21":"COM22";
         plan.management=Number(manager.port)>=30 && inv.ports.Count(p=>p.port==manager.port)==1 ? manager.port : null;
-        return new[]{Tuple.Create(manager,plan.management,"management","ArcDeck "+r.role+"P 管理"),
-            Tuple.Create(game,plan.touch,"touch","ArcDeck "+r.role+"P 触摸"),
-            Tuple.Create(light,plan.lighting,"lighting","ArcDeck "+r.role+"P 灯光")};
+        list.Add(Tuple.Create(manager,plan.management,"management","ArcDeck "+r.role+"P 管理"));
+        list.Add(Tuple.Create(light,plan.lighting,"lighting","ArcDeck "+r.role+"P 灯光"));
+        return list.ToArray();
     }
     public static string Fingerprint(Inventory i) {
         var text=String.Join("\n",i.ports.OrderBy(p=>p.id,StringComparer.Ordinal).Select(p=>p.id+"|"+p.parent+"|"+p.port+"|"+p.friendly+"|"+p.present+"|"+p.disabled))+
@@ -157,6 +167,11 @@ public static class Transaction {
             // Disable affected interfaces before reassigning, including swaps. This
             // prevents an old DOS name colliding with another interface's new name.
             foreach(var p in changed) if(p.present && !p.disabled) {disabled.Add(p);system.Disable(p);}
+            var stopped=system.Scan();
+            foreach(var c in plan.changes) {
+                int dest=Planner.Number(c.to);
+                if(stopped.live.Contains(dest)) throw new Exception("COM"+dest+" 停用设备后仍被占用，未修改任何端口");
+            }
             foreach(int n in touched) if(before.Contains(n)) {system.Release(n);released.Add(n);}
             var final=current.ports.ToDictionary(p=>p.id,p=>Planner.Number(p.port));
             foreach(var c in plan.changes) final[c.id]=Planner.Number(c.to);
