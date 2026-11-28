@@ -169,3 +169,61 @@ test("Curva self-calibration: idle stats, wrong-zone detection, gap guard, and 3
   assert.ok(lowMeasured);
   assert.ok(M.curvaSolveThreshold(lowMeasured, "sensitive").raw >= lowMeasured.minSafeRaw);
 });
+test("Curva global sensitivity presets (-5..+5) shift custom baselines by ±10 and preserve disabled zones", () => {
+  const base = Array(34).fill(122);
+  base[0] = 90;
+  base[5] = 0; // disabled
+  base[10] = 15; // near lower clamp
+  const std = M.curvaPresetThresholds(base, 0);
+  assert.equal(M.curvaMatchPreset(std, base), 0);
+  assert.equal(std[5], 65535);
+  const higher = M.curvaPresetThresholds(base, 3);
+  assert.equal(M.thresholdDisplay(higher[0]), 60); // 90 - 30
+  assert.equal(M.thresholdDisplay(higher[1]), 92); // 122 - 30
+  assert.equal(higher[5], 65535);
+  assert.equal(M.thresholdDisplay(higher[10]), 1); // clamped >= 1
+  assert.equal(M.curvaMatchPreset(higher, base), 3);
+  const lower = M.curvaPresetThresholds(base, -2);
+  assert.equal(M.thresholdDisplay(lower[0]), 110); // 90 + 20
+  assert.equal(M.curvaMatchPreset(lower, base), -2);
+  // Single custom edit returns null
+  const custom = [...std];
+  custom[3] = M.thresholdRaw(140);
+  assert.equal(M.curvaMatchPreset(custom, base), null);
+});
+test("metronome latency math computes signed beat offsets, trims outliers, and recommends clamping", () => {
+  assert.equal(M.metronomeBeatOffset(1025, 1000, 600), 25);
+  assert.equal(M.metronomeBeatOffset(1580, 1000, 600), -20);
+  // Touch faster than button by 22 ms (with outliers trimmed)
+  const touchFast = M.metronomeSummarize(
+    [-120, -10, -12, -11, -9, -10, -11, -10, -12, 95],
+    [-90, 11, 12, 10, 12, 11, 13, 12, 11, 130],
+  );
+  assert.equal(touchFast.faster, "touch");
+  assert.equal(touchFast.recommendedTouchDelayMs, 22);
+  assert.equal(touchFast.recommendedButtonDelayMs, 0);
+  // Button faster than touch by 16 ms
+  const btnFast = M.metronomeSummarize(
+    [18, 20, 19, 21, 20, 19, 20, 21, 18, 20],
+    [4, 3, 5, 4, 4, 3, 4, 5, 4, 4],
+  );
+  assert.equal(btnFast.faster, "button");
+  assert.equal(btnFast.recommendedTouchDelayMs, 0);
+  assert.equal(btnFast.recommendedButtonDelayMs, 16);
+  // Within ±2 ms is treated as aligned
+  const aligned = M.metronomeSummarize(
+    Array(10).fill(5),
+    Array(10).fill(6),
+  );
+  assert.equal(aligned.faster, "aligned");
+  assert.equal(aligned.recommendedTouchDelayMs, 0);
+  assert.equal(aligned.recommendedButtonDelayMs, 0);
+  // Cross-path cadence bias (e.g. 20 ms button stream vs 10 ms touch stream = +5 ms bias)
+  const biasComp = M.metronomeSummarize(
+    Array(10).fill(10),
+    Array(10).fill(15),
+    { buttonCadenceBiasMs: 5 },
+  );
+  assert.equal(biasComp.faster, "aligned");
+  assert.equal(biasComp.recommendedTouchDelayMs, 0);
+});

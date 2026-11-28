@@ -379,3 +379,12 @@ test("PRIME .bin firmware: MD5 + SHA-256 whitelist blocks anything else", () => 
     false,
   );
 });
+
+test("PRIME firmware features flag aDelay alongside accLut at >= 4.28", () => {
+  assert.equal(P.features("4.28").aDelay, true);
+  assert.equal(P.features("4.29").aDelay, true);
+  assert.equal(P.features("4.27").aDelay, false);
+  assert.equal(P.features("4.20").aDelay, false);
+  assert.equal(P.features("4.28").accLut, true);
+  assert.equal(P.features("4.20").zoneFilter, true);
+});

@@ -63,10 +63,9 @@ const BACKENDS = ["curva", "prime-combo", "prime-keys-only", "prime-touch-only"]
 // Expected visibility per §6.2 (true = shown).
 const MATRIX = {
   // 1. overview
-  calibrate: [true, false, false, false],
   "curva-calibrate-auto": [true, false, false, false],
   "prime-optimise": [false, true, false, true],
-  "prime-preset-bar": [false, true, false, true],
+  "prime-preset-bar": [true, true, false, true],
   topology: [true, true, false, true],
   // touch statistics: Curva Raw + Baseline; PRIME combo Shaped Level + bitmask;
   // prime-touch-only Shaped Level + Trigger only (§6.2 matrix, no fake 0)
@@ -83,7 +82,11 @@ const MATRIX = {
   "batch-threshold": [true, false, false, false],
   "prime-batch-gate": [false, true, false, true],
   "key-config": [true, true, true, false],
-  // 3. lighting
+  // 3. lighting & input delay
+  "delay-card": [true, true, true, true],
+  "delay-touch-input": [true, true, false, true],
+  "delay-button-input": [true, true, true, false],
+  "open-latency-meter": [true, true, false, false],
   "light-color": [true, true, true, false],
   // 4. advanced
   "advanced-diagnostics": [true, false, false, false],

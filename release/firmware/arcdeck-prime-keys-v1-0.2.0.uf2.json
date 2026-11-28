@@ -1,10 +1,10 @@
 {
-  "target": "arcdeck-prime-keys-v1",
-  "target_kind": 2,
-  "cap_flags": 14,
-  "family": "0xe48bff56",
-  "flashSize": 2097152,
-  "schema": 1,
-  "version": "0.2.0",
-  "sha256": "9c45c501a7af1ebce65abe7335bcd2b3be09ecf51a30af324c81d927584f79d8"
+    "target":  "arcdeck-prime-keys-v1",
+    "target_kind":  2,
+    "cap_flags":  14,
+    "family":  "0xe48bff56",
+    "flashSize":  2097152,
+    "schema":  1,
+    "version":  "0.2.0",
+    "sha256":  "f48e3b29c5d509703ea78d75aad75fe61be47a265fef9c890d02c56cb4706746"
 }

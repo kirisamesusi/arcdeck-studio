@@ -2,7 +2,7 @@
 #include "core.h"
 #include <string.h>
 void lighting_defaults(LightPolicy *p) {
-  *p = (LightPolicy){1, 0, 8, 3, {0x57, 0x9b, 0xff}};
+  *p = (LightPolicy){1, 0, 50, 3, {0x57, 0x9b, 0xff}};
 }
 void lighting_encode(const LightPolicy *p, uint8_t out[LIGHT_POLICY_SIZE]) {
   out[0] = 1;
@@ -14,13 +14,13 @@ void lighting_encode(const LightPolicy *p, uint8_t out[LIGHT_POLICY_SIZE]) {
 }
 bool lighting_decode(LightPolicy *p, const uint8_t *b, unsigned len) {
   if (len != LIGHT_POLICY_SIZE || b[0] != 1 || b[1] > 1 || b[2] > 3 ||
-      b[3] < 1 || b[3] > 20 || b[4] < 1 || b[4] > 30)
+      b[3] > 100 || b[4] < 1 || b[4] > 30)
     return false;
   *p = (LightPolicy){b[1], b[2], b[3], b[4], {b[5], b[6], b[7]}};
   return true;
 }
 void lighting_record_encode(const LightPolicy *p, uint8_t out[16]) {
-  memcpy(out, "LTP1", 4);
+  memcpy(out, "LTP2", 4);
   lighting_encode(p, out + 4);
   uint32_t crc = crc32(out, 12);
   for (int i = 0; i < 4; i++)
@@ -29,8 +29,18 @@ void lighting_record_encode(const LightPolicy *p, uint8_t out[16]) {
 bool lighting_record_decode(LightPolicy *p, const uint8_t record[16]) {
   uint32_t crc = (uint32_t)record[12] | (uint32_t)record[13] << 8 |
                  (uint32_t)record[14] << 16 | (uint32_t)record[15] << 24;
-  return !memcmp(record, "LTP1", 4) && crc == crc32(record, 12) &&
-         lighting_decode(p, record + 4, LIGHT_POLICY_SIZE);
+  if (crc != crc32(record, 12))
+    return false;
+  if (!memcmp(record, "LTP2", 4))
+    return lighting_decode(p, record + 4, LIGHT_POLICY_SIZE);
+  // Migrate legacy LTP1 (1..20 idle brightness) onto the 0..100 global scale.
+  if (!memcmp(record, "LTP1", 4) && record[7] >= 1 && record[7] <= 20) {
+    uint8_t migrated[LIGHT_POLICY_SIZE];
+    memcpy(migrated, record + 4, LIGHT_POLICY_SIZE);
+    migrated[3] = (uint8_t)(migrated[3] * 5);
+    return lighting_decode(p, migrated, LIGHT_POLICY_SIZE);
+  }
+  return false;
 }
 void lighting_control(LightRuntime *r, uint32_t now) {
   r->last = now;
@@ -65,7 +75,8 @@ void lighting_effect(const LightPolicy *p, uint8_t state, uint32_t now,
   memset(out, 0, 27);
   if (state == LIGHT_SLEEP)
     return;
-  uint32_t level = (uint32_t)p->brightness * 255 / 100;
+  // UI 0..100 maps linearly to 0..50% actual LED output cap (128/255).
+  uint32_t level = (uint32_t)p->brightness * 128 / 100;
   if (state == LIGHT_IDLE && p->mode == 2) {
     uint32_t phase = now % 4000, triangle = phase < 2000 ? phase : 4000 - phase;
     level = level * triangle / 2000;

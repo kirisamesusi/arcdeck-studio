@@ -321,13 +321,16 @@ public:
     : assets_(std::move(assets)), helper_(std::move(helper)), smoke_(smoke) {}
 
   int open(HINSTANCE instance, decltype(&CreateCoreWebView2EnvironmentWithOptions) create, const Path &profile) {
-    WNDCLASSW type{};
+    WNDCLASSEXW type{};
+    type.cbSize = sizeof(type);
     type.lpfnWndProc = window_proc;
     type.hInstance = instance;
     type.lpszClassName = window_class;
     type.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    type.hIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
+    type.hIconSm = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, 0));
     type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    if (!RegisterClassW(&type)) throw std::runtime_error("无法注册 ArcDeck Studio 窗口");
+    if (!RegisterClassExW(&type)) throw std::runtime_error("无法注册 ArcDeck Studio 窗口");
     window_ = CreateWindowExW(0, window_class, L"ArcDeck Studio", WS_OVERLAPPEDWINDOW,
                               CW_USEDEFAULT, CW_USEDEFAULT, 1200, 840, nullptr, nullptr, instance, this);
     if (!window_) throw std::runtime_error("无法创建 ArcDeck Studio 窗口");

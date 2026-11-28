@@ -305,6 +305,51 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
     actual["saved"] = !actual.get("dirty").boolean();
     return actual;
   }
+  if (name == "delay-read" || name == "delay-apply") {
+    auto decode_delay = [](const Bytes &data) -> Json {
+      if (data.size() != 7 || data[6] > 1) throw std::runtime_error("设备输入延迟数据格式无效");
+      const auto max_ms = le(data, 4, 2);
+      const auto btn = le(data, 0, 2);
+      const auto touch = le(data, 2, 2);
+      if (max_ms == 0 || max_ms > 2000 || btn > max_ms || touch > max_ms)
+        throw std::runtime_error("设备输入延迟数据超出范围");
+      return Object{{"supported", true}, {"buttonDelayMs", btn}, {"touchDelayMs", touch},
+        {"maxDelayMs", max_ms}, {"dirty", bool(data[6])}};
+    };
+    if (name == "delay-read") {
+      try {
+        auto state = decode_delay(channel_.request(18));
+        state["saved"] = !state.get("dirty").boolean();
+        return state;
+      } catch (const DeviceStatus &e) {
+        if (e.status == 1) return Object{{"supported", false}};
+        throw;
+      }
+    }
+    const auto btn = arg.get("buttonDelayMs").null() ? uint32_t(0) : arg.get("buttonDelayMs").integer(0, 1000);
+    const auto touch = arg.get("touchDelayMs").null() ? uint32_t(0) : arg.get("touchDelayMs").integer(0, 1000);
+    if (kind() == 2 && touch != 0) throw std::runtime_error("Prime Keys 不支持设置 RP2040 触摸延迟");
+    Bytes payload;
+    append_le(payload, btn, 2);
+    append_le(payload, kind() == 2 ? uint32_t(0) : touch, 2);
+    try {
+      channel_.request(19, payload);
+    } catch (const DeviceStatus &e) {
+      if (e.status == 1) return Object{{"supported", false}};
+      throw;
+    }
+    auto actual = decode_delay(channel_.request(18));
+    if (actual.get("buttonDelayMs").integer() != btn ||
+        actual.get("touchDelayMs").integer() != (kind() == 2 ? uint32_t(0) : touch))
+      throw std::runtime_error("输入延迟读回不一致");
+    if (actual.get("dirty").boolean()) try {
+      const Maintenance maintenance(channel_);
+      channel_.request(20, {}, 2000);
+    } catch (const DeviceStatus &e) { if (e.status != 3) throw; }
+    actual = decode_delay(channel_.request(18));
+    actual["saved"] = !actual.get("dirty").boolean();
+    return actual;
+  }
   if (name == "calibrate" || name.starts_with("psoc-link-")) {
     if (backend_ != "curva" || info_.get("psocLink").null() || info_.get("psocLink").integer() != 1) {
       if (name == "psoc-link-read") return Object{{"supported", false}};

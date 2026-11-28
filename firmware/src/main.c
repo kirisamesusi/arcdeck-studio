@@ -44,6 +44,15 @@ static LightPolicy light_policy;
 static LightRuntime light_runtime;
 static Config persisted_config;
 static bool light_dirty;
+#define INPUT_DELAY_MAX_MS 1000u
+#define DELAY_RING_MASK 1023u
+static uint16_t button_delay_ms, touch_delay_ms;
+static bool delay_dirty;
+static uint8_t btn_delay_ring[1024];
+#if !ARCDECK_PRIME_KEYS
+static uint8_t touch_a_delay_ring[1024];
+#endif
+static uint16_t delay_ring_pos;
 static uint8_t loaded_slot = 1;
 static uint32_t led_pixels[16];
 static uint8_t rgb[24];
@@ -129,6 +138,8 @@ static void load_config(void) {
   }
   persisted_config = config;
   lighting_defaults(&light_policy);
+  button_delay_ms = 0;
+  touch_delay_ms = 0;
   if (va || vb) {
     const uint8_t *p =
         (const uint8_t *)(XIP_BASE + CFG_OFFSET + loaded_slot * 4096 + 140);
@@ -138,6 +149,17 @@ static void load_config(void) {
     if (!memcmp(link, "CVU1", 4) && rd32(link + 8) == crc32(link, 8) &&
         (baud == 230400 || baud == 222222))
       psoc_baud = baud;
+    const uint8_t *d = p + 36;
+    if (!memcmp(d, "CVD1", 4) && rd32(d + 8) == crc32(d, 8)) {
+      uint16_t bd = (uint16_t)d[4] | ((uint16_t)d[5] << 8);
+      uint16_t td = (uint16_t)d[6] | ((uint16_t)d[7] << 8);
+      if (bd <= INPUT_DELAY_MAX_MS && td <= INPUT_DELAY_MAX_MS) {
+        button_delay_ms = bd;
+#if !ARCDECK_PRIME_KEYS
+        touch_delay_ms = td;
+#endif
+      }
+    }
   }
 }
 static bool save_record(const Config *record_config) {
@@ -152,6 +174,12 @@ static bool save_record(const Config *record_config) {
   memcpy(page + 160, "CVU1", 4);
   wr32(page + 164, psoc_baud);
   wr32(page + 168, crc32(page + 160, 8));
+  memcpy(page + 176, "CVD1", 4);
+  page[180] = button_delay_ms;
+  page[181] = button_delay_ms >> 8;
+  page[182] = touch_delay_ms;
+  page[183] = touch_delay_ms >> 8;
+  wr32(page + 184, crc32(page + 176, 8));
   int slot = 1 - loaded_slot;
   /* Only core 0 is running. Interrupts are disabled while XIP is unavailable.
      The other sector remains valid if power fails during erase/program. */
@@ -165,12 +193,14 @@ static bool save_record(const Config *record_config) {
     return false;
   const uint8_t *policy =
       (const uint8_t *)(XIP_BASE + CFG_OFFSET + slot * 4096 + 140);
-  if (memcmp(policy, page + 140, 16) || memcmp(policy + 20, page + 160, 12))
+  if (memcmp(policy, page + 140, 16) || memcmp(policy + 20, page + 160, 12) ||
+      memcmp(policy + 36, page + 176, 12))
     return false;
   sequence = seq;
   loaded_slot = slot;
   persisted_config = check;
   light_dirty = false;
+  delay_dirty = false;
 #if !ARCDECK_PRIME_KEYS
   link_dirty = false;
 #endif
@@ -222,6 +252,41 @@ static void snapshot(uint8_t out[164], uint32_t now) {
   }
 #endif
 }
+static void delay_rings_reset(void) {
+  memset(btn_delay_ring, 0, sizeof btn_delay_ring);
+#if !ARCDECK_PRIME_KEYS
+  memset(touch_a_delay_ring, 0, sizeof touch_a_delay_ring);
+#endif
+  delay_ring_pos = 0;
+}
+static uint16_t delayed_buttons(void) {
+  if (!button_delay_ms)
+    return buttons;
+  uint16_t idx = (delay_ring_pos - button_delay_ms) & DELAY_RING_MASK;
+  return (uint16_t)((buttons & 0xff00u) | btn_delay_ring[idx]);
+}
+#if !ARCDECK_PRIME_KEYS
+static uint8_t current_touch_a(void) {
+  uint8_t mask = 0;
+  for (int i = 0; i < 8; i++)
+    if (touch.active[i])
+      mask |= (uint8_t)(1u << i);
+  return mask;
+}
+static uint8_t delayed_touch_a(void) {
+  if (!touch_delay_ms)
+    return current_touch_a();
+  return touch_a_delay_ring[(delay_ring_pos - touch_delay_ms) & DELAY_RING_MASK];
+}
+static void touch_pack5_delayed(const Touch *t, uint8_t out[7]) {
+  touch_pack5(t, out);
+  if (touch_delay_ms) {
+    uint8_t a_mask = delayed_touch_a();
+    out[0] = (out[0] & ~0x1fu) | (a_mask & 0x1fu);
+    out[1] = (out[1] & ~0x07u) | ((a_mask >> 5) & 0x07u);
+  }
+}
+#endif
 static void inputs_configure(void) {
   for (size_t i = 0; i < sizeof pins; i++) {
     gpio_init(pins[i]);
@@ -233,6 +298,7 @@ static void inputs_configure(void) {
   }
   buttons = candidate = 0;
   memset(changed, 0, sizeof changed);
+  delay_rings_reset();
 }
 static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
                    void *ctx) {
@@ -351,6 +417,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
 #if !ARCDECK_PRIME_KEYS
       touch_release(&touch);
 #endif
+      delay_rings_reset();
       stop_lights();
     }
     break;
@@ -419,6 +486,49 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       restart_at = now + 150;
       return;
     }
+    break;
+  case 18:
+    if (n)
+      status = 2;
+    else {
+      out[0] = button_delay_ms;
+      out[1] = button_delay_ms >> 8;
+      out[2] = touch_delay_ms;
+      out[3] = touch_delay_ms >> 8;
+      out[4] = INPUT_DELAY_MAX_MS & 0xff;
+      out[5] = INPUT_DELAY_MAX_MS >> 8;
+      out[6] = delay_dirty ? 1 : 0;
+      len = 7;
+    }
+    break;
+  case 19:
+    if (n != 4)
+      status = 2;
+    else {
+      uint16_t bd = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+      uint16_t td = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
+#if ARCDECK_PRIME_KEYS
+      if (bd > INPUT_DELAY_MAX_MS || td != 0)
+        status = 2;
+#else
+      if (bd > INPUT_DELAY_MAX_MS || td > INPUT_DELAY_MAX_MS)
+        status = 2;
+#endif
+      else if (bd != button_delay_ms || td != touch_delay_ms) {
+        button_delay_ms = bd;
+        touch_delay_ms = td;
+        delay_dirty = true;
+        delay_rings_reset();
+      }
+    }
+    break;
+  case 20:
+    if (!maintenance)
+      status = 3;
+    else if (n)
+      status = 2;
+    else if (delay_dirty && !save_record(&persisted_config))
+      status = 5;
     break;
   default:
     status = 1;
@@ -871,14 +981,18 @@ static void leds_tick(uint32_t now) {
   bool policy_output = !maintenance && state != LIGHT_GAME;
   if (policy_output)
     lighting_effect(&light_policy, state, now, effect);
+  // Global brightness cap: UI 0..100 maps to 0..50% actual LED PWM (128/255).
+  // Maintenance LED test/identify keeps a visible 50% cap even when dimmed to 0%.
+  uint32_t global_level =
+      maintenance ? 128u : (uint32_t)light_policy.brightness * 128u / 100u;
   for (int i = 0; i < 8; i++) {
     uint32_t r = policy_output ? effect[3 * i] : rgb[3 * i],
              g = policy_output ? effect[3 * i + 1] : rgb[3 * i + 1],
              b = policy_output ? effect[3 * i + 2] : rgb[3 * i + 2];
     if (!policy_output) {
-      r = r * r / 255;
-      g = g * g / 255;
-      b = b * b / 255;
+      r = (r * r / 255) * global_level / 255;
+      g = (g * g / 255) * global_level / 255;
+      b = (b * b / 255) * global_level / 255;
     }
     led_pixels[2 * i] = led_pixels[2 * i + 1] = ((g << 16) | (r << 8) | b) << 8;
   }
@@ -924,6 +1038,7 @@ void tud_umount_cb(void) {
   io_seen = false;
   io_command_head = io_command_tail = io_reply_head = io_reply_tail = 0;
   management.used = 0;
+  delay_rings_reset();
   stop_lights();
 }
 void curva_hid_command_received(const uint8_t *p, uint16_t n) {
@@ -943,7 +1058,12 @@ uint16_t curva_hid_input_get(uint8_t *p, uint16_t n) {
   if (!maintenance)
     input_touch = &touch;
 #endif
-  io_input_report(p, maintenance ? 0 : buttons, input_touch, io_sequence);
+  io_input_report(p, maintenance ? 0 : delayed_buttons(), input_touch,
+                  io_sequence);
+#if !ARCDECK_PRIME_KEYS
+  if (input_touch && touch_delay_ms)
+    p[4] = delayed_touch_a();
+#endif
   return IO_INPUT_BYTES;
 }
 static void io_tick(uint32_t now) {
@@ -1010,7 +1130,7 @@ int main(void) {
   leds_init();
   tusb_init();
   watchdog_enable(2000, true);
-  uint32_t tick = 0, stream = 0;
+  uint32_t tick = to_ms_since_boot(get_absolute_time()), stream = 0;
 #if !ARCDECK_PRIME_KEYS
   uint32_t game_tick = 0;
 #endif
@@ -1074,7 +1194,10 @@ int main(void) {
       }
     }
     if (now != tick) {
+      uint32_t elapsed = now - tick;
       tick = now;
+      if (elapsed > 1024)
+        elapsed = 1024;
 #if !ARCDECK_PRIME_KEYS
       touch_tick(&touch, &config, now);
 #endif
@@ -1091,10 +1214,31 @@ int main(void) {
             buttons &= ~(1 << i);
         }
       }
+      uint8_t cur_btn = buttons & 0xffu;
+      uint8_t prev_btn = btn_delay_ring[delay_ring_pos];
+#if !ARCDECK_PRIME_KEYS
+      uint8_t cur_a = current_touch_a();
+      uint8_t prev_a = touch_a_delay_ring[delay_ring_pos];
+#endif
+      // Hold previous samples across any stalled milliseconds so new transitions
+      // land only in the current slot and never fire early.
+      for (uint32_t s = 1; s < elapsed; s++) {
+        delay_ring_pos = (delay_ring_pos + 1) & DELAY_RING_MASK;
+        btn_delay_ring[delay_ring_pos] = prev_btn;
+#if !ARCDECK_PRIME_KEYS
+        touch_a_delay_ring[delay_ring_pos] = prev_a;
+#endif
+      }
+      delay_ring_pos = (delay_ring_pos + 1) & DELAY_RING_MASK;
+      btn_delay_ring[delay_ring_pos] = cur_btn;
+#if !ARCDECK_PRIME_KEYS
+      touch_a_delay_ring[delay_ring_pos] = cur_a;
+#endif
+      uint16_t out_buttons = delayed_buttons();
       uint8_t keys[14] = {0};
       if (!maintenance && !game_busy(now))
         for (int i = 0; i < 14; i++)
-          if (buttons & (1 << i))
+          if (out_buttons & (1 << i))
             keys[i] = config.key[i];
       if (tud_hid_ready() && (!hid_sent || memcmp(keys, previous_keys, 14))) {
         if (tud_hid_report(0, keys, 14)) {
@@ -1108,13 +1252,14 @@ int main(void) {
 #if !ARCDECK_PRIME_KEYS
     if (now - game_tick >= 1 && !maintenance) {
       game_tick = now;
+      uint16_t out_buttons = delayed_buttons();
       if (heartbeat_seen && now - heartbeat_ms < 250) {
         uint8_t out[14] = {0xff,
                            1,
                            10,
-                           buttons & 15,
-                           buttons & 0xf0,
-                           buttons >> 8,
+                           out_buttons & 15,
+                           out_buttons & 0xf0,
+                           out_buttons >> 8,
                            0,
                            0,
                            0,
@@ -1123,11 +1268,11 @@ int main(void) {
                            0,
                            0,
                            10};
-        touch_pack5(&touch, out + 6);
+        touch_pack5_delayed(&touch, out + 6);
         send_cdc(0, out, 14);
       } else if (scan) {
         uint8_t out[9] = {0x28, 0, 0, 0, 0, 0, 0, 0, 0x29};
-        touch_pack5(&touch, out + 1);
+        touch_pack5_delayed(&touch, out + 1);
         send_cdc(0, out, 9);
       }
     }

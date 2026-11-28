@@ -387,19 +387,137 @@
     });
     return best;
   }
+  const CURVA_DEFAULT_DISPLAY_THRESHOLD = 122,
+    CURVA_PRESET_STEP = 10,
+    METRONOME_PERIOD_MS = 600,
+    METRONOME_TAPS = 10,
+    METRONOME_MAX_UI_DELAY_MS = 500;
+  function curvaPresetDisplay(baseDisplay34, level) {
+    if (!Number.isInteger(level) || level < -5 || level > 5)
+      throw Error("全局灵敏度档位应为 -5～+5 的整数");
+    return Array.from({ length: CURVA_ZONES }, (_, i) => {
+      const base =
+        Number.isInteger(baseDisplay34?.[i]) &&
+        baseDisplay34[i] >= 0 &&
+        baseDisplay34[i] <= STEPS
+          ? baseDisplay34[i]
+          : CURVA_DEFAULT_DISPLAY_THRESHOLD;
+      if (base === 0) return 0;
+      return Math.max(1, Math.min(STEPS, base - level * CURVA_PRESET_STEP));
+    });
+  }
+  function curvaPresetThresholds(baseDisplay34, level) {
+    return curvaPresetDisplay(baseDisplay34, level).map((d) =>
+      d === 0 ? 65535 : thresholdRaw(d),
+    );
+  }
+  function curvaMatchPreset(rawThresholds34, baseDisplay34) {
+    if (
+      !Array.isArray(rawThresholds34) ||
+      rawThresholds34.length !== CURVA_ZONES
+    )
+      return null;
+    const current = rawThresholds34.map((r) => thresholdDisplay(r));
+    const order = [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5];
+    for (const level of order) {
+      const expected = curvaPresetDisplay(baseDisplay34, level);
+      if (expected.every((v, i) => v === current[i])) return level;
+    }
+    return null;
+  }
+  function metronomeMedian(values) {
+    if (!Array.isArray(values) || !values.length) return 0;
+    const s = [...values].sort((a, b) => a - b);
+    const trimmed = s.length >= 5 ? s.slice(1, -1) : s;
+    const mid = Math.floor(trimmed.length / 2);
+    return trimmed.length % 2
+      ? trimmed[mid]
+      : (trimmed[mid - 1] + trimmed[mid]) / 2;
+  }
+  function metronomeBeatOffset(
+    tapTimeMs,
+    beat0Ms,
+    periodMs = METRONOME_PERIOD_MS,
+  ) {
+    const rel = tapTimeMs - beat0Ms;
+    const nearest = Math.round(rel / periodMs) * periodMs;
+    return Math.round(rel - nearest);
+  }
+  function metronomeSummarize(touchOffsets, buttonOffsets, options = {}) {
+    if (
+      !Array.isArray(touchOffsets) ||
+      !touchOffsets.length ||
+      !Array.isArray(buttonOffsets) ||
+      !buttonOffsets.length
+    )
+      throw Error("节拍采样数据不足");
+    const existingTouchDelayMs = Number.isFinite(options.existingTouchDelayMs)
+        ? options.existingTouchDelayMs
+        : 0,
+      existingButtonDelayMs = Number.isFinite(options.existingButtonDelayMs)
+        ? options.existingButtonDelayMs
+        : 0,
+      buttonCadenceBiasMs = Number.isFinite(options.buttonCadenceBiasMs)
+        ? options.buttonCadenceBiasMs
+        : 0,
+      maxDelayMs = Number.isInteger(options.maxDelayMs)
+        ? options.maxDelayMs
+        : METRONOME_MAX_UI_DELAY_MS;
+    const touchMs = Math.round(metronomeMedian(touchOffsets)),
+      buttonMs = Math.round(metronomeMedian(buttonOffsets));
+    const touchJitterMs = Math.round(
+        metronomeMedian(touchOffsets.map((v) => Math.abs(v - touchMs))),
+      ),
+      buttonJitterMs = Math.round(
+        metronomeMedian(buttonOffsets.map((v) => Math.abs(v - buttonMs))),
+      );
+    const rawTouchMs = touchMs - existingTouchDelayMs,
+      rawButtonMs = buttonMs - existingButtonDelayMs - buttonCadenceBiasMs,
+      diffMs = Math.round(rawTouchMs - rawButtonMs);
+    let faster = "aligned",
+      recommendedTouchDelayMs = 0,
+      recommendedButtonDelayMs = 0;
+    if (diffMs < -2) {
+      faster = "touch";
+      recommendedTouchDelayMs = Math.min(maxDelayMs, Math.max(0, -diffMs));
+    } else if (diffMs > 2) {
+      faster = "button";
+      recommendedButtonDelayMs = Math.min(maxDelayMs, Math.max(0, diffMs));
+    }
+    return {
+      touchMs,
+      buttonMs,
+      rawTouchMs,
+      rawButtonMs,
+      diffMs,
+      absDiffMs: Math.abs(diffMs),
+      faster,
+      recommendedTouchDelayMs,
+      recommendedButtonDelayMs,
+      touchJitterMs,
+      buttonJitterMs,
+    };
+  }
   const preferences = () => ({
     presenceMode: "auto",
     manualMask: 1023,
     lightOnConnect: true,
     lightColor: "#579bff",
-    lightBrightness: 8,
+    lightBrightness: 50,
+    lightBrightnessScale: 100,
     lightIdleMinutes: 3,
     lightIdleMode: "sleep",
     lightingConfigured: false,
   });
   function validatePreferences(p) {
     if (!p || typeof p !== "object") throw Error("设置内容无效");
+    const legacyBrightness =
+      p.lightBrightnessScale === undefined &&
+      Number.isInteger(p.lightBrightness) &&
+      p.lightBrightness >= 1 &&
+      p.lightBrightness <= 20;
     p = { ...preferences(), ...p };
+    if (legacyBrightness) p.lightBrightness = p.lightBrightness * 5;
     if (
       !p ||
       !["auto", "manual"].includes(p.presenceMode) ||
@@ -409,8 +527,9 @@
       typeof p.lightOnConnect !== "boolean" ||
       !/^#[0-9a-fA-F]{6}$/.test(p.lightColor) ||
       !Number.isInteger(p.lightBrightness) ||
-      p.lightBrightness < 1 ||
-      p.lightBrightness > 20 ||
+      p.lightBrightness < 0 ||
+      p.lightBrightness > 100 ||
+      p.lightBrightnessScale !== 100 ||
       !Number.isInteger(p.lightIdleMinutes) ||
       p.lightIdleMinutes < 1 ||
       p.lightIdleMinutes > 30 ||
@@ -429,6 +548,11 @@
     CURVA_CAL_DOMINANCE_GAP,
     CURVA_CAL_MAX_IDLE_NOISE,
     CURVA_CAL_PROFILES,
+    CURVA_DEFAULT_DISPLAY_THRESHOLD,
+    CURVA_PRESET_STEP,
+    METRONOME_PERIOD_MS,
+    METRONOME_TAPS,
+    METRONOME_MAX_UI_DELAY_MS,
     thresholdDisplay,
     thresholdRaw,
     intensity,
@@ -440,6 +564,11 @@
     curvaPressWindow,
     curvaMeasureZone,
     curvaSolveThreshold,
+    curvaPresetDisplay,
+    curvaPresetThresholds,
+    curvaMatchPreset,
+    metronomeBeatOffset,
+    metronomeSummarize,
     swapMapping,
     keyUsage,
     keyName,

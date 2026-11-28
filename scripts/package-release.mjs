@@ -49,6 +49,7 @@ const CUTE_FONTS = {
 // switcher — remove the DEV_PREVIEW block before final production release.
 const FRONTEND = [
   "index.html",
+  "icon.png",
   "style.css",
   "topology.js",
   "ui-model.js",

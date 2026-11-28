@@ -73,7 +73,7 @@ async function runSmoke(win, device, temp) {
       });
     await wait(25);
     assert.equal(
-      await js("document.getElementById('selection-label').textContent"),
+      await js("document.getElementById('stats-zone').textContent"),
       point.name,
     );
     assert.equal(
@@ -584,7 +584,6 @@ async function runSmoke(win, device, temp) {
   } finally {
     device.action = action;
   }
-  await click("calibrate");
   assert.equal(decodeSnapshot(await device.request(2)).maintenance, false);
   await nav("config");
   for (const i of [0, 1, 2]) await click("select-" + i);
@@ -596,7 +595,7 @@ async function runSmoke(win, device, temp) {
   );
   assert.equal(
     await js("document.querySelectorAll('.sensor.selected').length"),
-    1,
+    0,
   );
   await js(
     "document.getElementById('map-0').value='1';document.getElementById('map-0').dispatchEvent(new Event('change'))",
@@ -761,7 +760,6 @@ async function runSmoke(win, device, temp) {
     "—",
   );
   await nav("overview");
-  await click("clear-selection");
   assert.equal(
     await js("document.querySelectorAll('.sensor.selected').length"),
     0,

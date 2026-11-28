@@ -333,6 +333,77 @@ class Device extends EventEmitter {
         actual = decodeLighting(await this.request(11));
         return { supported: true, saved: saved && !actual.dirty, ...actual };
       }
+      case "delay-read": {
+        try {
+          const d = await this.request(18);
+          if (d.length !== 7 || d[6] > 1)
+            throw Error("设备输入延迟数据格式无效");
+          const buttonDelayMs = d.readUInt16LE(0),
+            touchDelayMs = d.readUInt16LE(2),
+            maxDelayMs = d.readUInt16LE(4),
+            dirty = !!d[6];
+          if (
+            maxDelayMs === 0 ||
+            maxDelayMs > 2000 ||
+            buttonDelayMs > maxDelayMs ||
+            touchDelayMs > maxDelayMs
+          )
+            throw Error("设备输入延迟数据超出范围");
+          return {
+            supported: true,
+            buttonDelayMs,
+            touchDelayMs,
+            maxDelayMs,
+            dirty,
+            saved: !dirty,
+          };
+        } catch (error) {
+          if (error.status === 1) return { supported: false };
+          throw error;
+        }
+      }
+      case "delay-apply": {
+        const buttonDelayMs = arg?.buttonDelayMs ?? 0;
+        const touchDelayMs =
+          this.backend !== "curva" ? 0 : (arg?.touchDelayMs ?? 0);
+        if (
+          !Number.isInteger(buttonDelayMs) ||
+          buttonDelayMs < 0 ||
+          buttonDelayMs > 1000 ||
+          !Number.isInteger(touchDelayMs) ||
+          touchDelayMs < 0 ||
+          touchDelayMs > 1000
+        )
+          throw Error("输入延迟参数无效（范围 0～1000 ms）");
+        const payload = Buffer.alloc(4);
+        payload.writeUInt16LE(buttonDelayMs, 0);
+        payload.writeUInt16LE(touchDelayMs, 2);
+        try {
+          await this.request(19, payload);
+        } catch (error) {
+          if (error.status === 1) return { supported: false };
+          throw error;
+        }
+        let actual = await this.action("delay-read");
+        if (
+          !actual.supported ||
+          actual.buttonDelayMs !== buttonDelayMs ||
+          actual.touchDelayMs !== touchDelayMs
+        )
+          throw Error("输入延迟读回不一致");
+        let saved = !actual.dirty;
+        if (!saved)
+          try {
+            await this.edit(async () => {
+              await this.request(20);
+            });
+            saved = true;
+          } catch (error) {
+            if (error.status !== 3) throw error;
+          }
+        actual = await this.action("delay-read");
+        return { ...actual, saved: saved && !actual.dirty };
+      }
       case "bootsel":
         if (this.sim) throw Error("此连接不支持固件更新");
         return this.edit(async () => {

@@ -20,9 +20,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Expected visibility per backend: [curva, prime-combo, keys-only, touch-only].
 const BACKENDS = ["curva", "prime-combo", "prime-keys-only", "prime-touch-only"];
 const MATRIX = {
-  calibrate: [1, 0, 0, 0],
+  "curva-calibrate-auto": [1, 0, 0, 0],
   "prime-optimise": [0, 1, 0, 1],
-  "prime-preset-bar": [0, 1, 0, 1],
+  "prime-preset-bar": [1, 1, 0, 1],
   topology: [1, 1, 0, 1],
   "key-matrix": [0, 0, 1, 0],
   "stats-raw": [1, 0, 0, 0],
@@ -38,6 +38,10 @@ const MATRIX = {
   "psoc-format": [1, 0, 0, 0],
   "prime-advanced-card": [0, 1, 0, 1],
   "choose-firmware": [1, 1, 1, 0],
+  "delay-card": [1, 1, 1, 1],
+  "delay-touch-input": [1, 1, 0, 1],
+  "delay-button-input": [1, 1, 1, 0],
+  "open-latency-meter": [1, 1, 0, 0],
   "light-color": [1, 1, 1, 0],
 };
 const HELPERS = `window.__e2e = {

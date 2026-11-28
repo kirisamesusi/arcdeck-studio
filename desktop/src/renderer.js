@@ -110,6 +110,32 @@ let inventory = { boards: [], primes: [] },
   refreshPromise = null;
 let lightingStatus = null,
   selectedEffect = "solid";
+let rpDelay = null,
+  primeTouchDelayMs = 0,
+  primeTouchDelaySupported = false,
+  primeTouchDelayUniform = true,
+  primeTouchDelayDirty = false,
+  delaySyncEpoch = 0;
+const meter = {
+  active: false,
+  phase: "idle",
+  muted: false,
+  rafId: 0,
+  beat0: 0,
+  phaseStartBeat: 0,
+  lastBeatIdx: -1,
+  audioCtx: null,
+  touchOffsets: [],
+  buttonOffsets: [],
+  touchIntervals: [],
+  btnIntervals: [],
+  lastTouchFrameAt: 0,
+  lastBtnFrameAt: 0,
+  prevTouchDown: false,
+  prevBtnDown: false,
+  lastTapAt: 0,
+  summary: null,
+};
 let prefs = M.preferences(),
   reportedPresence = null,
   observedPresence = 0,
@@ -219,7 +245,6 @@ function updateControls() {
   $("bind-board").disabled =
     connected || busy || !board?.path || !board.serial || board.live >= 0;
   for (const id of [
-    "calibrate",
     "curva-calibrate-auto",
     "batch-all",
     "batch-threshold",
@@ -227,10 +252,31 @@ function updateControls() {
   ])
     $(id).disabled = !rp || busy || !curva;
   $("prime-optimise").disabled = !primeReady || busy;
-  $("prime-presets").classList.toggle("is-disabled", !primeReady || busy);
+  const presetOk = presetAvailable() && !busy;
+  $("prime-presets").classList.toggle("is-disabled", !presetOk);
   document
     .querySelectorAll("#prime-presets button")
-    .forEach((b) => (b.disabled = !primeReady || busy));
+    .forEach((b) => (b.disabled = !presetOk));
+  const touchDelayReady =
+    connected &&
+    !busy &&
+    ((curva && !!rpDelay?.supported) ||
+      (touchPrime && primeReady && primeTouchDelaySupported));
+  const buttonDelayReady =
+    connected && !busy && rp && !!rpDelay?.supported;
+  $("delay-touch-input").disabled = $("delay-touch-range").disabled =
+    !touchDelayReady;
+  $("delay-button-input").disabled = $("delay-button-range").disabled =
+    !buttonDelayReady;
+  $("delay-apply").disabled =
+    $("delay-reset").disabled = !(touchDelayReady || buttonDelayReady);
+  $("open-latency-meter").disabled =
+    !connected ||
+    busy ||
+    !(
+      (curva && !!config) ||
+      (backend === "prime-combo" && rp && primeReady)
+    );
   $("prime-advanced-open").disabled = !primeLinked;
   // Flashing does not need readable touch params (e.g. a half-updated board).
   $("prime-fw-choose").disabled = !primeLinked || !primeBodyOpen || busy;
@@ -311,8 +357,8 @@ function updatePrimeStream() {
     !primeFlashing &&
     !last?.game &&
     !document.hidden &&
-    (page === "overview" || page === "config") &&
-    Date.now() - lastInteraction < PRIME_IDLE_MS &&
+    (page === "overview" || page === "config" || meter.active) &&
+    (meter.active || Date.now() - lastInteraction < PRIME_IDLE_MS) &&
     Date.now() - primeStreamFailed > PRIME_RETRY_MS;
   if (want === primeStreamWanted) return;
   primeStreamWanted = want;
@@ -445,12 +491,23 @@ function makePrimeInlineEditor(group, index, x, y) {
     }
   });
   input.addEventListener("blur", (event) => {
-    if (!connected || !primeDraft) return;
+    const clearSel = () => {
+      if (touchSelection === index) {
+        touchSelection = null;
+        refreshSelection();
+      }
+    };
+    if (!connected || !primeDraft) {
+      clearSel();
+      return;
+    }
     if (input.value === "" || !input.checkValidity()) {
       reset();
       toast("请输入 0～255 的整数", true);
+      clearSel();
       return;
     }
+    clearSel();
     if (!pendingPrime.size) return;
     if (pointerDown && (event.relatedTarget?.closest?.("button") || presetDrag))
       deferFlushAfterPointer(
@@ -602,18 +659,32 @@ function makeInlineEditor(group, index, x, y) {
     }
   });
   input.addEventListener("blur", (event) => {
-    if (!connected || !draft) return;
+    const clearSel = () => {
+      if (touchSelection === index) {
+        touchSelection = null;
+        refreshSelection();
+      }
+    };
+    if (!connected || !draft) {
+      clearSel();
+      return;
+    }
     if (input.value === "" || !input.checkValidity()) {
       pendingInline.delete(index);
       input.value = M.thresholdDisplay(draft.threshold[index]) || "";
       toast("请输入 1～999 的整数", true);
+      clearSel();
       return;
     }
+    clearSel();
     if (!pendingInline.size) return;
-    if (pointerDown && event.relatedTarget?.closest?.("button"))
-      deferFlushAfterPointer(() => {
-        if (pendingInline.size) flushInline();
-      });
+    if (pointerDown && (event.relatedTarget?.closest?.("button") || presetDrag))
+      deferFlushAfterPointer(
+        () => {
+          if (pendingInline.size) flushInline();
+        },
+        presetDrag?.pointerId ?? lastPointerId,
+      );
     else flushInline();
   });
 }
@@ -1061,7 +1132,7 @@ function cancelPresetDrag() {
   const cancelledId = presetDrag.pointerId;
   resetPresetDrag();
   suppressedPresetPointers.add(cancelledId);
-  renderPrime();
+  renderPresetBar();
 }
 function resetPresetDrag({ clearLast = false } = {}) {
   const track = $("prime-presets"),
@@ -1183,15 +1254,7 @@ function makePrimePanels() {
       suppressedPresetPointers.add(e.pointerId);
       return;
     }
-    if (
-      !e.isPrimary ||
-      e.button !== 0 ||
-      busy ||
-      !primeDraft ||
-      !connected ||
-      primeFlashing
-    )
-      return;
+    if (!e.isPrimary || e.button !== 0 || busy || !presetAvailable()) return;
     clearTimeout(suppressedPresetClickIds.get(e.pointerId));
     suppressedPresetClickIds.delete(e.pointerId);
     const { rawPos, level } = presetLevelAtClientX(e.clientX);
@@ -1208,9 +1271,7 @@ function makePrimePanels() {
     if (!presetDrag || e.pointerId !== presetDrag.pointerId) return;
     if (
       busy ||
-      !primeDraft ||
-      !connected ||
-      primeFlashing ||
+      !presetAvailable() ||
       page !== "overview" ||
       track.clientWidth <= 0
     ) {
@@ -1253,9 +1314,7 @@ function makePrimePanels() {
     const blocked =
       !commit ||
       busy ||
-      !primeDraft ||
-      !connected ||
-      primeFlashing ||
+      !presetAvailable() ||
       page !== "overview" ||
       track.clientWidth <= 0;
     if (!drag.moved) {
@@ -1264,20 +1323,21 @@ function makePrimePanels() {
     }
     suppressNextPresetClick(e.pointerId);
     if (blocked) {
-      renderPrime();
+      renderPresetBar();
       return;
     }
     const level = drag.level;
     setPresetJelly(level + 5, level, { wobble: true, visible: true });
+    const isPrime = caps.has("touch-prime");
     if (
-      !primePresetUncertain &&
-      !prime?.dirty &&
+      (isPrime
+        ? !primePresetUncertain && !prime?.dirty && !pendingPrime.size
+        : !last?.dirty && !pendingInline.size) &&
       !inlineSavePending &&
-      presetLevel(prime) === level &&
-      !pendingPrime.size &&
+      activePresetLevel() === level &&
       !inlineFlushPromise
     ) {
-      renderPrime();
+      renderPresetBar();
       return;
     }
     runAfterInline(() => applyPreset(level));
@@ -1300,7 +1360,7 @@ function makePrimePanels() {
     suppressedPresetPointers.clear();
     clearSuppressedPresetClicks();
     resetPresetDrag();
-    if (hadDrag) renderPrime();
+    if (hadDrag) renderPresetBar();
   });
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && presetDrag?.moved) cancelPresetDrag();
@@ -1365,6 +1425,7 @@ function renderThresholds() {
     if (!pendingInline.has(i) && document.activeElement !== editor)
       editor.value = d || "";
   }
+  if (caps.has("touch-curva")) renderPresetBar();
 }
 function renderFunctionKeys() {
   const mask = activeMask(),
@@ -1430,10 +1491,6 @@ function refreshSelection() {
     $("select-" + i).checked = checked;
     $("row-" + i).classList.toggle("selected", checked);
   });
-  text(
-    "selection-label",
-    touchSelection === null ? "未选择分区" : names[touchSelection],
-  );
   renderTouchStats();
   text("table-selection-count", "已选 " + selected.size + " 个分区");
   controls();
@@ -1591,6 +1648,108 @@ function presetLevel(p) {
   return null;
 }
 const levelText = (level) => (level > 0 ? "+" + level : String(level));
+function curvaBaseKey() {
+  return "arcdeck.curvaBase." + (info?.serial || "default");
+}
+function getCurvaBase() {
+  try {
+    const raw = window.localStorage?.getItem(curvaBaseKey());
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (
+        Array.isArray(arr) &&
+        arr.length === 34 &&
+        arr.every((v) => Number.isInteger(v) && v >= 0 && v <= 999)
+      )
+        return arr;
+    }
+  } catch {}
+  return Array(34).fill(M.CURVA_DEFAULT_DISPLAY_THRESHOLD);
+}
+function saveCurvaBase(rawThresholds34) {
+  if (!Array.isArray(rawThresholds34) || rawThresholds34.length !== 34) return;
+  try {
+    window.localStorage?.setItem(
+      curvaBaseKey(),
+      JSON.stringify(rawThresholds34.map((r) => M.thresholdDisplay(r))),
+    );
+  } catch {}
+}
+function presetAvailable() {
+  if (!connected) return false;
+  if (caps.has("touch-prime")) return !!primeDraft && !primeFlashing;
+  if (caps.has("touch-curva")) return !!config && !!draft;
+  return false;
+}
+function curvaEffectiveBase() {
+  const base = getCurvaBase();
+  if (!config) return base;
+  return base.map((d, i) =>
+    config.threshold[i] === 65535
+      ? 0
+      : d === 0
+        ? M.CURVA_DEFAULT_DISPLAY_THRESHOLD
+        : d,
+  );
+}
+function activePresetLevel() {
+  if (!connected) return null;
+  if (caps.has("touch-prime"))
+    return primePresetUncertain ? null : presetLevel(prime);
+  if (caps.has("touch-curva"))
+    return config
+      ? M.curvaMatchPreset(config.threshold, curvaEffectiveBase())
+      : null;
+  return null;
+}
+function renderPresetBar() {
+  const isPrime = caps.has("touch-prime"),
+    isCurva = caps.has("touch-curva"),
+    hasData = connected && (isPrime ? !!prime : isCurva ? !!config : false),
+    level = hasData ? activePresetLevel() : null;
+  document.querySelectorAll("#prime-presets button").forEach((b) => {
+    const lv = Number(b.dataset.level);
+    b.setAttribute("aria-pressed", String(level !== null && lv === level));
+    b.title = isCurva
+      ? lv === 0
+        ? "基准灵敏度（默认或最近一次自动校准）"
+        : `灵敏度 ${lv < 0 ? "+" : "−"}${Math.abs(lv) * M.CURVA_PRESET_STEP}（${lv < 0 ? "更低敏" : "更高敏"}）`
+      : lv === 0
+        ? "出厂标准灵敏度"
+        : `阈值 ${lv < 0 ? "+" : "−"}${Math.abs(lv) * 10}%（${lv < 0 ? "更低敏" : "更高敏"}）`;
+  });
+  if (!presetDrag?.moved) {
+    const targetPos = String((level ?? 0) + 5),
+      jelly = $("prime-preset-jelly"),
+      track = $("prime-presets"),
+      alreadyAt =
+        jelly?.style.getPropertyValue("--jelly-pos") === targetPos &&
+        !track?.classList.contains("is-custom");
+    const wobble =
+      jellySynced && level !== null && lastJellyLevel !== level && !alreadyAt;
+    setPresetJelly((level ?? 0) + 5, level ?? 0, {
+      wobble,
+      visible: level !== null,
+    });
+    if (hasData) {
+      jellySynced = true;
+      lastJellyLevel = level;
+    } else {
+      jellySynced = false;
+      lastJellyLevel = null;
+    }
+    text(
+      "prime-preset-status",
+      !hasData
+        ? "全局灵敏度当前：—"
+        : isPrime && primePresetUncertain
+          ? "全局灵敏度当前：状态待同步"
+          : level === null
+            ? "全局灵敏度当前：自定义"
+            : "全局灵敏度当前：" + (level === 0 ? "标准档" : levelText(level)),
+    );
+  }
+}
 function renderPrime() {
   const d = primeDraft,
     touch = caps.has("touch-prime");
@@ -1608,46 +1767,7 @@ function renderPrime() {
       editor.value = d ? d.thresholds[i] : "";
     if (touch) text("sensor-value-" + i, d ? String(d.thresholds[i]) : "—");
   }
-  const level = primePresetUncertain ? null : presetLevel(prime);
-  document
-    .querySelectorAll("#prime-presets button")
-    .forEach((b) =>
-      b.setAttribute(
-        "aria-pressed",
-        String(level !== null && Number(b.dataset.level) === level),
-      ),
-    );
-  if (!presetDrag?.moved) {
-    const targetPos = String((level ?? 0) + 5),
-      jelly = $("prime-preset-jelly"),
-      track = $("prime-presets"),
-      alreadyAt =
-        jelly?.style.getPropertyValue("--jelly-pos") === targetPos &&
-        !track?.classList.contains("is-custom");
-    const wobble =
-      jellySynced && level !== null && lastJellyLevel !== level && !alreadyAt;
-    setPresetJelly((level ?? 0) + 5, level ?? 0, {
-      wobble,
-      visible: level !== null,
-    });
-    if (prime) {
-      jellySynced = true;
-      lastJellyLevel = level;
-    } else {
-      jellySynced = false;
-      lastJellyLevel = null;
-    }
-    text(
-      "prime-preset-status",
-      !prime
-        ? "当前：—"
-        : primePresetUncertain
-          ? "当前：状态待同步"
-          : level === null
-            ? "当前：自定义"
-            : "当前：" + (level === 0 ? "标准档" : levelText(level)),
-    );
-  }
+  renderPresetBar();
   if (touch)
     text(
       "config-status",
@@ -1674,9 +1794,47 @@ function editPrimeCell(i, field, input) {
   } else primeDraft[field][i] = v;
   renderPrime();
 }
-// Overview -5..+5 bar: thresholds = round(base × (1 + factor)) with the
-// factory gate/gain table, written with 0x43/0x48 then saved with 0x44.
+// Overview -5..+5 global sensitivity bar for both Curva and PRIME.
 async function applyPreset(level) {
+  if (caps.has("touch-curva")) {
+    if (!connected || !config || !draft) throw Error("请先连接 Curva 手台");
+    const hasOtherDirty =
+      otherRamDirty || (!inlineSavePending && (last === null || !!last.dirty));
+    let save = true;
+    if (hasOtherDirty) {
+      save = window.confirm(
+        "参数与映射中有尚未保存的试用修改，是否一并保存到设备 Flash？取消则仅将本次灵敏度档位应用到 RAM。",
+      );
+    }
+    const epoch = editEpoch;
+    const next = structuredClone(config);
+    next.threshold = M.curvaPresetThresholds(curvaEffectiveBase(), level);
+    const actual = await api.call("action", "apply", next);
+    if (epoch !== editEpoch) return;
+    config = structuredClone(actual);
+    draft.threshold = [...actual.threshold];
+    if (save) {
+      try {
+        await api.call("action", "save");
+      } catch (e) {
+        if (epoch === editEpoch) inlineSavePending = true;
+        renderThresholds();
+        throw Error("灵敏度档位已生效，但写入 Flash 失败：" + e.message);
+      }
+      if (epoch !== editEpoch) return;
+      otherRamDirty = false;
+      inlineSavePending = false;
+    } else {
+      otherRamDirty = true;
+    }
+    renderThresholds();
+    toast(
+      save
+        ? `已应用全局灵敏度 ${level === 0 ? "标准档" : levelText(level)} 并保存生效`
+        : `已将全局灵敏度 ${level === 0 ? "标准档" : levelText(level)} 应用到 RAM`,
+    );
+    return;
+  }
   if (!primeDraft) throw Error("请先连接 PRIME 触摸板");
   const gates = factoryGates(prime.fw);
   const custom =
@@ -1773,6 +1931,10 @@ function onPrimeLevels(frame) {
   primeLevels = frame;
   primeReceived = Date.now();
   renderPrimeLevels();
+  if (meter.active && prime) {
+    const aDown = !!frame.active?.slice(0, 8).some(Boolean);
+    onMeterTouchFrame(aDown, performance.now());
+  }
   if (!wasFresh) renderDeck();
 }
 function renderPrimeLevels() {
@@ -2542,6 +2704,8 @@ async function applyOptimiser() {
         otherRamDirty = false;
         inlineSavePending = false;
       }
+      saveCurvaBase(actual.threshold);
+      renderPresetBar();
       run.applying = false;
       setOptApplyLocked(false);
       if (optimiser === run && !run.cancelled) stopOptimiser({ force: true });
@@ -3100,6 +3264,13 @@ function onConnection(s) {
   primeStreamFailed = 0;
   touchFrame = null;
   if (optimiser) stopOptimiser({ force: true });
+  stopLatencyMeter(true);
+  rpDelay = null;
+  primeTouchDelayMs = 0;
+  primeTouchDelaySupported = false;
+  primeTouchDelayUniform = true;
+  primeTouchDelayDirty = false;
+  delaySyncEpoch++;
   for (let i = 0; i < 34; i++)
     $("strength-" + i).max = caps.has("touch-prime") ? 255 : 999;
   closePrimeAdvanced();
@@ -3166,12 +3337,15 @@ function onConnection(s) {
     renderUpdateTarget();
     renderPrime();
     if (caps.has("touch-prime")) loadPrime().catch((e) => toast(e.message, true));
+    loadDelays().catch(() => {});
   } else {
     text("device-detail", "连接设备。");
     text("current-version", "未连接");
     text("footer-message", "等待连接");
     renderUpdateTarget();
     renderPrime();
+    setDelayInputs(0, 0);
+    renderDelayStatus();
     clearLive();
     text("diagnostics", "设备已断开");
   }
@@ -3180,6 +3354,7 @@ function onConnection(s) {
   refreshSelection();
   renderPresence();
   renderLightingNote();
+  renderDelayStatus();
   renderDeck();
   controls();
   if (page === "advanced") draw();
@@ -3369,6 +3544,14 @@ function snapshot(s) {
   last = s;
   render(s);
   renderDeck();
+  if (meter.active) {
+    const nowMs = performance.now();
+    if (caps.has("touch-curva") && Array.isArray(s.active)) {
+      const aDown = s.active.slice(0, 8).some(Boolean);
+      onMeterTouchFrame(aDown, nowMs);
+    }
+    onMeterButtonFrame(!!(s.buttons & 0xff), nowMs);
+  }
   if (curvaFrameWaiter) {
     const w = curvaFrameWaiter;
     curvaFrameWaiter = null;
@@ -3431,6 +3614,7 @@ function collectPreferences() {
     lightOnConnect: $("light-on-connect").checked,
     lightColor: $("light-color").value,
     lightBrightness: Number($("light-brightness").value),
+    lightBrightnessScale: 100,
     lightIdleMinutes: Number($("light-timeout").value),
     lightIdleMode: $("light-keep-on").checked ? selectedEffect : "sleep",
     lightingConfigured: prefs.lightingConfigured,
@@ -4070,10 +4254,6 @@ $("com-confirm-cancel").addEventListener("click", () =>
 $("com-confirm-apply").addEventListener("click", () =>
   $("com-confirm").close("apply"),
 );
-bind("calibrate", async () => {
-  await api.call("action", "calibrate");
-  toast("全局基线已重新采集，请保持面板无接触。");
-});
 bind("apply-psoc-baud", async () => {
   const value = await api.call(
     "action",
@@ -4082,11 +4262,6 @@ bind("apply-psoc-baud", async () => {
   );
   $("psoc-baud").value = value.baud;
   toast("触摸接收速率已应用并保存，请检查采集状态。");
-});
-$("clear-selection").addEventListener("click", () => {
-  document.activeElement?.blur();
-  touchSelection = null;
-  refreshSelection();
 });
 $("table-clear").addEventListener("click", () => {
   selected.clear();
@@ -4222,18 +4397,53 @@ window.addEventListener(
       return;
     }
     // `listening` is the key index 0..13 (8 main keys, then 6 function keys).
-    const index = listening;
+    const index = listening,
+      fromOverview = page === "overview" && index >= 8;
     listening = null;
     run(async () => {
+      const epoch = editEpoch;
       const next = structuredClone(config);
       next.key[index] = usage;
+      let save = false;
+      if (fromOverview) {
+        const hasOtherDirty =
+          otherRamDirty ||
+          (!inlineSavePending && (last === null || !!last.dirty));
+        save =
+          !hasOtherDirty ||
+          window.confirm(
+            "参数与映射中有尚未保存的试用修改，是否一并保存到设备 Flash？取消则仅将本次功能键绑定应用到 RAM。",
+          );
+      }
       const actual = await api.call("action", "apply", next);
+      if (epoch !== editEpoch) return;
       config = structuredClone(actual);
-      otherRamDirty = true;
       draft.key[index] = actual.key[index];
+      if (save) {
+        try {
+          await api.call("action", "save");
+        } catch (e) {
+          if (epoch === editEpoch) inlineSavePending = true;
+          renderFunctionKeys();
+          throw Error(
+            keyLabel(index) +
+              " 已绑定 " +
+              M.keyName(usage) +
+              "，但写入 Flash 失败：" +
+              e.message,
+          );
+        }
+        if (epoch !== editEpoch) return;
+        otherRamDirty = false;
+        inlineSavePending = false;
+      } else {
+        otherRamDirty = true;
+      }
       renderFunctionKeys();
       toast(
-        keyLabel(index) + " 已绑定 " + M.keyName(usage) + "；保存后断电保留。",
+        save
+          ? keyLabel(index) + " 已绑定 " + M.keyName(usage) + " 并保存生效"
+          : keyLabel(index) + " 已绑定 " + M.keyName(usage) + "；保存后断电保留。",
       );
     });
   },
@@ -4453,6 +4663,531 @@ $("prime-flash-cancel").addEventListener("click", () =>
 $("prime-flash-go").addEventListener("click", () =>
   $("prime-flash-confirm").close("go"),
 );
+// ---- Cute Candy Dark Mode Toggle ----
+function applyTheme(theme) {
+  const dark = theme === "dark";
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  const btn = $("theme-toggle");
+  if (btn) {
+    btn.setAttribute("aria-pressed", String(dark));
+    const label = dark ? "切换浅色模式" : "切换暗黑模式";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  }
+  try {
+    window.localStorage?.setItem("arcdeck.theme", dark ? "dark" : "light");
+  } catch {}
+}
+(function initTheme() {
+  let saved = "light";
+  try {
+    if (window.localStorage?.getItem("arcdeck.theme") === "dark") saved = "dark";
+  } catch {}
+  applyTheme(saved);
+})();
+$("theme-toggle").addEventListener("click", () => {
+  applyTheme(
+    document.documentElement.dataset.theme === "dark" ? "light" : "dark",
+  );
+});
+
+// ---- Hardware Input Delay & Metronome Latency Self-Test ----
+function clampDelayUi(v) {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(M.METRONOME_MAX_UI_DELAY_MS, n));
+}
+function setDelayInputs(touchMs, buttonMs) {
+  const t = clampDelayUi(touchMs),
+    b = clampDelayUi(buttonMs);
+  $("delay-touch-input").value = String(t);
+  $("delay-touch-range").value = String(t);
+  $("delay-button-input").value = String(b);
+  $("delay-button-range").value = String(b);
+}
+function renderDelayStatus() {
+  const curva = caps.has("touch-curva"),
+    touchPrime = caps.has("touch-prime"),
+    rp = caps.has("rp2040");
+  if (!connected) {
+    text("delay-support", "未连接");
+    text("delay-note", "连接设备后读取硬件延迟设置。");
+    return;
+  }
+  const hasTouchDelay = curva
+      ? !!rpDelay?.supported
+      : touchPrime
+        ? primeTouchDelaySupported
+        : false,
+    hasBtnDelay = rp ? !!rpDelay?.supported : false;
+  if (!hasTouchDelay && !hasBtnDelay) {
+    text("delay-support", "升级固件");
+    text(
+      "delay-note",
+      !rp && touchPrime
+        ? "当前 PRIME 触摸板固件版本过低，请先在“固件与更新”升级至 4.28 或更新固件以启用 A 区延迟。"
+        : "当前固件暂不支持硬件输入延迟；请先在“固件与更新”升级新版固件。",
+    );
+    return;
+  }
+  if (rp && !rpDelay?.supported && touchPrime && primeTouchDelaySupported) {
+    text("delay-support", "部分支持");
+    text(
+      "delay-note",
+      "PRIME 内屏 A 区延迟可用；主按键延迟需更新 Prime Keys 固件后启用。",
+    );
+    return;
+  }
+  text("delay-support", "设备已支持");
+  if (rpDelay?.saved === false) {
+    text(
+      "delay-note",
+      "输入延迟已应用到 RAM，退出游戏并松开按键后再次点击保存即可断电保留。",
+    );
+    return;
+  }
+  const parts = [];
+  if (hasTouchDelay)
+    parts.push(
+      curva
+        ? `A 区触摸 ${rpDelay.touchDelayMs} ms`
+        : primeTouchDelayUniform
+          ? `A 区触摸 ${primeTouchDelayMs} ms`
+          : "A 区触摸 自定义（可在高级设置分区分设）",
+    );
+  if (hasBtnDelay) parts.push(`主按键 ${rpDelay.buttonDelayMs} ms`);
+  text(
+    "delay-note",
+    `当前硬件延迟：${parts.join(" · ")}（COM 与 IO 模式均全局生效，断电保留）。`,
+  );
+}
+async function loadDelays() {
+  const epoch = delaySyncEpoch;
+  if (!connected) return;
+  let touchMs = 0,
+    btnMs = 0;
+  if (caps.has("rp2040")) {
+    try {
+      const res = await api.call("action", "delay-read");
+      if (epoch !== delaySyncEpoch || !connected) return;
+      rpDelay = res;
+      if (res?.supported) {
+        btnMs = res.buttonDelayMs || 0;
+        if (caps.has("touch-curva")) touchMs = res.touchDelayMs || 0;
+      }
+    } catch {
+      if (epoch !== delaySyncEpoch) return;
+      rpDelay = { supported: false };
+    }
+  }
+  if (caps.has("touch-prime")) {
+    try {
+      const adv = await api.call("prime-advanced-read");
+      if (epoch !== delaySyncEpoch || !connected) return;
+      const fw = prime?.fw || adv?.fw;
+      primeTouchDelaySupported = !!P.features(fw).aDelay;
+      const vals = (adv?.aDelay || []).filter(
+        (v) => Number.isInteger(v) && v >= 0,
+      );
+      primeTouchDelayUniform =
+        vals.length > 0 &&
+        vals.every((v) => v === vals[0]) &&
+        vals[0] <= M.METRONOME_MAX_UI_DELAY_MS;
+      primeTouchDelayDirty = false;
+      primeTouchDelayMs = vals.length ? vals[0] : 0;
+      touchMs = clampDelayUi(primeTouchDelayMs);
+    } catch {
+      if (epoch !== delaySyncEpoch) return;
+      primeTouchDelaySupported = false;
+      primeTouchDelayUniform = true;
+      primeTouchDelayDirty = false;
+      primeTouchDelayMs = 0;
+    }
+  }
+  if (epoch !== delaySyncEpoch || !connected) return;
+  setDelayInputs(touchMs, btnMs);
+  renderDelayStatus();
+  controls();
+}
+async function applyHardwareDelay(
+  touchMs,
+  buttonMs,
+  { touchChanged = true, buttonChanged = true } = {},
+) {
+  if (!connected) throw Error("请先连接设备");
+  const t = clampDelayUi(touchMs),
+    b = clampDelayUi(buttonMs);
+  const curva = caps.has("touch-curva"),
+    touchPrime = caps.has("touch-prime"),
+    rp = caps.has("rp2040");
+  const writeTouchPrime = touchPrime && (touchChanged || !rp);
+  if (rp && buttonChanged && b > 0 && !rpDelay?.supported)
+    throw Error("当前 RP2040 固件暂不支持主按键延迟，请先更新固件");
+  if (curva && t > 0 && !rpDelay?.supported)
+    throw Error("当前 Curva 固件暂不支持硬件触摸延迟，请先更新固件");
+  if (writeTouchPrime && t > 0 && !primeTouchDelaySupported)
+    throw Error("当前 PRIME 触摸板固件暂不支持 A 区延迟，请先更新 PRIME 固件");
+  let anySaved = false;
+  if (rp && rpDelay?.supported && (buttonChanged || curva)) {
+    const res = await api.call("action", "delay-apply", {
+      buttonDelayMs: b,
+      touchDelayMs: curva ? t : 0,
+    });
+    rpDelay = res;
+    anySaved = true;
+  }
+  let primeSaved = true;
+  if (writeTouchPrime && primeTouchDelaySupported) {
+    const hasPrimeDirty =
+      otherRamDirty ||
+      primePresetUncertain ||
+      !!prime?.dirty ||
+      !!pendingPrime.size ||
+      !!primeChanges().length;
+    primeSaved =
+      !hasPrimeDirty ||
+      window.confirm(
+        "参数与映射或高级设置中有尚未保存的 PRIME 试用修改，是否一并保存到触摸板 Flash？取消则仅将 A 区延迟应用到 RAM。",
+      );
+    const arr = Array(8).fill(t);
+    await api.call("prime-advanced-apply", { key: "aDelay", value: arr });
+    if (primeSaved) {
+      await api.call("prime-save");
+      otherRamDirty = false;
+      inlineSavePending = false;
+      if (prime) prime.dirty = false;
+      if (primeDraft) primeDraft.dirty = false;
+    } else {
+      otherRamDirty = true;
+      if (prime) prime.dirty = true;
+    }
+    primeTouchDelayMs = t;
+    primeTouchDelayUniform = true;
+    primeTouchDelayDirty = false;
+    for (let i = 0; i < 8; i++) {
+      const el = $("prime-ad-" + i);
+      if (el) el.value = String(t);
+    }
+    renderPrime();
+    anySaved = true;
+  }
+  if (!anySaved) throw Error("当前设备固件暂不支持硬件输入延迟");
+  setDelayInputs(
+    curva ? rpDelay.touchDelayMs : clampDelayUi(primeTouchDelayMs),
+    rp && rpDelay?.supported ? rpDelay.buttonDelayMs : 0,
+  );
+  renderDelayStatus();
+  controls();
+  toast(
+    rpDelay?.saved === false
+      ? "延迟已应用到 RAM（游戏活动中暂缓写 Flash）"
+      : !primeSaved
+        ? "A 区延迟已应用到 RAM（保留其他 PRIME 未保存试用状态）"
+        : "输入延迟已应用并保存到设备",
+  );
+}
+for (const [rangeId, inputId, isTouch] of [
+  ["delay-touch-range", "delay-touch-input", true],
+  ["delay-button-range", "delay-button-input", false],
+]) {
+  $(rangeId).addEventListener("input", () => {
+    $(inputId).value = $(rangeId).value;
+    if (isTouch) primeTouchDelayDirty = true;
+  });
+  $(inputId).addEventListener("input", () => {
+    if ($(inputId).value === "") return;
+    const v = clampDelayUi($(inputId).value);
+    $(rangeId).value = String(v);
+    if (isTouch) primeTouchDelayDirty = true;
+  });
+  $(inputId).addEventListener("blur", () => {
+    const v = clampDelayUi($(inputId).value);
+    $(inputId).value = String(v);
+    $(rangeId).value = String(v);
+  });
+}
+bind("delay-apply", () =>
+  applyHardwareDelay(
+    Number($("delay-touch-input").value),
+    Number($("delay-button-input").value),
+    { touchChanged: primeTouchDelayDirty || !caps.has("rp2040"), buttonChanged: true },
+  ),
+);
+bind("delay-reset", () =>
+  applyHardwareDelay(0, 0, { touchChanged: true, buttonChanged: true }),
+);
+
+function playMeterTick(accent = false) {
+  if (meter.muted) return;
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!meter.audioCtx) meter.audioCtx = new Ctx();
+    const ctx = meter.audioCtx;
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    const now = ctx.currentTime,
+      osc = ctx.createOscillator(),
+      gain = ctx.createGain();
+    osc.type = accent ? "triangle" : "sine";
+    osc.frequency.setValueAtTime(accent ? 1046.5 : 783.99, now);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(accent ? 0.16 : 0.11, now + 0.004);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.045);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.05);
+  } catch {}
+}
+function meterFlash(cls) {
+  const stage = $("meter-stage");
+  if (!stage) return;
+  stage.classList.remove("is-beat", "is-hit");
+  void stage.offsetWidth;
+  stage.classList.add(cls);
+  setTimeout(() => stage.classList.remove(cls), 140);
+}
+function stopLatencyMeter(closeDialog = false) {
+  if (meter.rafId) {
+    cancelAnimationFrame(meter.rafId);
+    meter.rafId = 0;
+  }
+  const wasActive = meter.active;
+  meter.active = false;
+  meter.phase = "idle";
+  meter.lastBeatIdx = -1;
+  $("meter-stage")?.classList.remove("is-beat", "is-hit");
+  $("meter-ring-pulse")?.style.setProperty("--meter-scale", "1");
+  $("meter-ring-pulse")?.style.setProperty("--meter-alpha", "0.25");
+  if (closeDialog && $("latency-meter")?.open) $("latency-meter").close();
+  if (wasActive) updatePrimeStream();
+}
+function resetMeterUi() {
+  meter.summary = null;
+  meter.touchOffsets = [];
+  meter.buttonOffsets = [];
+  meter.touchIntervals = [];
+  meter.btnIntervals = [];
+  meter.lastTouchFrameAt = 0;
+  meter.lastBtnFrameAt = 0;
+  meter.prevTouchDown = false;
+  meter.prevBtnDown = false;
+  meter.lastTapAt = 0;
+  text("meter-phase-pill", "准备");
+  text("meter-core", "♪");
+  text("meter-prompt", "点“开始自测”进入 3 秒倒计时");
+  text("meter-count", `0 / ${M.METRONOME_TAPS}`);
+  $("meter-progress").max = M.METRONOME_TAPS;
+  $("meter-progress").value = 0;
+  text("meter-tap-badge", "等待开始");
+  $("meter-results").hidden = true;
+  $("meter-apply").hidden = true;
+  text("meter-start", "开始自测");
+}
+function openLatencyMeter() {
+  if (!connected) return;
+  stopLatencyMeter(false);
+  resetMeterUi();
+  $("latency-meter").showModal();
+}
+function finishLatencyMeter() {
+  if (meter.rafId) {
+    cancelAnimationFrame(meter.rafId);
+    meter.rafId = 0;
+  }
+  meter.active = false;
+  meter.phase = "done";
+  updatePrimeStream();
+  const medPeriod = (arr) => {
+    if (!arr.length) return 0;
+    const s = [...arr].sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  };
+  // On PRIME combo, touch and buttons arrive on separate streams with different
+  // polling intervals; subtract the measured half-period cadence bias.
+  const buttonCadenceBiasMs =
+    backend === "prime-combo" &&
+    meter.touchIntervals.length >= 5 &&
+    meter.btnIntervals.length >= 5
+      ? (medPeriod(meter.btnIntervals) - medPeriod(meter.touchIntervals)) / 2
+      : 0;
+  const s = M.metronomeSummarize(meter.touchOffsets, meter.buttonOffsets, {
+    maxDelayMs: M.METRONOME_MAX_UI_DELAY_MS,
+    buttonCadenceBiasMs,
+  });
+  meter.summary = s;
+  const fmtSigned = (v) => (v > 0 ? "+" + v : String(v)) + " ms";
+  text("meter-phase-pill", "已完成");
+  text("meter-core", "✓");
+  text("meter-prompt", "自测完成！可一键套用推荐延迟，或关闭后按手感微调");
+  text("meter-tap-badge", `稳定性：触摸 ±${s.touchJitterMs} ms · 按键 ±${s.buttonJitterMs} ms`);
+  text("meter-res-touch", fmtSigned(s.touchMs));
+  text("meter-res-button", fmtSigned(s.buttonMs));
+  text(
+    "meter-res-diff",
+    s.faster === "touch"
+      ? `内屏偏快 ${s.absDiffMs} ms`
+      : s.faster === "button"
+        ? `按键偏快 ${s.absDiffMs} ms`
+        : "内外屏基本一致",
+  );
+  text(
+    "meter-res-rec",
+    s.faster === "aligned"
+      ? "推荐设置：内外屏响应已基本一致，保持 A 区触摸 0 ms · 主按键 0 ms 即可。"
+      : `推荐设置：A 区触摸延迟 ${s.recommendedTouchDelayMs} ms · 主按键延迟 ${s.recommendedButtonDelayMs} ms`,
+  );
+  $("meter-results").hidden = false;
+  $("meter-apply").hidden = false;
+  text("meter-start", "重新测试");
+}
+function onMeterTouchFrame(aDown, nowMs) {
+  if (!meter.active) return;
+  if (meter.lastTouchFrameAt > 0) {
+    const dt = nowMs - meter.lastTouchFrameAt;
+    if (dt >= 2 && dt <= 100 && meter.touchIntervals.length < 200)
+      meter.touchIntervals.push(dt);
+  }
+  meter.lastTouchFrameAt = nowMs;
+  const rising = aDown && !meter.prevTouchDown;
+  meter.prevTouchDown = aDown;
+  if (meter.phase !== "touch" || !rising) return;
+  if (nowMs - meter.lastTapAt < 220) return;
+  meter.lastTapAt = nowMs;
+  const off = M.metronomeBeatOffset(nowMs, meter.beat0, M.METRONOME_PERIOD_MS);
+  meter.touchOffsets.push(off);
+  const n = meter.touchOffsets.length;
+  meterFlash("is-hit");
+  text("meter-count", `${n} / ${M.METRONOME_TAPS}`);
+  $("meter-progress").value = n;
+  text(
+    "meter-tap-badge",
+    `A 区第 ${n} 次：${off > 0 ? "+" : ""}${off} ms`,
+  );
+  if (n >= M.METRONOME_TAPS) {
+    meter.phase = "gap";
+    meter.phaseStartBeat = Math.floor(
+      (nowMs - meter.beat0) / M.METRONOME_PERIOD_MS,
+    );
+    text("meter-phase-pill", "切换中");
+    text("meter-core", "键");
+    text("meter-prompt", "内屏完成！准备敲击任意外屏主按键（1～8）…");
+    text("meter-count", `0 / ${M.METRONOME_TAPS}`);
+    $("meter-progress").value = 0;
+  }
+}
+function onMeterButtonFrame(btnDown, nowMs) {
+  if (!meter.active) return;
+  if (meter.lastBtnFrameAt > 0) {
+    const dt = nowMs - meter.lastBtnFrameAt;
+    if (dt >= 2 && dt <= 100 && meter.btnIntervals.length < 200)
+      meter.btnIntervals.push(dt);
+  }
+  meter.lastBtnFrameAt = nowMs;
+  const rising = btnDown && !meter.prevBtnDown;
+  meter.prevBtnDown = btnDown;
+  if (meter.phase !== "button" || !rising) return;
+  if (nowMs - meter.lastTapAt < 220) return;
+  meter.lastTapAt = nowMs;
+  const off = M.metronomeBeatOffset(nowMs, meter.beat0, M.METRONOME_PERIOD_MS);
+  meter.buttonOffsets.push(off);
+  const n = meter.buttonOffsets.length;
+  meterFlash("is-hit");
+  text("meter-count", `${n} / ${M.METRONOME_TAPS}`);
+  $("meter-progress").value = n;
+  text(
+    "meter-tap-badge",
+    `按键第 ${n} 次：${off > 0 ? "+" : ""}${off} ms`,
+  );
+  if (n >= M.METRONOME_TAPS) finishLatencyMeter();
+}
+function meterTickLoop() {
+  if (!meter.active) return;
+  const now = performance.now(),
+    period = M.METRONOME_PERIOD_MS,
+    elapsed = now - meter.beat0,
+    beatIdx = Math.floor(elapsed / period),
+    frac = ((elapsed % period) + period) % period / period;
+  // Shrink outer candy ring cleanly toward the target circle on every beat.
+  const scale = 1.65 - 0.65 * frac,
+    alpha = 0.25 + 0.75 * frac;
+  $("meter-ring-pulse").style.setProperty("--meter-scale", scale.toFixed(3));
+  $("meter-ring-pulse").style.setProperty("--meter-alpha", alpha.toFixed(3));
+  if (beatIdx !== meter.lastBeatIdx) {
+    meter.lastBeatIdx = beatIdx;
+    if (meter.phase === "countdown") {
+      const rem = 3 - beatIdx;
+      if (rem > 0) {
+        playMeterTick(true);
+        meterFlash("is-beat");
+        text("meter-phase-pill", `倒计时 ${rem}`);
+        text("meter-core", String(rem));
+        text("meter-prompt", `听节拍准备… ${rem} 秒后开始敲击任意内屏 A 区`);
+      } else {
+        meter.phase = "touch";
+        meter.lastTapAt = 0;
+        playMeterTick(true);
+        meterFlash("is-beat");
+        text("meter-phase-pill", "第 1/2 轮 · A 区");
+        text("meter-core", "A");
+        text("meter-prompt", "跟着节拍敲击任意 1 个内屏 A 区（A1～A8）共 10 次");
+        text("meter-tap-badge", "请跟随节拍敲击 A 区…");
+      }
+    } else if (meter.phase === "gap") {
+      const passed = beatIdx - meter.phaseStartBeat;
+      if (passed < 3) {
+        playMeterTick(true);
+        meterFlash("is-beat");
+        text("meter-core", String(3 - passed));
+      } else {
+        meter.phase = "button";
+        meter.lastTapAt = 0;
+        playMeterTick(true);
+        meterFlash("is-beat");
+        text("meter-phase-pill", "第 2/2 轮 · 主按键");
+        text("meter-core", "键");
+        text("meter-prompt", "跟着节拍敲击任意 1 个外屏主按键（1～8）共 10 次");
+        text("meter-tap-badge", "请跟随节拍敲击主按键…");
+      }
+    } else {
+      playMeterTick(beatIdx % 4 === 0);
+      meterFlash("is-beat");
+    }
+  }
+  meter.rafId = requestAnimationFrame(meterTickLoop);
+}
+function startLatencyMeter() {
+  if (!connected) return;
+  stopLatencyMeter(false);
+  resetMeterUi();
+  meter.active = true;
+  meter.phase = "countdown";
+  meter.beat0 = performance.now() + 120;
+  meter.lastBeatIdx = -1;
+  text("meter-start", "重新开始");
+  text("meter-phase-pill", "倒计时 3");
+  text("meter-core", "3");
+  text("meter-prompt", "听节拍准备… 3 秒后开始敲击任意内屏 A 区");
+  text("meter-tap-badge", "先感受节拍速度，倒计时结束再敲击");
+  updatePrimeStream();
+  meter.rafId = requestAnimationFrame(meterTickLoop);
+}
+$("open-latency-meter").addEventListener("click", openLatencyMeter);
+$("meter-start").addEventListener("click", startLatencyMeter);
+$("meter-close").addEventListener("click", () => stopLatencyMeter(true));
+$("latency-meter").addEventListener("close", () => stopLatencyMeter(false));
+$("meter-mute").addEventListener("click", () => {
+  meter.muted = !meter.muted;
+  $("meter-mute").setAttribute("aria-pressed", String(!meter.muted));
+  text("meter-mute", meter.muted ? "提示音：关" : "提示音：开");
+});
+bind("meter-apply", async () => {
+  if (!meter.summary) return;
+  const { recommendedTouchDelayMs, recommendedButtonDelayMs } = meter.summary;
+  await applyHardwareDelay(recommendedTouchDelayMs, recommendedButtonDelayMs);
+  stopLatencyMeter(true);
+});
+
 // ---- multi-controller guidance ----
 bind("open-role-wizard", async () => openRoleWizard());
 $("role-wizard-close").addEventListener("click", () =>

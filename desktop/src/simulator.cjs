@@ -117,7 +117,7 @@ class Simulator {
           break;
         case 11:
           result = Buffer.concat([
-            this.lightPolicy || Buffer.from([1, 1, 0, 8, 3, 0x57, 0x9b, 0xff]),
+            this.lightPolicy || Buffer.from([1, 1, 0, 50, 3, 0x57, 0x9b, 0xff]),
             Buffer.from([0, +!!this.lightDirty]),
           ]);
           break;
@@ -151,6 +151,43 @@ class Simulator {
         case 16:
           if (!this.maintenance) status = 3;
           else this.savedPsocBaud = this.psocBaud;
+          break;
+        case 18:
+          if (data.length) status = 2;
+          else {
+            result = Buffer.alloc(7);
+            result.writeUInt16LE(this.delayButtonMs || 0, 0);
+            result.writeUInt16LE(this.delayTouchMs || 0, 2);
+            result.writeUInt16LE(1000, 4);
+            result[6] = +!!this.delayDirty;
+          }
+          break;
+        case 19:
+          if (data.length !== 4) status = 2;
+          else {
+            const bd = data.readUInt16LE(0),
+              td = data.readUInt16LE(2);
+            if (bd > 1000 || td > 1000) status = 2;
+            else if (
+              bd !== (this.delayButtonMs || 0) ||
+              td !== (this.delayTouchMs || 0)
+            ) {
+              this.delayButtonMs = bd;
+              this.delayTouchMs = td;
+              this.delayDirty = true;
+            }
+          }
+          break;
+        case 20:
+          if (!this.maintenance) status = 3;
+          else if (data.length) status = 2;
+          else {
+            this.delayDirty = false;
+            this.savedDelay = {
+              buttonDelayMs: this.delayButtonMs || 0,
+              touchDelayMs: this.delayTouchMs || 0,
+            };
+          }
           break;
         default:
           status = 1;

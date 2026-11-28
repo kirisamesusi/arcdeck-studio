@@ -92,6 +92,7 @@
     const hidLog = [];
     let current = null,
       config = defaults(),
+      delayState = { buttonDelayMs: 0, touchDelayMs: 0 },
       pressed = null,
       curvaCal = false,
       tapUntil = 0,
@@ -262,9 +263,39 @@
           if (backend !== "curva") throw Error("设备不支持此触摸速率");
           return { supported: true, baud: arg };
         case "lighting-read":
-          return { supported: true, saved: true, lightColor: "#579bff" };
+          return { supported: true, saved: true, lightColor: "#579bff", lightBrightness: 50 };
         case "lighting-apply":
           return { supported: true, saved: true, ...arg };
+        case "delay-read":
+          return {
+            supported: true,
+            saved: true,
+            dirty: false,
+            maxDelayMs: 1000,
+            buttonDelayMs: delayState.buttonDelayMs,
+            touchDelayMs: backend === "curva" ? delayState.touchDelayMs : 0,
+          };
+        case "delay-apply": {
+          const buttonDelayMs = arg?.buttonDelayMs ?? 0;
+          const touchDelayMs = backend === "curva" ? (arg?.touchDelayMs ?? 0) : 0;
+          if (
+            !Number.isInteger(buttonDelayMs) ||
+            buttonDelayMs < 0 ||
+            buttonDelayMs > 1000 ||
+            !Number.isInteger(touchDelayMs) ||
+            touchDelayMs < 0 ||
+            touchDelayMs > 1000
+          )
+            throw Error("输入延迟参数无效（范围 0～1000 ms）");
+          delayState = { buttonDelayMs, touchDelayMs };
+          return {
+            supported: true,
+            saved: true,
+            dirty: false,
+            maxDelayMs: 1000,
+            ...delayState,
+          };
+        }
         case "maintenance":
         case "lights":
           return true;

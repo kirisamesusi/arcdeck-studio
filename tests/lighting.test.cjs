@@ -13,7 +13,17 @@ test("lighting preferences migrate and every effect round-trips without changing
   const old = preferences();
   delete old.lightIdleMode;
   delete old.lightingConfigured;
-  assert.equal(validatePreferences(old).lightIdleMode, "sleep");
+  delete old.lightBrightnessScale;
+  old.lightBrightness = 8;
+  const migrated = validatePreferences(old);
+  assert.equal(migrated.lightIdleMode, "sleep");
+  assert.equal(migrated.lightBrightness, 40);
+  assert.equal(migrated.lightBrightnessScale, 100);
+  // Explicit 0..100 scale values <= 20 are NOT multiplied again.
+  assert.equal(
+    validatePreferences({ ...preferences(), lightBrightness: 8 }).lightBrightness,
+    8,
+  );
   for (const mode of ["sleep", "solid", "breathe", "gradient"]) {
     const p = { ...preferences(), lightIdleMode: mode, lightColor: "#abcdef" };
     const encoded = encodeLighting(p);
@@ -25,8 +35,18 @@ test("lighting preferences migrate and every effect round-trips without changing
     assert.equal(decoded.dirty, true);
     assert.equal(decoded.state, 3);
   }
+  for (const b of [0, 50, 100]) {
+    const encoded = encodeLighting({ ...preferences(), lightBrightness: b });
+    const decoded = decodeLighting(
+      Buffer.concat([encoded, Buffer.from([1, 0])]),
+    );
+    assert.equal(decoded.lightBrightness, b);
+  }
   assert.throws(() =>
-    encodeLighting({ ...preferences(), lightBrightness: 21 }),
+    encodeLighting({ ...preferences(), lightBrightness: 101 }),
+  );
+  assert.throws(() =>
+    encodeLighting({ ...preferences(), lightBrightness: -1 }),
   );
   assert.throws(() => decodeLighting(Buffer.alloc(10)));
 });
@@ -75,6 +95,42 @@ test("busy games defer only the flash save, and an identical retry still persist
     assert.equal(result.saved, true);
     assert.equal(result.dirty, false);
     assert.deepEqual(device.transport.savedLightPolicy, encodeLighting(p));
+  } finally {
+    await device.disconnect();
+  }
+});
+test("hardware input delay round-trips, persists separately from touch config, and defers flash save while busy", async () => {
+  const device = new Device();
+  try {
+    await device.connect("SIMULATOR");
+    const init = await device.action("delay-read");
+    assert.equal(init.supported, true);
+    assert.equal(init.buttonDelayMs, 0);
+    assert.equal(init.touchDelayMs, 0);
+    assert.equal(init.maxDelayMs, 1000);
+    device.transport.refuseMaintenance = true;
+    const pending = await device.action("delay-apply", {
+      buttonDelayMs: 35,
+      touchDelayMs: 18,
+    });
+    assert.equal(pending.saved, false);
+    assert.equal(pending.dirty, true);
+    assert.equal(pending.buttonDelayMs, 35);
+    assert.equal(pending.touchDelayMs, 18);
+    device.transport.refuseMaintenance = false;
+    const saved = await device.action("delay-apply", {
+      buttonDelayMs: 35,
+      touchDelayMs: 18,
+    });
+    assert.equal(saved.saved, true);
+    assert.equal(saved.dirty, false);
+    assert.deepEqual(device.transport.savedDelay, {
+      buttonDelayMs: 35,
+      touchDelayMs: 18,
+    });
+    await assert.rejects(() =>
+      device.action("delay-apply", { buttonDelayMs: 1001, touchDelayMs: 0 }),
+    );
   } finally {
     await device.disconnect();
   }

@@ -129,6 +129,7 @@
       gateMax: gateMax(fwVersion),
       zoneFilter: versionAtLeast(fwVersion, 4, 20),
       accLut: versionAtLeast(fwVersion, 4, 28),
+      aDelay: versionAtLeast(fwVersion, 4, 28),
     };
   }
   // ZoneOptimiser._shaped, verbatim:

@@ -8,12 +8,33 @@
       content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <title>ArcDeck Studio</title>
+    <link rel="icon" type="image/png" href="icon.png" />
     <link rel="stylesheet" href="style.css" />
   </head>
   <body data-page="overview" data-backend="none">
     <header class="app-header">
       <div class="brand">
-        <span class="brandmark">A</span>
+        <button
+          id="theme-toggle"
+          type="button"
+          class="brandmark theme-toggle"
+          title="切换暗黑模式"
+          aria-label="切换暗黑模式"
+          aria-pressed="false"
+        >
+          <svg class="lamp-icon lamp-light" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M9 18h6m-4.5 3h3M8.2 14.2a5.8 5.8 0 1 1 7.6 0c-.8.7-1.1 1.4-1.2 2.3H9.4c-.1-.9-.4-1.6-1.2-2.3Z"
+            />
+            <path
+              d="M12 2.2v1.6M4.4 5.4l1.1 1.1M19.6 5.4l-1.1 1.1M2.4 11.5h1.6M20 11.5h1.6"
+            />
+          </svg>
+          <svg class="lamp-icon lamp-dark" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M19.2 14.6A7.4 7.4 0 0 1 9.4 4.8a7.4 7.4 0 1 0 9.8 9.8Z" />
+            <path d="M17.5 5.2v3.2M15.9 6.8h3.2" />
+          </svg>
+        </button>
         <div>ArcDeck Studio<span>触摸与按键控制台</span></div>
       </div>
       <nav aria-label="主导航">
@@ -47,7 +68,7 @@
           </button>
         </div>
         <!-- DEV_PREVIEW_END -->
-        <span class="tag">ALPHA 12</span>
+        <span class="tag">ALPHA 1</span>
       </div>
       <div class="connection-panel">
         <span id="connection">未连接</span>
@@ -147,46 +168,38 @@
                   Level）。回车或取消焦点后自动保存生效；死区与增益在“参数与映射”。
                 </p>
               </div>
-              <div class="row selection-actions">
-                <span id="selection-label">未选择分区</span
-                ><button id="clear-selection">取消选择</button
-                ><button
-                  id="calibrate"
-                  class="edit"
-                  data-cap="touch-curva idle"
-                  disabled
-                >
-                  全局触摸校准</button
-                ><button
-                  id="curva-calibrate-auto"
-                  class="primary"
-                  data-cap="touch-curva idle"
-                  disabled
-                >
-                  一键自动校准 (Curva)</button
-                ><button
-                  id="prime-optimise"
-                  class="primary"
-                  data-cap="touch-prime"
-                  disabled
-                >
-                  一键自动优化 (PRIME)
-                </button>
-              </div>
             </div>
-            <div
-              id="prime-preset-bar"
-              class="preset-bar"
-              data-cap="touch-prime"
-              role="group"
-              aria-label="PRIME 全局灵敏度档位"
-            >
-              <span class="preset-end">低</span>
-              <div id="prime-presets" class="preset-steps"></div>
-              <span class="preset-end">高</span>
-              <span id="prime-preset-status" class="preset-status"
-                >当前：—</span
+            <div class="touch-action-row">
+              <div
+                id="prime-preset-bar"
+                class="preset-bar"
+                data-cap="touch idle"
+                role="group"
+                aria-label="全局灵敏度档位"
               >
+                <span class="preset-end">低</span>
+                <div id="prime-presets" class="preset-steps"></div>
+                <span class="preset-end">高</span>
+                <span id="prime-preset-status" class="preset-status"
+                  >全局灵敏度当前：—</span
+                >
+              </div>
+              <button
+                id="curva-calibrate-auto"
+                class="primary touch-auto-btn"
+                data-cap="touch-curva idle"
+                disabled
+              >
+                一键自动校准 (Curva)
+              </button>
+              <button
+                id="prime-optimise"
+                class="primary touch-auto-btn"
+                data-cap="touch-prime"
+                disabled
+              >
+                一键自动优化 (PRIME)
+              </button>
             </div>
             <div class="touch-stage">
               <svg
@@ -553,6 +566,119 @@
           </details>
         </article>
 
+        <article
+          id="delay-card"
+          class="card settings-card delay-card"
+          data-cap="touch keys idle"
+        >
+          <div class="card-heading">
+            <div class="settings-title">
+              <span class="settings-icon delay-icon" aria-hidden="true"
+                ><svg viewBox="0 0 24 24">
+                  <circle cx="12" cy="13" r="8" />
+                  <path d="M12 9v4l2.6 2.2M9 2h6m-3 0v3" /></svg
+              ></span>
+              <div>
+                <h2>输入延迟与节拍自测</h2>
+                <p>
+                  硬件级毫秒延迟（全局生效，兼容 COM 与 IO 模式）；可配合节拍器自测内外屏差值。
+                </p>
+              </div>
+            </div>
+            <span id="delay-support" class="pill">未连接</span>
+          </div>
+          <div class="delay-layout">
+            <section
+              class="setting-panel delay-touch-panel"
+              data-cap="touch idle"
+              aria-labelledby="delay-touch-title"
+            >
+              <div class="delay-panel-head">
+                <h3 id="delay-touch-title" class="setting-panel-title">
+                  <span class="setting-dot"></span>A 区触摸延迟
+                </h3>
+                <label class="delay-num-box">
+                  <input
+                    id="delay-touch-input"
+                    type="number"
+                    min="0"
+                    max="500"
+                    step="1"
+                    value="0"
+                    aria-label="A 区触摸延迟毫秒"
+                    disabled
+                  /><span>ms</span>
+                </label>
+              </div>
+              <input
+                id="delay-touch-range"
+                type="range"
+                min="0"
+                max="500"
+                step="1"
+                value="0"
+                aria-label="A 区触摸延迟滑块"
+                disabled
+              />
+              <small class="hint">
+                作用于外圈 A1～A8 内屏触摸（0～500 ms）；适合调节内屏偏快或屏幕显示延迟。
+              </small>
+            </section>
+            <section
+              class="setting-panel delay-btn-panel"
+              data-cap="keys idle"
+              aria-labelledby="delay-button-title"
+            >
+              <div class="delay-panel-head">
+                <h3 id="delay-button-title" class="setting-panel-title">
+                  <span class="setting-dot"></span>主按键延迟
+                </h3>
+                <label class="delay-num-box">
+                  <input
+                    id="delay-button-input"
+                    type="number"
+                    min="0"
+                    max="500"
+                    step="1"
+                    value="0"
+                    aria-label="主按键延迟毫秒"
+                    disabled
+                  /><span>ms</span>
+                </label>
+              </div>
+              <input
+                id="delay-button-range"
+                type="range"
+                min="0"
+                max="500"
+                step="1"
+                value="0"
+                aria-label="主按键延迟滑块"
+                disabled
+              />
+              <small class="hint">
+                作用于 1～8 号外屏主按键（0～500 ms，不影响功能键 1～6）。
+              </small>
+            </section>
+          </div>
+          <div class="row delay-actions">
+            <button id="delay-apply" class="primary" disabled>
+              应用并保存延迟
+            </button>
+            <button id="delay-reset" disabled>归零</button>
+            <button
+              id="open-latency-meter"
+              data-cap="touch idle !no-keys"
+              disabled
+            >
+              节拍器延迟自测
+            </button>
+          </div>
+          <p id="delay-note" class="hint" role="status" aria-live="polite">
+            连接设备后读取硬件延迟设置。
+          </p>
+        </article>
+
         <article class="card settings-card" data-cap="no-keys">
           <h2>灯光</h2>
           <p class="hint">
@@ -571,7 +697,10 @@
               ></span>
               <div>
                 <h2>灯光</h2>
-                <p>游戏灯控优先；检测与待机共用颜色和亮度。</p>
+                <p>
+                  全局亮度控制游戏灯控与待机/检测灯（0%～100% 对应实际 0%～50%
+                  亮度，0% 为熄灯）。
+                </p>
               </div>
             </div>
             <span id="lighting-support" class="pill">未连接</span>
@@ -582,7 +711,7 @@
               aria-labelledby="light-common-title"
             >
               <h3 id="light-common-title" class="setting-panel-title">
-                <span class="setting-dot"></span>颜色与亮度
+                <span class="setting-dot"></span>颜色与全局亮度
               </h3>
               <div class="setting-field">
                 <label for="open-color">检测与待机颜色</label
@@ -604,18 +733,19 @@
               </div>
               <div class="setting-field brightness-field">
                 <div class="field-label">
-                  <label for="light-brightness">亮度</label
+                  <label for="light-brightness">全局亮度</label
                   ><output id="brightness-value" for="light-brightness"
-                    >8%</output
+                    >50%</output
                   >
                 </div>
                 <input
                   id="light-brightness"
                   type="range"
-                  min="1"
-                  max="20"
-                  value="8"
+                  min="0"
+                  max="100"
+                  value="50"
                 />
+                <small class="hint">0% 熄灯 · 100% 对应硬件 50% 上限</small>
               </div>
               <label class="setting-check detection-check"
                 ><input id="light-on-connect" type="checkbox" checked /><span
@@ -1075,11 +1205,84 @@
         </article>
       </section>
       <footer>
-        ArcDeck Studio <span>0.1.0-alpha.12</span
+        ArcDeck Studio <span>0.1.0-alpha.1</span
         ><span id="footer-message">等待连接</span>
       </footer>
     </main>
     <div id="toast" role="status" hidden></div>
+    <dialog
+      id="latency-meter"
+      class="studio-dialog latency-dialog"
+      aria-labelledby="meter-title"
+    >
+      <div class="card-heading">
+        <div>
+          <span class="page-badge">节拍器自测</span>
+          <h2 id="meter-title">内外屏输入延迟自测</h2>
+        </div>
+        <span id="meter-phase-pill" class="pill">准备</span>
+      </div>
+      <p id="meter-desc">
+        只需敲击任意 1 个内屏 A 区（A1～A8）10 次与任意 1 个外屏主按键（1～8）10
+        次。跟着节拍圆环与提示音同步轻拍，完成后自动给出内外屏差值与推荐延迟。
+      </p>
+      <div class="meter-toolbar">
+        <span id="meter-step-text" class="meter-step-text"
+          >第 1 轮：内屏 A 区 × 10 → 第 2 轮：外屏主按键 × 10</span
+        >
+        <button
+          id="meter-mute"
+          type="button"
+          class="meter-mute-btn"
+          aria-pressed="true"
+        >
+          提示音：开
+        </button>
+      </div>
+      <div id="meter-stage" class="meter-stage">
+        <div class="meter-ring-wrap" aria-hidden="true">
+          <span class="meter-ring-target"></span>
+          <span id="meter-ring-pulse" class="meter-ring-pulse"></span>
+          <span id="meter-core" class="meter-core">♪</span>
+        </div>
+        <div class="meter-readout">
+          <div class="meter-readout-head">
+            <strong id="meter-prompt">点“开始自测”进入 3 秒倒计时</strong>
+            <span id="meter-count" class="meter-count">0 / 10</span>
+          </div>
+          <progress id="meter-progress" max="10" value="0"></progress>
+          <span
+            id="meter-tap-badge"
+            class="meter-tap-badge"
+            role="status"
+            aria-live="polite"
+            >等待开始</span
+          >
+        </div>
+      </div>
+      <div id="meter-results" class="meter-results" hidden>
+        <div class="meter-result-grid">
+          <div class="meter-stat">
+            <span>内屏 A 区中位偏移</span>
+            <strong id="meter-res-touch">—</strong>
+          </div>
+          <div class="meter-stat">
+            <span>外屏按键中位偏移</span>
+            <strong id="meter-res-button">—</strong>
+          </div>
+          <div class="meter-stat accent">
+            <span>实测内外屏差值</span>
+            <strong id="meter-res-diff">—</strong>
+          </div>
+        </div>
+        <p id="meter-res-rec" class="meter-rec"></p>
+      </div>
+      <div class="dialog-actions">
+        <button id="meter-close">关闭</button
+        ><button id="meter-start" class="primary">开始自测</button
+        ><button id="meter-apply" class="primary" hidden>一键套用并保存</button>
+      </div>
+    </dialog>
     <dialog
       id="prime-optimiser"
       class="studio-dialog optimiser-dialog"

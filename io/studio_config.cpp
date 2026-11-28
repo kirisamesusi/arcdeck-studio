@@ -156,11 +156,18 @@ Json decode_snapshot(std::span<const uint8_t> bytes) {
 
 Json preferences(const Json &value) {
   Json result = Object{{"presenceMode", "auto"}, {"manualMask", 1023}, {"lightOnConnect", true},
-    {"lightColor", "#579bff"}, {"lightBrightness", 8}, {"lightIdleMinutes", 3},
-    {"lightIdleMode", "sleep"}, {"lightingConfigured", false}};
+    {"lightColor", "#579bff"}, {"lightBrightness", 50}, {"lightBrightnessScale", 100},
+    {"lightIdleMinutes", 3}, {"lightIdleMode", "sleep"}, {"lightingConfigured", false}};
   if (value.null()) return result;
+  const bool legacy_brightness =
+      value.get("lightBrightnessScale").null() && !value.get("lightBrightness").null();
   for (const auto &[key, item] : value.object())
     if (result.object().contains(key)) result[key] = item;
+  if (legacy_brightness) {
+    const auto raw = result.get("lightBrightness").integer(0, 100);
+    if (raw >= 1 && raw <= 20) result["lightBrightness"] = raw * 5;
+  }
+  result.get("lightBrightnessScale").integer(100, 100);
   const auto mode = result.get("presenceMode").string();
   if (mode != "auto" && mode != "manual") throw std::runtime_error("按键显示设置无效");
   result.get("manualMask").integer(0, 16383);
@@ -177,7 +184,7 @@ Bytes encode_lighting(const Json &prefs) {
       rgb.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos)
     throw std::runtime_error("灯光模式或颜色无效");
   Bytes bytes{1, uint8_t(prefs.get("lightOnConnect").boolean()), uint8_t(it - modes.begin()),
-    uint8_t(prefs.get("lightBrightness").integer(1, 20)), uint8_t(prefs.get("lightIdleMinutes").integer(1, 30))};
+    uint8_t(prefs.get("lightBrightness").integer(0, 100)), uint8_t(prefs.get("lightIdleMinutes").integer(1, 30))};
   for (size_t i = 1; i < 7; i += 2) {
     unsigned byte{};
     std::from_chars(rgb.data() + i, rgb.data() + i + 2, byte, 16);
@@ -188,7 +195,7 @@ Bytes encode_lighting(const Json &prefs) {
 
 Json decode_lighting(std::span<const uint8_t> data) {
   if (data.size() != 10 || data[0] != 1 || data[1] > 1 || data[2] > 3 ||
-      data[3] < 1 || data[3] > 20 || data[4] < 1 || data[4] > 30 ||
+      data[3] > 100 || data[4] < 1 || data[4] > 30 ||
       data[8] > 3 || data[9] > 1)
     throw std::runtime_error("设备灯光策略格式无效");
   return Object{{"supported", true}, {"lightOnConnect", bool(data[1])}, {"lightIdleMode", modes[data[2]]},
