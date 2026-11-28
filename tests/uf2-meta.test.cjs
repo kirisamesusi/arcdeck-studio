@@ -245,7 +245,11 @@ const dump = (meta, at = 512, size = 4096) => uf2(firmware(meta, at, size));
 const blank = () => uf2(Buffer.alloc(4096, 0xff));
 // In-memory BOOTSEL drive (no temp directory): files by base name; reads of
 // CURRENT.UF2 return at most 4 KiB and fail with EIO from byte `failAt` on.
-function bootselDrive(files, failAt = Infinity) {
+// Calling `swap(nextFiles)` simulates unplugging one board and plugging another
+// into the same drive letter / USB port (dismounting prior open handles).
+function bootselDrive(initialFiles, failAt = Infinity) {
+  let files = initialFiles,
+    mountId = 1;
   const writes = [];
   const get = (p) => {
     const value = files[path.basename(p)];
@@ -254,12 +258,28 @@ function bootselDrive(files, failAt = Infinity) {
   };
   return {
     writes,
+    swap(nextFiles) {
+      files = nextFiles;
+      mountId += 1;
+    },
     readFile: async (p) => String(get(p)),
+    stat: async (p) => {
+      get(p);
+      return { dev: mountId, ino: 1 };
+    },
     async open(p) {
+      const name = path.basename(p);
       const data = Buffer.from(get(p));
+      const openedMount = mountId;
       return {
+        async stat() {
+          if (openedMount !== mountId) throw Object.assign(Error("EIO"), { code: "EIO" });
+          return { dev: openedMount, ino: 1 };
+        },
         async read(buffer, offset, length, position) {
-          if (position >= failAt) throw Object.assign(Error("EIO"), { code: "EIO" });
+          if (openedMount !== mountId) throw Object.assign(Error("EIO"), { code: "EIO" });
+          if (name === "CURRENT.UF2" && position >= failAt)
+            throw Object.assign(Error("EIO"), { code: "EIO" });
           const n = Math.max(0, Math.min(length, 4096, data.length - position));
           data.copy(buffer, offset, position, position + n);
           return { bytesRead: n, buffer };
@@ -289,7 +309,7 @@ function install(
     askModel: async () => (asked.push(true), model),
     confirm: async (x) => {
       confirmed.push(x);
-      if (onConfirm) await onConfirm(files);
+      if (onConfirm) await onConfirm(files, drive);
       return confirm;
     },
     verifyDrive,
@@ -365,7 +385,20 @@ test("compatibility host: other hardware's board, bad drive or failed read → z
   );
   await assert.rejects(romWrongModel.run, /UF2 与所选板卡不符/);
   assert.deepEqual([romWrongModel.drive.writes, romWrongModel.confirmed], [[], []]);
-  // Swapping the drive during the confirmation dialog produces zero writes.
+  // Swapping the drive during the confirmation dialog produces zero writes,
+  // even when another board mounts on the exact same drive letter with identical INFO_UF2.TXT.
+  const sameLetterSwap = install(
+    { "INFO_UF2.TXT": INFO, "INDEX.HTM": INDEX_HTM },
+    {
+      targetKind: 1,
+      recorded: 1,
+      onConfirm: (_f, drive) => {
+        drive.swap({ "INFO_UF2.TXT": INFO, "INDEX.HTM": INDEX_HTM });
+      },
+    },
+  );
+  await assert.rejects(sameLetterSwap.run, /BOOTSEL 启动盘已变化/);
+  assert.deepEqual(sameLetterSwap.drive.writes, []);
   const swapped = install(
     { "INFO_UF2.TXT": INFO, "INDEX.HTM": INDEX_HTM },
     {
@@ -384,6 +417,17 @@ test("compatibility host: other hardware's board, bad drive or failed read → z
   );
   await assert.rejects(locationChanged.run, /BOOTSEL 启动盘已变化/);
   assert.deepEqual(locationChanged.drive.writes, []);
+  // Malformed tail after a valid meta or erased boot2 must still reject (no early return).
+  const badTail = Buffer.concat([dump(CURVA), Buffer.alloc(512, 0xaa)]);
+  assert.throws(() => installedTargetKind(badTail), /格式无效/);
+  const badTailInstall = install(
+    { "INFO_UF2.TXT": INFO, "CURRENT.UF2": badTail },
+    { targetKind: 1, recorded: 1 },
+  );
+  await assert.rejects(badTailInstall.run, /格式无效/);
+  assert.deepEqual(badTailInstall.drive.writes, []);
+  const badBlankTail = Buffer.concat([blank(), Buffer.alloc(512, 0xaa)]);
+  assert.throws(() => installedTargetKind(badBlankTail), /格式无效/);
   // Without the I/O error the same dump is identified and blocked.
   const whole = install({ "INFO_UF2.TXT": INFO, "CURRENT.UF2": far }, { targetKind: 1, model: 1 });
   await assert.rejects(whole.run, /已阻止跨硬件刷写/);

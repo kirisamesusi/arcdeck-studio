@@ -233,6 +233,8 @@ unsigned installed_target_kind(const Path &drive) {
   Bytes flash;
   std::array<uint8_t, 512> raw{};
   size_t next = 0;
+  bool boot2_erased = false;
+  unsigned found_kind = 0;
   while (flash.size() < installed_scan) {
     // ReadFile reports I/O errors and returns 0 bytes only at end of file, so
     // a failed or short read never passes for a complete scan without meta.
@@ -252,18 +254,24 @@ unsigned installed_target_kind(const Path &drive) {
       throw std::runtime_error("CURRENT.UF2 格式无效，不能确认板卡现有固件");
     flash.insert(flash.end(), block.begin() + 32, block.begin() + 32 + 256);
     // RP2040 always boots through the 256-byte boot2 stage at the start of
-    // flash; when it is erased nothing on the board can run: it is blank.
+    // flash; keep validating all remaining blocks before returning.
     if (flash.size() == 256 && std::all_of(flash.begin(), flash.end(), [](uint8_t v) { return v == 0xff; }))
-      return 0;
+      boot2_erased = true;
     for (; next + 64 <= flash.size(); next += 4) {
       if (!std::equal(meta_magic.begin(), meta_magic.end(), flash.data() + next)) continue;
       // A damaged header proves nothing about the hardware; keep looking.
-      try { return decode_meta(std::span(flash).subspan(next, 64)).kind; }
-      catch (const std::runtime_error &) {}
+      try {
+        const auto kind = decode_meta(std::span(flash).subspan(next, 64)).kind;
+        if (found_kind && found_kind != kind)
+          throw std::runtime_error("CURRENT.UF2 含冲突的固件自识别信息，不能确认板卡现有固件");
+        found_kind = kind;
+      } catch (const std::runtime_error &e) {
+        if (std::string_view(e.what()).find("冲突") != std::string_view::npos) throw;
+      }
     }
   }
   if (flash.empty()) throw std::runtime_error("CURRENT.UF2 为空，不能确认板卡现有固件");
-  return 0;
+  return boot2_erased ? 0 : found_kind;
 }
 
 FlashGate bootsel_gate(unsigned target, unsigned recorded, unsigned installed) {

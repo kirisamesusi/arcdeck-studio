@@ -203,8 +203,15 @@
       const actual = await api.call("action", "apply", { ...config, role });
       if (actual?.role !== role) throw Error("角色写入读回不一致");
       await api.call("action", "save");
-      if (api.capabilities?.roleRestart)
-        restarted = (await api.call("action", "restart")) === true;
+      if (api.capabilities?.roleRestart) {
+        try {
+          restarted = (await api.call("action", "restart")) === true;
+        } catch {
+          // RP2040 may reboot and drop CDC before sending the restart ack;
+          // save already succeeded, so still wait for re-enumeration & migrate.
+          restarted = false;
+        }
+      }
     } finally {
       await api.call("disconnect").catch(() => {});
     }

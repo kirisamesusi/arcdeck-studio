@@ -138,10 +138,12 @@ function fakeApi(list, options = {}) {
             return { ...config };
           }
           if (args[0] === "save") {
-            if (!options.roleRestart && !options.neverReappears) current.role = config.role;
+            if ((!options.roleRestart || options.restartThrows) && !options.neverReappears)
+              current.role = config.role;
             return true;
           }
           if (args[0] === "restart" && options.roleRestart) {
+            if (options.restartThrows) throw Error("USB CDC disconnected during reboot");
             if (!options.neverReappears) current.role = config.role;
             return true;
           }
@@ -253,6 +255,16 @@ test("one-click 2P: closing the wizard during re-enumeration still migrates p1.i
       }
     },
   });
+  assert.equal(result.board.role, 2);
+  assert.equal(result.migrated, true);
+  assert.deepEqual(api.calls.at(-1), ["migrate-binding", { serial: b.serial, from: 1, to: 2 }]);
+});
+
+test("one-click 2P: restart throwing after save still waits and migrates p1.ini → p2.ini", async () => {
+  const a = board(1),
+    b = board(2, { declaresPrime: true });
+  const api = fakeApi([a, b], { roleRestart: true, restartThrows: true });
+  const result = await Deck.switchRole(api, b, 2, { timers: fast });
   assert.equal(result.board.role, 2);
   assert.equal(result.migrated, true);
   assert.deepEqual(api.calls.at(-1), ["migrate-binding", { serial: b.serial, from: 1, to: 2 }]);

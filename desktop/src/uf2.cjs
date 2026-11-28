@@ -203,6 +203,8 @@ function installedTargetKind(bytes) {
   if (b.length % 512) throw Error("CURRENT.UF2 读取不完整，不能确认板卡现有固件");
   const flash = Buffer.alloc(b.length / 2);
   let next = 0;
+  let boot2Erased = false;
+  let foundKind = 0;
   for (let i = 0; i < b.length / 512; i++) {
     const p = b.subarray(i * 512, (i + 1) * 512);
     if (
@@ -215,18 +217,26 @@ function installedTargetKind(bytes) {
       throw Error("CURRENT.UF2 格式无效，不能确认板卡现有固件");
     p.copy(flash, i * 256, 32, 32 + 256);
     const covered = (i + 1) * 256;
-    // RP2040 always boots through the 256-byte boot2 stage: erased = blank.
-    if (i === 0 && flash.subarray(0, 256).every((v) => v === 0xff)) return 0;
+    // RP2040 always boots through the 256-byte boot2 stage; keep validating all
+    // remaining blocks before returning so malformed tails never slip through.
+    if (i === 0 && flash.subarray(0, 256).every((v) => v === 0xff)) boot2Erased = true;
     for (; next + META_SIZE <= covered; next += 4) {
       if (!flash.subarray(next, next + MAGIC.length).equals(MAGIC)) continue;
       // A damaged header proves nothing about the hardware; keep looking.
       const meta = decodeMeta(flash.subarray(next, next + META_SIZE));
+      if (!meta) continue;
+      let checked;
       try {
-        if (meta) return checkMeta(meta).targetKind;
-      } catch {}
+        checked = checkMeta(meta);
+      } catch {
+        continue;
+      }
+      if (foundKind && foundKind !== checked.targetKind)
+        throw Error("CURRENT.UF2 含冲突的固件自识别信息，不能确认板卡现有固件");
+      foundKind = checked.targetKind;
     }
   }
-  return 0;
+  return boot2Erased ? 0 : foundKind;
 }
 // Reads the start of CURRENT.UF2 with exact end-of-file detection, so an I/O
 // error is reported as such instead of looking like a short file.
@@ -264,6 +274,17 @@ const BOARD_NAMES = Object.freeze({ 1: "Curva 主控", 2: "Prime Zero Keys" });
 //   confirm({gate, installed}): Promise<boolean> final confirmation
 //   verifyDrive?(): Promise<boolean> optional post-confirm drive identity check
 // Resolves true once ARCDECK.UF2 was written, false when the user cancelled.
+async function readHandleText(handle, maxBytes = 2048) {
+  const buffer = Buffer.alloc(maxBytes + 1);
+  let length = 0;
+  while (length < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+    if (!bytesRead) break;
+    length += bytesRead;
+  }
+  if (length > maxBytes) throw Error("INFO_UF2.TXT 长度异常");
+  return buffer.subarray(0, length).toString("utf8");
+}
 async function installToBootsel({
   fs: fsp,
   root,
@@ -277,41 +298,69 @@ async function installToBootsel({
   if (!KIND_NAMES[targetKind]) throw Error("请先选择并校验 UF2 固件");
   const infoPath = path.join(root, "INFO_UF2.TXT");
   const currentPath = path.join(root, "CURRENT.UF2");
-  const info = await fsp.readFile(infoPath, "utf8").catch(() => "");
-  if (!validateBootInfo(info)) throw Error("该目录不是 RP2040 ROM BOOTSEL 启动盘");
-  const probeInstalled = async () => {
-    try {
-      const current = await readInstalled(fsp, currentPath);
-      return installedTargetKind(current);
-    } catch (error) {
-      if (error?.code === "ENOENT") return 0;
-      throw error?.code ? Error(UNREADABLE) : error;
+  // Keep an open read handle to INFO_UF2.TXT across confirmation: hot-swapping
+  // another board onto the same drive letter / USB port dismounts the volume
+  // and invalidates this handle even when INFO_UF2.TXT contents are identical.
+  let infoHandle = null;
+  try {
+    infoHandle = await fsp.open(infoPath, "r");
+  } catch {
+    throw Error("该目录不是 RP2040 ROM BOOTSEL 启动盘");
+  }
+  try {
+    const info = await readHandleText(infoHandle).catch(() => "");
+    if (!validateBootInfo(info)) throw Error("该目录不是 RP2040 ROM BOOTSEL 启动盘");
+    const beforeStat = infoHandle.stat ? await infoHandle.stat().catch(() => null) : null;
+    const probeInstalled = async () => {
+      try {
+        const current = await readInstalled(fsp, currentPath);
+        return installedTargetKind(current);
+      } catch (error) {
+        if (error?.code === "ENOENT") return 0;
+        throw error?.code ? Error(UNREADABLE) : error;
+      }
+    };
+    const installed = await probeInstalled();
+    const gate = bootselGate(targetKind, recorded, installed);
+    if (gate === "block") {
+      const owner = installed && installed !== targetKind ? installed : recorded;
+      throw Error(`这块板属于${BOARD_NAMES[owner]}，与所选 UF2 不符，已阻止跨硬件刷写`);
     }
-  };
-  const installed = await probeInstalled();
-  const gate = bootselGate(targetKind, recorded, installed);
-  if (gate === "block") {
-    const owner = installed && installed !== targetKind ? installed : recorded;
-    throw Error(`这块板属于${BOARD_NAMES[owner]}，与所选 UF2 不符，已阻止跨硬件刷写`);
+    if (gate === "ask") {
+      const model = await askModel();
+      if (!model) return false;
+      if (model !== targetKind) throw Error("UF2 与所选板卡不符，已阻止刷写");
+    }
+    if (!(await confirm({ gate, installed }))) return false;
+    // Re-verify the pinned handle + volume identity right before writing so
+    // swapping drives (even to the same drive letter/port) writes zero bytes.
+    const infoFromHandle = await readHandleText(infoHandle).catch(() => "");
+    const infoByPath = await fsp.readFile(infoPath, "utf8").catch(() => "");
+    const afterStat = beforeStat && fsp.stat ? await fsp.stat(infoPath).catch(() => null) : null;
+    const statChanged =
+      beforeStat &&
+      (!afterStat || afterStat.dev !== beforeStat.dev || afterStat.ino !== beforeStat.ino);
+    if (
+      !validateBootInfo(infoFromHandle) ||
+      infoFromHandle !== info ||
+      !validateBootInfo(infoByPath) ||
+      infoByPath !== info ||
+      statChanged ||
+      (verifyDrive && !(await verifyDrive()))
+    )
+      throw Error("BOOTSEL 启动盘已变化");
+    const installedAfter = await probeInstalled();
+    if (bootselGate(targetKind, recorded, installedAfter) === "block") {
+      const owner = installedAfter && installedAfter !== targetKind ? installedAfter : recorded;
+      throw Error(`这块板属于${BOARD_NAMES[owner]}，与所选 UF2 不符，已阻止跨硬件刷写`);
+    }
+    await infoHandle.close();
+    infoHandle = null;
+    await fsp.writeFile(path.join(root, "ARCDECK.UF2"), bytes);
+    return true;
+  } finally {
+    if (infoHandle) await infoHandle.close().catch(() => {});
   }
-  if (gate === "ask") {
-    const model = await askModel();
-    if (!model) return false;
-    if (model !== targetKind) throw Error("UF2 与所选板卡不符，已阻止刷写");
-  }
-  if (!(await confirm({ gate, installed }))) return false;
-  // Re-verify the BOOTSEL volume right before writing so swapping drives during
-  // confirmation never writes to another board.
-  const infoAfter = await fsp.readFile(infoPath, "utf8").catch(() => "");
-  if (!validateBootInfo(infoAfter) || (verifyDrive && !(await verifyDrive())))
-    throw Error("BOOTSEL 启动盘已变化");
-  const installedAfter = await probeInstalled();
-  if (bootselGate(targetKind, recorded, installedAfter) === "block") {
-    const owner = installedAfter && installedAfter !== targetKind ? installedAfter : recorded;
-    throw Error(`这块板属于${BOARD_NAMES[owner]}，与所选 UF2 不符，已阻止跨硬件刷写`);
-  }
-  await fsp.writeFile(path.join(root, "ARCDECK.UF2"), bytes);
-  return true;
 }
 module.exports = {
   validateUF2,

@@ -105,6 +105,15 @@ int main() {
   partial.resize(512);
   write_file(current, partial);
   assert(installed_target_kind(drive) == 0);
+  // Trailing malformed block after a valid meta or erased boot2 must still reject (no early return).
+  auto trailing_bad = fake_uf2(1);
+  trailing_bad.resize(trailing_bad.size() + 512, 0xaa);
+  write_file(current, trailing_bad);
+  assert(rejected([&] { installed_target_kind(drive); }));
+  auto blank_trailing_bad = blank;
+  blank_trailing_bad.resize(blank_trailing_bad.size() + 512, 0xaa);
+  write_file(current, blank_trailing_bad);
+  assert(rejected([&] { installed_target_kind(drive); }));
   std::filesystem::remove_all(drive);
   assert(rejected([&] { installed_target_kind(drive); }));
   // Cross-flash gate: installed meta or the Studio BOOTSEL record must agree.

@@ -469,7 +469,33 @@ Json StudioBackend::firmware(std::string_view op) {
   if (root.empty()) return false;
   const auto place = rp2040_boot_location(root.wstring());
   if (place.empty()) throw std::runtime_error("所选启动盘无法验证为 RP2040 ROM BOOTSEL 设备");
-  const auto boot = file_text(root / L"INFO_UF2.TXT", 2048);
+  // Pin an open read handle to INFO_UF2.TXT across the confirmation dialog:
+  // unplugging and re-plugging another board into the same USB port dismounts
+  // the volume and invalidates this handle even if drive letter & path match.
+  Handle boot_anchor(CreateFileW((root / L"INFO_UF2.TXT").c_str(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!boot_anchor.valid()) throw std::runtime_error("无法读取设备启动盘 INFO_UF2.TXT");
+  const auto read_anchor = [&]() -> std::string {
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(boot_anchor, zero, nullptr, FILE_BEGIN))
+      throw std::runtime_error("BOOTSEL 启动盘已变化");
+    std::string text;
+    std::array<char, 512> chunk{};
+    while (text.size() <= 2048) {
+      DWORD count{};
+      if (!ReadFile(boot_anchor, chunk.data(), DWORD(chunk.size()), &count, nullptr))
+        throw std::runtime_error("BOOTSEL 启动盘已变化");
+      if (!count) break;
+      text.append(chunk.data(), count);
+    }
+    if (text.size() > 2048) throw std::runtime_error("INFO_UF2.TXT 长度异常");
+    return text;
+  };
+  BY_HANDLE_FILE_INFORMATION anchor_before{};
+  if (!GetFileInformationByHandle(boot_anchor, &anchor_before))
+    throw std::runtime_error("无法验证 BOOTSEL 启动盘句柄信息");
+  const auto boot = read_anchor();
   if (boot.find("UF2 Bootloader") == std::string::npos || boot.find("Board-ID: RPI-RP2") == std::string::npos)
     throw std::runtime_error("设备启动盘标识与 RP2040 ROM 不匹配");
   const bool recorded = update_.kind && !update_.copied;
@@ -496,7 +522,21 @@ Json StudioBackend::firmware(std::string_view op) {
   const auto message = L"将 " + wide(uf2_.info.get("version").string()) + L" 写入 " + root.wstring() +
     (target == 1 ? L" 的 Curva 主控。\n" : L" 的 Prime Zero Keys。\n") + L"正在写入时请勿拔线或断电。";
   if (!accept(window_, message, L"确认 RP2040 固件更新")) return false;
-  if (rp2040_boot_location(root.wstring()) != place) throw std::runtime_error("BOOTSEL 启动盘已变化");
+  BY_HANDLE_FILE_INFORMATION anchor_after{};
+  if (rp2040_boot_location(root.wstring()) != place ||
+      !GetFileInformationByHandle(boot_anchor, &anchor_after) ||
+      anchor_after.dwVolumeSerialNumber != anchor_before.dwVolumeSerialNumber ||
+      anchor_after.nFileIndexHigh != anchor_before.nFileIndexHigh ||
+      anchor_after.nFileIndexLow != anchor_before.nFileIndexLow ||
+      read_anchor() != boot)
+    throw std::runtime_error("BOOTSEL 启动盘已变化");
+  const auto installed_after = installed_target_kind(root);
+  if (bootsel_gate(target, recorded ? update_.kind : 0u, installed_after) == FlashGate::block) {
+    const auto owner = installed_after && installed_after != target ? installed_after : update_.kind;
+    throw std::runtime_error(std::string("这块板属于") + (owner == 1 ? "Curva 主控" : "Prime Zero Keys") +
+                             "，与所选 UF2 不符，已阻止跨硬件刷写");
+  }
+  boot_anchor.reset();
   write_file(root / L"ARCDECK.UF2", uf2_.bytes);
   if (update_.kind && place == update_.location) {
     update_.version = uf2_.info.get("version").string();

@@ -386,6 +386,7 @@ handle("install-firmware", async () => {
   if (result.canceled) return false;
   const root = path.resolve(result.filePaths[0]);
   if (!/^[A-Za-z]:\\$/.test(root)) throw Error("请选择启动盘根目录，例如 E:\\");
+  const initialRootStat = await fs.stat(root).catch(() => null);
   // Same gate as the WebView2 host: Studio's BOOTSEL record (and CURRENT.UF2
   // if exposed) guards against cross-flashing; standard RP2040 ROM drives
   // without a BOOTSEL record ask the user to confirm the hardware model.
@@ -395,6 +396,11 @@ handle("install-firmware", async () => {
     bytes: image.bytes,
     targetKind: image.details.targetKind,
     recorded: expectedUpdate?.kind || 0,
+    verifyDrive: async () => {
+      if (!initialRootStat) return false;
+      const nowStat = await fs.stat(root).catch(() => null);
+      return !!nowStat && nowStat.dev === initialRootStat.dev && nowStat.ino === initialRootStat.ino;
+    },
     askModel: async () =>
       (
         await dialog.showMessageBox(win, {
