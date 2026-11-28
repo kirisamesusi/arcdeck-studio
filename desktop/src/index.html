@@ -241,10 +241,21 @@
                 ><strong id="stat-link">已断开</strong><small>34 个分区</small>
               </div>
               <div id="touch-stats" class="status-card touch-stats" data-cap="touch">
-                <span class="caption"
-                  >分区诊断 · <b id="stats-zone">点选分区</b></span
-                >
-                <dl class="stats-grid">
+                <div class="touch-stats-head">
+                  <span class="caption"
+                    >分区诊断 · <b id="stats-zone">点选分区</b></span
+                  >
+                  <button
+                    id="touch-stats-toggle"
+                    type="button"
+                    class="touch-stats-toggle"
+                    aria-expanded="false"
+                    aria-controls="touch-stats-grid"
+                  >
+                    展开
+                  </button>
+                </div>
+                <dl id="touch-stats-grid" class="stats-grid">
                   <div data-cap="touch-curva">
                     <dt>Raw</dt>
                     <dd id="stats-raw">—</dd>

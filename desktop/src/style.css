@@ -307,12 +307,12 @@ nav button:hover:not(:disabled) {
 .content {
   display: flex;
   flex-direction: column;
-  gap: 28px;
+  gap: 24px;
   width: 100%;
   max-width: 1344px;
-  min-height: calc(100vh - var(--header-height));
-  margin: auto;
-  padding: 32px 48px 28px;
+  min-height: calc(100dvh - var(--header-height) - 1px);
+  margin: 0 auto;
+  padding: 24px 48px 20px;
 }
 .page-heading {
   display: flex;
@@ -746,6 +746,21 @@ small,
 .touch-stats {
   background: #fff6d6;
 }
+.touch-stats-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.touch-stats-toggle {
+  display: none;
+  min-height: 24px;
+  padding: 1px 10px;
+  border-radius: 999px;
+  box-shadow: 2px 2px 0 var(--ink);
+  font-size: 11.5px;
+  font-weight: 700;
+}
 .stats-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -870,7 +885,7 @@ small,
 #topology {
   display: block;
   width: 100%;
-  max-width: 760px;
+  max-width: min(740px, max(440px, calc(100dvh - var(--header-height) - 340px)));
   aspect-ratio: 1;
   margin: 0 auto;
   background: transparent;
@@ -1931,15 +1946,29 @@ footer span:last-child {
     );
     min-height: 0;
     max-width: none;
+    overflow: hidden;
+    padding: 10px 18px 10px;
+    gap: 8px;
+  }
+  body[data-page="overview"] .content:has(#touch-stats.is-expanded) {
     overflow: auto;
-    padding: 14px 20px 18px;
-    gap: 12px;
   }
   body[data-page="overview"] .page-heading {
+    margin-bottom: 0;
+    gap: 6px;
+  }
+  body[data-page="overview"] .page-badge {
     margin-bottom: 4px;
+    font-size: 12px;
   }
   body[data-page="overview"] h1 {
-    font-size: 28px;
+    font-size: 24px;
+  }
+  body[data-page="overview"] #device-detail,
+  body[data-page="overview"] #deck-status {
+    margin-top: 2px;
+    font-size: 12px;
+    line-height: 1.4;
   }
   body[data-page="overview"] .overview-layout {
     display: block;
@@ -1948,10 +1977,10 @@ footer span:last-child {
     position: relative;
     z-index: 2;
     border: 2px solid var(--ink);
-    border-radius: 20px;
+    border-radius: 18px;
     box-shadow: 4px 4px 0 var(--ink);
     background: #fff;
-    padding: 14px 16px;
+    padding: 12px 14px;
   }
   body[data-page="overview"] .touch-toolbar {
     border: 0;
@@ -1959,24 +1988,24 @@ footer span:last-child {
     box-shadow: none;
     background: transparent;
     padding: 0;
-    margin-bottom: 10px;
+    margin-bottom: 8px;
   }
   body[data-page="overview"] .touch-toolbar h2 {
-    font-size: 20px;
+    font-size: 18px;
   }
   body[data-page="overview"] .touch-toolbar p {
     margin-top: 2px;
-    font-size: 12px;
-    line-height: 1.45;
+    font-size: 11.5px;
+    line-height: 1.4;
   }
   body[data-page="overview"] .touch-action-row {
     margin: 0;
     gap: 10px;
   }
   body[data-page="overview"] .touch-auto-btn {
-    min-height: 44px;
-    padding: 6px 14px;
-    font-size: 13px;
+    min-height: 40px;
+    padding: 5px 14px;
+    font-size: 12.5px;
   }
   body[data-page="overview"] .touch-stage {
     position: fixed;
@@ -2008,46 +2037,77 @@ footer span:last-child {
     z-index: 2;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 14px;
-    margin-top: 14px;
+    align-items: stretch;
+    gap: 12px;
+    margin-top: 10px;
   }
   body[data-page="overview"] .device-state-card,
   body[data-page="overview"] .function-card {
-    padding: 14px 16px;
-    border-radius: 20px;
+    padding: 12px 14px;
+    border-radius: 18px;
   }
   body[data-page="overview"] .device-state-card {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
+    align-content: start;
+    gap: 8px;
   }
   body[data-page="overview"] .device-state-card h2,
   body[data-page="overview"] .function-card h2 {
-    font-size: 18px;
+    font-size: 17px;
   }
   body[data-page="overview"] .function-card .card-heading {
-    margin-bottom: 10px;
+    margin-bottom: 8px;
     gap: 6px;
   }
   body[data-page="overview"] .status-card {
-    padding: 9px 11px;
+    padding: 8px 10px;
     border-radius: 12px;
+    gap: 1px;
   }
   body[data-page="overview"] .status-card strong {
-    font-size: 18px;
+    font-size: 16px;
+    line-height: 1.25;
+  }
+  body[data-page="overview"] .status-card small {
+    font-size: 11px;
     line-height: 1.3;
   }
-  body[data-page="overview"] .device-state-card h2,
-  body[data-page="overview"] .touch-stats {
-    grid-column: 1/-1;
+  body[data-page="overview"] .device-state-card h2 {
+    order: 0;
+    grid-column: 1 / -1;
+  }
+  body[data-page="overview"] .device-state-card > .status-card:not(.touch-stats):not(.input-count) {
+    order: 1;
+  }
+  body[data-page="overview"] .device-state-card > .input-count {
+    order: 2;
+  }
+  body[data-page="overview"] .device-state-card > .touch-stats {
+    order: 3;
+    grid-column: 1 / -1;
+    padding: 7px 10px;
+  }
+  body[data-page="overview"] .touch-stats-toggle {
+    display: inline-flex;
+  }
+  body[data-page="overview"] #touch-stats:not(.is-expanded) .stats-grid {
+    display: none;
   }
   body[data-page="overview"] .function-keys {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
+    gap: 7px;
   }
   body[data-page="overview"] .function-key {
-    padding: 8px 6px;
-    border-radius: 12px;
+    padding: 6px 5px;
+    border-radius: 11px;
+  }
+  body[data-page="overview"] .function-key span {
+    font-size: 11px;
+  }
+  body[data-page="overview"] .function-key button.key-bind {
+    min-height: 24px;
+    font-size: 14px;
   }
   body[data-page="overview"] .legend,
   body[data-page="overview"] footer {

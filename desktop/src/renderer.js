@@ -4690,6 +4690,11 @@ $("theme-toggle").addEventListener("click", () => {
     document.documentElement.dataset.theme === "dark" ? "light" : "dark",
   );
 });
+$("touch-stats-toggle").addEventListener("click", () => {
+  const expanded = $("touch-stats").classList.toggle("is-expanded");
+  $("touch-stats-toggle").setAttribute("aria-expanded", String(expanded));
+  text("touch-stats-toggle", expanded ? "收起" : "展开");
+});
 
 // ---- Hardware Input Delay & Metronome Latency Self-Test ----
 function clampDelayUi(v) {
