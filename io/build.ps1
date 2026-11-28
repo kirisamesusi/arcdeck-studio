@@ -44,8 +44,12 @@ if ($LASTEXITCODE) { throw 'ArcDeck native tests failed' }
 $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $helper = Join-Path $native 'ArcDeckPortHelper.exe'
 $helperFiles = @('ArcDeckPortHelper.cs', 'HelperTests.cs' | ForEach-Object { Join-Path $root "desktop\native\$_" })
-& $framework /nologo /target:exe /platform:x64 /optimize+ /reference:System.Web.Extensions.dll "/out:$helper" @helperFiles
-if ($LASTEXITCODE) { throw 'ArcDeck Port Helper build failed' }
+$newestHelperSrc = ($helperFiles | ForEach-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } | Measure-Object -Maximum).Maximum
+$needHelperBuild = !(Test-Path -LiteralPath $helper) -or ((Get-Item -LiteralPath $helper).LastWriteTimeUtc -lt $newestHelperSrc)
+if ($needHelperBuild) {
+    & $framework /nologo /target:exe /platform:x64 /optimize+ /reference:System.Web.Extensions.dll "/out:$helper" @helperFiles
+    if ($LASTEXITCODE) { throw 'ArcDeck Port Helper build failed' }
+}
 & $helper --self-test
 if ($LASTEXITCODE) { throw 'ArcDeck Port Helper self-test failed' }
 
