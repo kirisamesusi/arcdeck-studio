@@ -59,7 +59,7 @@ ArcDeck M2B 起的当前交付物（相对源码根目录）：
 | 上位机直接启动 | `release/desktop-0.1.0-alpha.11/CurvaStudio-win32-x64/CurvaStudio.exe` |
 | 最新完整源码与交接资料 | `release/CurvaRP2040-0.1.0-alpha.11-source.zip`，已重整并包含本文、启动提示、当前基线、清理记录与 alpha.3 固件；不再另留重复源码 ZIP |
 | 最新固件包 | `release/Curva-RP2040-Zero-0.1.0-alpha.4-firmware.zip` |
-| 固件本体与清单 | `release/firmware/curva-rp2040-zero-v0.1.0-alpha.4.uf2` 及同名 `.uf2.json` |
+| 历史固件归档（已移出 `release/firmware/`） | 已迁移为测试负例夹具 `tests/fixtures/arcdeck-legacy-no-meta-0.1.0-alpha.4.uf2` 及 `.uf2.json` |
 | 发布文件校验和 | `release/SHA256SUMS.txt` |
 
 整个 Windows 目录必须一起保留，不能只复制 EXE。Windows 下载包有意不附 UF2；更新上位机不会自动刷新主控。固件包包含 UF2、校验清单、升级说明和许可证。
@@ -126,7 +126,7 @@ PSoC 最近有效帧 → 独立 PIO 状态机 → GP16 板载状态灯
 | `desktop/src/lighting-wire.cjs` | 灯光策略线格式，与 `lighting.c` 对照 |
 | `desktop/src/display-layout.cjs` | 竖屏缩放、显示器可用区域与原生标题栏补偿 |
 | `desktop/src/com-ports.cjs` | 只读清单、方案、设备确认、关闭自身句柄、调用原生助手、按身份重连 |
-| `desktop/native/CurvaComHelper.cs` | Windows 端口与 ComDB 操作、提权、备份、核查、失败恢复 |
+| `desktop/native/ArcDeckPortHelper.cs` | Windows 端口与 ComDB 操作、提权、备份、核查、失败恢复 |
 | `desktop/native/HelperTests.cs` / `build.cjs` | 纯内存助手测试；用系统 .NET Framework 编译器生成 x64 EXE |
 | `desktop/src/uf2.cjs` | UF2 地址、目标、family、分块与 SHA-256 校验 |
 | `desktop/src/simulator.cjs` | 内部测试通信替身，不是 RP2040 仿真器或产品功能 |

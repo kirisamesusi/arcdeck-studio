@@ -272,7 +272,11 @@ function bootselDrive(files, failAt = Infinity) {
 }
 const CURVA_UF2 = uf2(firmware(CURVA)),
   KEYS_UF2 = uf2(firmware(KEYS));
-function install(files, { targetKind = 1, recorded = 0, model = 0, confirm = true, failAt } = {}) {
+const INDEX_HTM = "<html><body>RPI-RP2</body></html>";
+function install(
+  files,
+  { targetKind = 1, recorded = 0, model = 0, confirm = true, failAt, verifyDrive, onConfirm } = {},
+) {
   const drive = bootselDrive(files, failAt),
     asked = [],
     confirmed = [];
@@ -283,7 +287,12 @@ function install(files, { targetKind = 1, recorded = 0, model = 0, confirm = tru
     targetKind,
     recorded,
     askModel: async () => (asked.push(true), model),
-    confirm: async (x) => (confirmed.push(x), confirm),
+    confirm: async (x) => {
+      confirmed.push(x);
+      if (onConfirm) await onConfirm(files);
+      return confirm;
+    },
+    verifyDrive,
   });
   return { drive, asked, confirmed, run };
 }
@@ -334,7 +343,6 @@ test("compatibility host: other hardware's board, bad drive or failed read → z
   for (const [files, failAt, pattern] of [
     [{ "CURRENT.UF2": dump(CURVA) }, undefined, /不是 RP2040 ROM BOOTSEL/],
     [{ "INFO_UF2.TXT": "UF2 Bootloader\nBoard-ID: RPI-RP2350", "CURRENT.UF2": dump(CURVA) }, undefined, /不是 RP2040/],
-    [{ "INFO_UF2.TXT": INFO }, undefined, /无法读取启动盘的 CURRENT\.UF2/],
     [{ "INFO_UF2.TXT": INFO, "CURRENT.UF2": far }, 8192, /无法读取启动盘的 CURRENT\.UF2/],
     [{ "INFO_UF2.TXT": INFO, "CURRENT.UF2": far.subarray(0, 4096 + 100) }, undefined, /不完整/],
     [{ "INFO_UF2.TXT": INFO, "CURRENT.UF2": Buffer.alloc(0) }, undefined, /为空/],
@@ -343,6 +351,39 @@ test("compatibility host: other hardware's board, bad drive or failed read → z
     await assert.rejects(t.run, pattern);
     assert.deepEqual([t.drive.writes, t.asked, t.confirmed], [[], [], []]);
   }
+  // Standard RP2040 ROM volume (INFO_UF2.TXT + INDEX.HTM only, no CURRENT.UF2):
+  // recorded cross-model and cold-BOOTSEL wrong model / drive swap → zero writes.
+  const romCross = install(
+    { "INFO_UF2.TXT": INFO, "INDEX.HTM": INDEX_HTM },
+    { targetKind: 1, recorded: 2, model: 1 },
+  );
+  await assert.rejects(romCross.run, /Prime Zero Keys.*已阻止跨硬件刷写/);
+  assert.deepEqual([romCross.drive.writes, romCross.asked, romCross.confirmed], [[], [], []]);
+  const romWrongModel = install(
+    { "INFO_UF2.TXT": INFO, "INDEX.HTM": INDEX_HTM },
+    { targetKind: 2, recorded: 0, model: 1 },
+  );
+  await assert.rejects(romWrongModel.run, /UF2 与所选板卡不符/);
+  assert.deepEqual([romWrongModel.drive.writes, romWrongModel.confirmed], [[], []]);
+  // Swapping the drive during the confirmation dialog produces zero writes.
+  const swapped = install(
+    { "INFO_UF2.TXT": INFO, "INDEX.HTM": INDEX_HTM },
+    {
+      targetKind: 1,
+      recorded: 1,
+      onConfirm: (f) => {
+        delete f["INFO_UF2.TXT"];
+      },
+    },
+  );
+  await assert.rejects(swapped.run, /BOOTSEL 启动盘已变化/);
+  assert.deepEqual(swapped.drive.writes, []);
+  const locationChanged = install(
+    { "INFO_UF2.TXT": INFO, "INDEX.HTM": INDEX_HTM },
+    { targetKind: 1, recorded: 1, verifyDrive: async () => false },
+  );
+  await assert.rejects(locationChanged.run, /BOOTSEL 启动盘已变化/);
+  assert.deepEqual(locationChanged.drive.writes, []);
   // Without the I/O error the same dump is identified and blocked.
   const whole = install({ "INFO_UF2.TXT": INFO, "CURRENT.UF2": far }, { targetKind: 1, model: 1 });
   await assert.rejects(whole.run, /已阻止跨硬件刷写/);
@@ -350,6 +391,24 @@ test("compatibility host: other hardware's board, bad drive or failed read → z
 });
 
 test("compatibility host: matching or user-identified boards are written exactly once", async () => {
+  // Standard RP2040 ROM RPI-RP2 volume (INFO_UF2.TXT + INDEX.HTM, no CURRENT.UF2):
+  // recorded same-model board writes once without re-asking; cold BOOTSEL asks first.
+  const romRecorded = install(
+    { "INFO_UF2.TXT": INFO, "INDEX.HTM": INDEX_HTM },
+    { targetKind: 1, recorded: 1 },
+  );
+  assert.equal(await romRecorded.run, true);
+  assert.equal(romRecorded.asked.length, 0);
+  assert.deepEqual(romRecorded.confirmed, [{ gate: "write", installed: 0 }]);
+  assert.deepEqual(romRecorded.drive.writes, [["ARCDECK.UF2", CURVA_UF2]]);
+  const romCold = install(
+    { "INFO_UF2.TXT": INFO, "INDEX.HTM": INDEX_HTM },
+    { targetKind: 2, recorded: 0, model: 2 },
+  );
+  assert.equal(await romCold.run, true);
+  assert.equal(romCold.asked.length, 1);
+  assert.deepEqual(romCold.confirmed, [{ gate: "ask", installed: 0 }]);
+  assert.deepEqual(romCold.drive.writes, [["ARCDECK.UF2", KEYS_UF2]]);
   const same = install({ "INFO_UF2.TXT": INFO, "CURRENT.UF2": dump(CURVA) }, { targetKind: 1 });
   assert.equal(await same.run, true);
   assert.equal(same.asked.length, 0);

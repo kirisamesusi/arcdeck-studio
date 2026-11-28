@@ -237,6 +237,27 @@ test("one-click 2P: write role, save, wait for re-enumeration, migrate binding",
   assert.deepEqual(Deck.roleConflicts(await api.call("inventory")), []);
 });
 
+test("one-click 2P: closing the wizard during re-enumeration still migrates p1.ini → p2.ini", async () => {
+  const a = board(1),
+    b = board(2, { declaresPrime: true });
+  const api = fakeApi([a, b], { roleRestart: true });
+  let committed = false,
+    dialogClosed = false;
+  const result = await Deck.switchRole(api, b, 2, {
+    timers: fast,
+    cancelled: () => !committed && dialogClosed,
+    onState: (s) => {
+      if (s.step === "replug" || s.step === "migrate") {
+        committed = true;
+        dialogClosed = true; // simulate user closing the modal right after save
+      }
+    },
+  });
+  assert.equal(result.board.role, 2);
+  assert.equal(result.migrated, true);
+  assert.deepEqual(api.calls.at(-1), ["migrate-binding", { serial: b.serial, from: 1, to: 2 }]);
+});
+
 test("one-click 2P refuses mismatched boards and reports failures clearly", async () => {
   const b = board(2, { declaresPrime: true });
   await assert.rejects(Deck.switchRole(fakeApi([b]), b, 1, { timers: fast }), /目标角色无效/);

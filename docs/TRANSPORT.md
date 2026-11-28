@@ -108,5 +108,5 @@
 ## 5. 固件门禁（宿主与前端双重执行）
 
 - **RP2040 UF2**：宿主用 `uf2.cjs` 同等逻辑解析 UF2 块内嵌 `ARCDECKFWv1\0` Meta（恰好 1 个、CRC32 正确）；已连接设备时 `target_kind` 必须等于 `capabilities.js` 的 `UF2_KIND[backend]`（Curva = 1，Prime Keys = 2）。不一致直接拒绝，不提供强制覆盖。前端再次比对并禁用写入步骤。
-- **BOOTSEL 写盘（`install-firmware`，`bootselVerify`）**：宿主读取所选启动盘的 `CURRENT.UF2`（RP2040 ROM 导出的当前 Flash），在其中查找有效的 `ArcDeckFwMeta`。现有固件的 `target_kind` 或 Studio 本次进入 BOOTSEL 时记录的型号与 UF2 不一致时直接拒绝、**不写盘**；只有 boot2 已擦除的空白板或完整读取后确实没有 ArcDeck 自识别头的板，才让用户确认实际硬件型号（首刷）；`CURRENT.UF2` 读取失败、短读或格式异常一律拒绝，不当作“未知板卡”。兼容（Electron）宿主经 `uf2.cjs installToBootsel()` 执行同一门禁；宿主未声明 `bootselVerify` 时前端禁用写盘按钮。
+- **BOOTSEL 写盘（`install-firmware`，`bootselVerify`）**：标准 RP2040 ROM `RPI-RP2` 启动盘只提供 `INFO_UF2.TXT` 与 `INDEX.HTM`（不提供 `CURRENT.UF2`）。宿主先校验 `INFO_UF2.TXT` 与 USB 位置，再结合 Studio 本次进入 BOOTSEL 时记录的板卡型号/位置与（若存在时读取的）`CURRENT.UF2` 内嵌 `ArcDeckFwMeta` 做防跨刷门禁：任何一项与所选 UF2 不一致直接拒绝、**不写盘**；冷启动进入 BOOTSEL（未记录型号且无 `CURRENT.UF2`）或空白板/第三方固件时强制弹窗由用户确认实际硬件型号；若 `CURRENT.UF2` 存在但读取失败、短读或格式异常一律拒绝；最终确认后写盘前再次复核启动盘未更换。兼容（Electron）宿主经 `uf2.cjs installToBootsel()` 执行同一门禁；宿主未声明 `bootselVerify` 时前端禁用写盘按钮。
 - **PRIME .bin**：前端 `prime-model.js verifyFirmware()` 以大小 + MD5 + SHA-256 三者同时匹配（在线清单或内置白名单）为准；宿主在 `prime-firmware-flash` 时必须对 `token` 指向的同一份内存重新计算并比对，再检查 BL `reply[2] == 0x77`，否则不得发送 `0x8A` 擦除。

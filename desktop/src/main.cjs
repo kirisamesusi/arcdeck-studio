@@ -386,9 +386,9 @@ handle("install-firmware", async () => {
   if (result.canceled) return false;
   const root = path.resolve(result.filePaths[0]);
   if (!/^[A-Za-z]:\\$/.test(root)) throw Error("请选择启动盘根目录，例如 E:\\");
-  // Same gate as the WebView2 host: the firmware already on the board
-  // (CURRENT.UF2 meta) or the BOOTSEL record names the hardware; only blank
-  // or non-ArcDeck boards ask the user, and a mismatch never writes.
+  // Same gate as the WebView2 host: Studio's BOOTSEL record (and CURRENT.UF2
+  // if exposed) guards against cross-flashing; standard RP2040 ROM drives
+  // without a BOOTSEL record ask the user to confirm the hardware model.
   const copied = await installToBootsel({
     fs,
     root,
@@ -404,7 +404,7 @@ handle("install-firmware", async () => {
           cancelId: 0,
           title: "确认 BOOTSEL 板卡型号",
           message:
-            "启动盘上的现有固件没有 ArcDeck 自识别信息（空白板或其他固件），无法自动确认硬件。",
+            "RP2040 ROM 启动盘不提供板载固件自识别信息（冷启动 BOOTSEL、空白板或其他固件），无法自动确认硬件。",
           detail: "请选择这块板实际的硬件；与所选 UF2 不符时不会写入。",
         })
       ).response,

@@ -66,9 +66,18 @@ int main() {
     write_le(damaged, 512 + 12, 0x101fe000, 4);
     assert(rejected([&] { inspect_uf2(damaged); }));
   }
-  // BOOTSEL drive: CURRENT.UF2 (live flash dump) names the installed hardware.
+  // Standard RP2040 ROM RPI-RP2 volume: only INFO_UF2.TXT + INDEX.HTM (no CURRENT.UF2).
   const auto drive = std::filesystem::temp_directory_path() / ("arcdeck-bootsel-" + token());
   std::filesystem::create_directories(drive);
+  const std::string rom_info = "UF2 Bootloader v3.0\r\nModel: Raspberry Pi RP2\r\nBoard-ID: RPI-RP2\r\n";
+  write_file(drive / L"INFO_UF2.TXT", {reinterpret_cast<const uint8_t *>(rom_info.data()), rom_info.size()});
+  const std::string rom_index = "<meta http-equiv=\"refresh\" content=\"0;URL='https://raspberrypi.com/'\"/>";
+  write_file(drive / L"INDEX.HTM", {reinterpret_cast<const uint8_t *>(rom_index.data()), rom_index.size()});
+  assert(installed_target_kind(drive) == 0);
+  assert(bootsel_gate(1, 1, installed_target_kind(drive)) == FlashGate::write);
+  assert(bootsel_gate(2, 1, installed_target_kind(drive)) == FlashGate::block);
+  assert(bootsel_gate(1, 0, installed_target_kind(drive)) == FlashGate::ask);
+  // Optional CURRENT.UF2 (when exposed by a bootloader) names the installed hardware.
   const auto current = drive / L"CURRENT.UF2";
   for (const unsigned kind : {1u, 2u}) {
     const auto installed = fake_uf2(kind);

@@ -475,8 +475,9 @@ Json StudioBackend::firmware(std::string_view op) {
   const bool recorded = update_.kind && !update_.copied;
   if (recorded && place != update_.location)
     throw std::runtime_error("所选启动盘与进入 BOOTSEL 的板卡 USB 位置不一致");
-  // The firmware already on the board names its hardware (CURRENT.UF2 meta);
-  // only blank or non-ArcDeck boards fall back to the user's model choice.
+  // Standard RP2040 ROM BOOTSEL volumes only expose INFO_UF2.TXT and INDEX.HTM;
+  // Studio's recorded BOOTSEL device + USB location identifies boards entered from
+  // Studio, optional CURRENT.UF2 is verified if present, and cold BOOTSEL asks.
   const auto installed = installed_target_kind(root);
   const auto gate = bootsel_gate(target, recorded ? update_.kind : 0u, installed);
   if (gate == FlashGate::block) {
@@ -486,7 +487,7 @@ Json StudioBackend::firmware(std::string_view op) {
   }
   if (gate == FlashGate::ask) {
     const auto answer = MessageBoxW(window_,
-      L"启动盘上的现有固件没有 ArcDeck 自识别信息（空白板或其他固件），无法自动确认硬件。\n"
+      L"RP2040 ROM 启动盘不提供板载固件自识别信息（冷启动 BOOTSEL、空白板或其他固件），无法自动确认硬件。\n"
       L"请选择这块板实际的硬件：\n\n是：Curva 主控\n否：Prime Zero Keys\n取消：退出更新",
       L"确认 BOOTSEL 板卡型号", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
     if (answer != IDYES && answer != IDNO) return false;

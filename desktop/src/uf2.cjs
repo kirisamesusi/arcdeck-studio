@@ -255,24 +255,40 @@ function bootselGate(target, recorded, installed) {
 }
 const BOARD_NAMES = Object.freeze({ 1: "Curva 主控", 2: "Prime Zero Keys" });
 // BOOTSEL write for hosts without the native gate (Electron compatibility
-// host); same order as io/studio_backend.cpp. Nothing is written unless the
-// folder is an RP2040 ROM BOOTSEL drive, CURRENT.UF2 was read completely and
-// neither the installed firmware nor the BOOTSEL record names other hardware.
+// host); same order as io/studio_backend.cpp. Standard RP2040 ROM RPI-RP2
+// drives only expose INFO_UF2.TXT and INDEX.HTM (no CURRENT.UF2); if
+// CURRENT.UF2 is present it must read cleanly and match, and neither the
+// installed firmware nor the Studio BOOTSEL record may name other hardware.
 //   fs: node:fs/promises-like {readFile, open, writeFile}
 //   askModel(): Promise<0 | 1 | 2> board model chosen by the user (0 = cancel)
 //   confirm({gate, installed}): Promise<boolean> final confirmation
+//   verifyDrive?(): Promise<boolean> optional post-confirm drive identity check
 // Resolves true once ARCDECK.UF2 was written, false when the user cancelled.
-async function installToBootsel({ fs: fsp, root, bytes, targetKind, recorded = 0, askModel, confirm }) {
+async function installToBootsel({
+  fs: fsp,
+  root,
+  bytes,
+  targetKind,
+  recorded = 0,
+  askModel,
+  confirm,
+  verifyDrive,
+}) {
   if (!KIND_NAMES[targetKind]) throw Error("请先选择并校验 UF2 固件");
-  const info = await fsp.readFile(path.join(root, "INFO_UF2.TXT"), "utf8").catch(() => "");
+  const infoPath = path.join(root, "INFO_UF2.TXT");
+  const currentPath = path.join(root, "CURRENT.UF2");
+  const info = await fsp.readFile(infoPath, "utf8").catch(() => "");
   if (!validateBootInfo(info)) throw Error("该目录不是 RP2040 ROM BOOTSEL 启动盘");
-  let current;
-  try {
-    current = await readInstalled(fsp, path.join(root, "CURRENT.UF2"));
-  } catch {
-    throw Error(UNREADABLE);
-  }
-  const installed = installedTargetKind(current);
+  const probeInstalled = async () => {
+    try {
+      const current = await readInstalled(fsp, currentPath);
+      return installedTargetKind(current);
+    } catch (error) {
+      if (error?.code === "ENOENT") return 0;
+      throw error?.code ? Error(UNREADABLE) : error;
+    }
+  };
+  const installed = await probeInstalled();
   const gate = bootselGate(targetKind, recorded, installed);
   if (gate === "block") {
     const owner = installed && installed !== targetKind ? installed : recorded;
@@ -284,6 +300,16 @@ async function installToBootsel({ fs: fsp, root, bytes, targetKind, recorded = 0
     if (model !== targetKind) throw Error("UF2 与所选板卡不符，已阻止刷写");
   }
   if (!(await confirm({ gate, installed }))) return false;
+  // Re-verify the BOOTSEL volume right before writing so swapping drives during
+  // confirmation never writes to another board.
+  const infoAfter = await fsp.readFile(infoPath, "utf8").catch(() => "");
+  if (!validateBootInfo(infoAfter) || (verifyDrive && !(await verifyDrive())))
+    throw Error("BOOTSEL 启动盘已变化");
+  const installedAfter = await probeInstalled();
+  if (bootselGate(targetKind, recorded, installedAfter) === "block") {
+    const owner = installedAfter && installedAfter !== targetKind ? installedAfter : recorded;
+    throw Error(`这块板属于${BOARD_NAMES[owner]}，与所选 UF2 不符，已阻止跨硬件刷写`);
+  }
   await fsp.writeFile(path.join(root, "ARCDECK.UF2"), bytes);
   return true;
 }

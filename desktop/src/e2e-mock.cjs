@@ -28,7 +28,7 @@ const MATRIX = {
   "stats-raw": [1, 0, 0, 0],
   "stats-baseline": [1, 0, 0, 0],
   "stats-level": [0, 1, 0, 1],
-  "stats-mask": [0, 1, 0, 1],
+  "stats-mask": [0, 1, 0, 0],
   "threshold-table": [1, 1, 0, 1],
   "psoc-link-controls": [1, 0, 0, 0],
   "psoc-format": [1, 0, 0, 0],
@@ -107,8 +107,12 @@ async function backends() {
     }
     if (touchPrime) {
       await js("api.hint('press', 9)");
-      await until("(parseInt(__e2e.text('stats-mask').slice(-8), 16) >>> 9) & 1", "bit 9 in the PRIME trigger mask");
-      assert.match(await js("__e2e.text('stats-mask')"), /^0x[0-9A-F]{9}$/);
+      if (backend === "prime-combo") {
+        await until("(parseInt(__e2e.text('stats-mask').slice(-8), 16) >>> 9) & 1", "bit 9 in the PRIME trigger mask");
+        assert.match(await js("__e2e.text('stats-mask')"), /^0x[0-9A-F]{9}$/);
+      } else {
+        await until("/共 [1-9]\\d* 区/.test(__e2e.text('stats-trigger'))", "PRIME touch-only trigger count");
+      }
       assert.match(await js("__e2e.text('stats-level')"), /^\d+$/);
       await js("api.hint('press', null)");
     }

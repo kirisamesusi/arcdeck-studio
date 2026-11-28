@@ -171,7 +171,7 @@ function updateControls() {
   $("choose-firmware").disabled = busy;
   $("enter-boot").disabled =
     !connected || sim || !imageReady || busy || !caps.has("uf2");
-  // Only hosts that check the BOOTSEL drive's CURRENT.UF2 meta may write.
+  // Only hosts that verify the BOOTSEL drive before writing may flash.
   $("install-firmware").disabled =
     connected || !imageReady || busy || !api.capabilities?.bootselVerify;
   for (let i = 1; i <= 3; i++) {
@@ -1827,6 +1827,7 @@ async function wizardApply() {
   const w = wizard;
   if (!w?.pick || w.running) return;
   w.running = true;
+  w.committed = false;
   renderWizard();
   const steps = {
     check: `正在确认 ${w.target}P 没有被其他手台占用或绑定…`,
@@ -1834,24 +1835,34 @@ async function wizardApply() {
     replug: `已保存，等待手台以 ${w.target}P（PID ${w.target === 2 ? "0x52A6" : "0x52A5"}）重新出现；若长时间未出现请重新插拔…`,
     migrate: "正在迁移游戏绑定…",
   };
+  const setStatus = (msg) => {
+    if (wizard === w) text("role-wizard-status", msg);
+  };
   try {
     if (connected) await api.call("disconnect");
     const result = await Deck.switchRole(api, w.pick, w.target, {
-      cancelled: () => w.cancelled,
-      onState: (s) => steps[s.step] && text("role-wizard-status", steps[s.step]),
+      // Once the new role is saved to Flash, closing the wizard must not skip
+      // waiting for re-enumeration and migrating p1.ini → p2.ini.
+      cancelled: () => !w.committed && w.cancelled,
+      onState: (s) => {
+        if (s.step === "replug" || s.step === "migrate") w.committed = true;
+        if (steps[s.step]) setStatus(steps[s.step]);
+      },
     });
     w.done = true;
-    text(
-      "role-wizard-status",
-      `已切换为 ${w.target}P${result.migrated ? `，游戏绑定已迁移到 p${w.target}.ini` : ""}。重启游戏后生效。`,
+    const msg = `已切换为 ${w.target}P${result.migrated ? `，游戏绑定已迁移到 p${w.target}.ini` : ""}。重启游戏后生效。`;
+    setStatus(msg);
+    toast(
+      result.migrated
+        ? `手台已切换为 ${w.target}P，绑定已迁移到 p${w.target}.ini`
+        : `手台已切换为 ${w.target}P`,
     );
-    toast(`手台已切换为 ${w.target}P`);
   } catch (e) {
-    if (!w.cancelled) text("role-wizard-status", e.message);
+    if (!w.cancelled || w.committed) setStatus(e.message);
     throw e;
   } finally {
     w.running = false;
-    renderWizard();
+    if (wizard === w) renderWizard();
     await refresh().catch(() => {});
   }
 }

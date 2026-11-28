@@ -19,8 +19,9 @@ std::wstring environment(const wchar_t *name);
 std::string token();
 Json inspect_uf2(std::span<const uint8_t> bytes, const Json &manifest = {});
 // target_kind of the ArcDeckFwMeta inside the firmware currently on the board
-// behind an RP2040 BOOTSEL drive (read from its CURRENT.UF2 flash dump);
-// 0 = blank flash or firmware without a valid ArcDeck header.
+// behind an RP2040 BOOTSEL drive when CURRENT.UF2 is exposed; 0 for standard
+// RP2040 ROM drives (INFO_UF2.TXT + INDEX.HTM only), blank flash, or firmware
+// without a valid ArcDeck header.
 unsigned installed_target_kind(const Path &drive);
 // UF2 cross-flash gate. `recorded`: target_kind of the board Studio itself
 // sent to BOOTSEL (0 = none); `installed`: installed_target_kind() of the

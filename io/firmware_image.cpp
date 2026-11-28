@@ -223,7 +223,13 @@ Json inspect_uf2(std::span<const uint8_t> bytes, const Json &manifest) {
 unsigned installed_target_kind(const Path &drive) {
   const Handle input(CreateFileW((drive / L"CURRENT.UF2").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-  if (!input.valid()) throw std::runtime_error("无法读取启动盘的 CURRENT.UF2，不能确认板卡现有固件");
+  if (!input.valid()) {
+    const auto err = GetLastError();
+    // Standard RP2040 ROM BOOTSEL volumes expose only INFO_UF2.TXT and INDEX.HTM
+    // (RP2040 Datasheet §2.8.4–2.8.5), without a live CURRENT.UF2 flash dump.
+    if (err == ERROR_FILE_NOT_FOUND && std::filesystem::is_directory(drive)) return 0;
+    throw std::runtime_error("无法读取启动盘的 CURRENT.UF2，不能确认板卡现有固件");
+  }
   Bytes flash;
   std::array<uint8_t, 512> raw{};
   size_t next = 0;
