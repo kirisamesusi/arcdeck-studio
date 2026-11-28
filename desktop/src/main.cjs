@@ -15,7 +15,12 @@ const { Device } = require("./device.cjs");
 const { Discovery } = require("./discovery.cjs");
 const { validateConfig } = require("./protocol.cjs");
 const { parseConfigFile, serializeConfigFile } = require("./config-file.cjs");
-const { validateUF2, validateBootInfo, KIND_NAMES } = require("./uf2.cjs");
+const {
+  validateUF2,
+  installToBootsel,
+  BOARD_NAMES,
+  KIND_NAMES,
+} = require("./uf2.cjs");
 const { UF2_KIND } = require("./capabilities.js");
 const { preferences, validatePreferences } = require("./ui-model.js");
 const {
@@ -381,26 +386,43 @@ handle("install-firmware", async () => {
   if (result.canceled) return false;
   const root = path.resolve(result.filePaths[0]);
   if (!/^[A-Za-z]:\\$/.test(root)) throw Error("请选择启动盘根目录，例如 E:\\");
-  const info = await fs.readFile(path.join(root, "INFO_UF2.TXT"), "utf8");
-  if (!validateBootInfo(info))
-    throw Error("该目录不是 RP2040 ROM BOOTSEL 启动盘");
-  const confirm = await dialog.showMessageBox(win, {
-    type: "question",
-    buttons: ["取消", "写入固件"],
-    defaultId: 0,
-    cancelId: 0,
-    title: "确认更新",
-    message: `将 ${image.details.version}（${KIND_NAMES[image.details.targetKind]}）写入 ${root}`,
-    detail:
-      (expectedUpdate
-        ? ""
-        : "未从已连接设备进入 BOOTSEL：请确认这块板就是 " +
-          (image.details.targetKind === 1 ? "Curva 主控" : "Prime Zero Keys") +
-          "，固件类型必须与硬件一致。\n") +
-      "启动盘本身不提供应用序列号。请仅连接要升级的这一块 RP2040-Zero；写入会替换它的现有固件。",
+  // Same gate as the WebView2 host: the firmware already on the board
+  // (CURRENT.UF2 meta) or the BOOTSEL record names the hardware; only blank
+  // or non-ArcDeck boards ask the user, and a mismatch never writes.
+  const copied = await installToBootsel({
+    fs,
+    root,
+    bytes: image.bytes,
+    targetKind: image.details.targetKind,
+    recorded: expectedUpdate?.kind || 0,
+    askModel: async () =>
+      (
+        await dialog.showMessageBox(win, {
+          type: "question",
+          buttons: ["取消", BOARD_NAMES[1], BOARD_NAMES[2]],
+          defaultId: 0,
+          cancelId: 0,
+          title: "确认 BOOTSEL 板卡型号",
+          message:
+            "启动盘上的现有固件没有 ArcDeck 自识别信息（空白板或其他固件），无法自动确认硬件。",
+          detail: "请选择这块板实际的硬件；与所选 UF2 不符时不会写入。",
+        })
+      ).response,
+    confirm: async () =>
+      (
+        await dialog.showMessageBox(win, {
+          type: "question",
+          buttons: ["取消", "写入固件"],
+          defaultId: 0,
+          cancelId: 0,
+          title: "确认更新",
+          message: `将 ${image.details.version}（${KIND_NAMES[image.details.targetKind]}）写入 ${root} 的 ${BOARD_NAMES[image.details.targetKind]}`,
+          detail:
+            "启动盘本身不提供应用序列号。请仅连接要升级的这一块 RP2040-Zero；写入会替换它的现有固件。",
+        })
+      ).response === 1,
   });
-  if (confirm.response !== 1) return false;
-  await fs.writeFile(path.join(root, "ARCDECK.UF2"), image.bytes);
+  if (!copied) return false;
   return {
     copied: true,
     message:

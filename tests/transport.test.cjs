@@ -205,6 +205,114 @@ test("mock transport: four backends report the right state", async () => {
   }
 });
 
+test("mock transport: two 1P + one 2P — the 2P wizard is refused before any write", async () => {
+  const Deck = require("../desktop/src/deck-model.js");
+  for (const backend of ["curva", "prime-combo"]) {
+    const t = mock(backend, "dual-1p-2p");
+    await t.ready;
+    assert.equal(t.capabilities.rolePreflight, true);
+    const inv = await t.call("inventory");
+    const [group] = Deck.roleConflicts(inv);
+    assert.equal(group.role, 1);
+    assert.equal(group.boards.length, 2);
+    for (const b of group.boards) {
+      assert.match(Deck.roleSwitchBlocker(inv, b, 2), /2P 已有手台在线/);
+      await assert.rejects(
+        t.call("migrate-binding", { serial: b.serial, from: 1, to: 2, check: true }),
+        /2P 已有其他手台在线/,
+      );
+    }
+    await assert.rejects(Deck.switchRole(t, group.boards[0], 2), /2P 已有手台在线/);
+    assert.deepEqual(
+      (await t.call("inventory")).boards.map((b) => b.role),
+      [1, 1, 2],
+    );
+  }
+  // dual-1p (no third board): the preflight passes
+  const ok = mock("curva", "dual-1p");
+  const pair = (await ok.call("inventory")).boards;
+  assert.deepEqual(
+    await ok.call("migrate-binding", { serial: pair[1].serial, from: 1, to: 2, check: true }),
+    { ok: true, migrate: false },
+  );
+});
+
+test("mock transport: DIY hub — loose Keys need pairing and each PRIME opens on its own", async () => {
+  const Deck = require("../desktop/src/deck-model.js");
+  const t = mock("prime-combo", "diy-hub");
+  const inv = await t.call("inventory");
+  const guide = Deck.pairingGuide(inv);
+  assert.equal(guide.needed, true);
+  assert.equal(guide.keys.length, 2);
+  assert.match(guide.reason, /同一个 USB Hub/);
+  assert.deepEqual(inv.primes.map((p) => p.path), ["PRIME:1", "PRIME:2"]);
+  const keys = await t.call("connect", inv.boards[0].path);
+  assert.equal(keys.backend, "prime-keys-only");
+  assert.equal(keys.prime, null);
+  const touch = await t.call("connect", "PRIME:2");
+  assert.equal(touch.backend, "prime-touch-only");
+  assert.equal(touch.info, null);
+  assert.equal(touch.prime.port, "COM10");
+  assert.equal((await t.call("prime-read")).thresholds.length, 34);
+  await assert.rejects(t.call("action", "read"), /RP2040/);
+  await t.call("disconnect");
+});
+
+test("mock transport: touch-to-identify finds the PRIME board the player touches", async () => {
+  const Deck = require("../desktop/src/deck-model.js");
+  const t = T.create({
+    env: env({
+      ArcDeckMockHost: MockHost,
+      location: { search: "?transport=mock&backend=prime-combo&scenario=diy-hub" },
+    }),
+    timers: globalThis, // real 40 ms level stream
+  });
+  const { primes } = await t.call("inventory");
+  const found = await Deck.identifyTouch(t, primes, { listenMs: 1500, rounds: 1 });
+  assert.equal(found?.path, "PRIME:2");
+  // The first board is held by the game: it is skipped, the touched one found.
+  const busy = T.create({
+    env: env({
+      ArcDeckMockHost: MockHost,
+      location: { search: "?transport=mock&backend=prime-combo&scenario=diy-hub-busy" },
+    }),
+    timers: globalThis,
+  });
+  const failed = [];
+  const again = await Deck.identifyTouch(busy, (await busy.call("inventory")).primes, {
+    listenMs: 1500,
+    rounds: 1,
+    onError: (p, e) => failed.push([p.path, e.message]),
+  });
+  assert.equal(again?.path, "PRIME:2");
+  assert.deepEqual(failed, [["PRIME:1", "PRIME 游戏串口正在使用，请先退出游戏"]]);
+});
+
+test("mock transport: one-click 2P re-enumerates the board as 2P (double Curva, double Prime)", async () => {
+  const Deck = require("../desktop/src/deck-model.js");
+  // Saved roles take effect on the next tick instead of after 1.5 s.
+  const soon = { ...quietTimers, setTimeout: (fn) => setImmediate(fn) };
+  for (const backend of ["curva", "prime-combo"]) {
+    const t = T.create({
+      env: env({
+        ArcDeckMockHost: MockHost,
+        location: { search: `?transport=mock&backend=${backend}&scenario=dual-1p` },
+      }),
+      timers: soon,
+    });
+    const [group] = Deck.roleConflicts(await t.call("inventory"));
+    const steps = [];
+    const result = await Deck.switchRole(t, group.boards[1], 2, {
+      timers: { setTimeout: (fn) => setImmediate(fn) },
+      onState: (s) => steps.push(s.step),
+    });
+    assert.deepEqual(steps, ["check", "write", "replug", "migrate", "done"], backend);
+    assert.equal(result.board.serial, group.boards[1].serial);
+    assert.equal(result.board.role, 2);
+    assert.deepEqual(Deck.roleConflicts(await t.call("inventory")), [], backend);
+  }
+});
+
 test("mock transport: PRIME firmware with a wrong MD5 is blocked before flashing", async () => {
   const t = mock("prime-combo", "bad-md5");
   const file = await t.call("prime-firmware-choose");
@@ -213,4 +321,42 @@ test("mock transport: PRIME firmware with a wrong MD5 is blocked before flashing
   assert.equal(verdict.message, P.FIRMWARE_BLOCKED);
   const good = await mock("prime-combo").call("prime-firmware-choose");
   assert.equal(P.verifyFirmware(good).ok, true);
+});
+
+test("PRIME flash entry: a wrong MD5 never reaches ISP or erase, even if the page sends it", async () => {
+  const host = (scenario) =>
+    MockHost.create({ backend: "prime-combo", scenario, emit: () => {}, timers: quietTimers });
+  const request = (file, extra = {}) => [
+    { token: file.token, size: file.size, md5: file.md5, sha256: file.sha256, ...extra },
+  ];
+  const bad = host("bad-md5");
+  await bad.handle("connect", ["MOCK1"]);
+  const file = await bad.handle("prime-firmware-choose", []);
+  await assert.rejects(bad.handle("prime-firmware-flash", request(file)), /MD5 校验未通过/);
+  assert.deepEqual(bad.hidLog, []);
+  // A whitelisted pick with tampered hashes, a stale token or a replay is
+  // refused too; only the untouched pick is flashed (ISP → erase → write).
+  const good = host("");
+  await good.handle("connect", ["MOCK1"]);
+  let pick = await good.handle("prime-firmware-choose", []);
+  await assert.rejects(good.handle("prime-firmware-flash", request(pick, { md5: "0".repeat(32) })), /MD5/);
+  await assert.rejects(good.handle("prime-firmware-flash", request(pick)), /重新选择/); // token used up
+  pick = await good.handle("prime-firmware-choose", []);
+  await assert.rejects(good.handle("prime-firmware-flash", request(pick, { token: "forged" })), /重新选择/);
+  assert.deepEqual(good.hidLog, []);
+  pick = await good.handle("prime-firmware-choose", []);
+  assert.deepEqual(await good.handle("prime-firmware-flash", request(pick)), { started: true });
+  assert.deepEqual(good.hidLog.slice(0, 2), ["isp", "erase"]);
+});
+
+test("compatibility (Electron) host declares the BOOTSEL CURRENT.UF2 check", async () => {
+  const electron = { on() {}, call: async () => null };
+  const t = T.create({ env: env({ arcdeckHost: electron }) });
+  await t.ready;
+  assert.equal(t.capabilities.bootselVerify, true);
+  // Hosts without it (mock / unavailable) get no BOOTSEL write button.
+  for (const other of [mock("curva"), T.create({ env: env() })]) {
+    await other.ready;
+    assert.ok(!other.capabilities.bootselVerify, other.kind);
+  }
 });

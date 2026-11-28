@@ -42,7 +42,16 @@ C:\Users\admin\Documents\Codex\2026-10-26\new-chat\work
 
 ### 当前交付物
 
-以下路径均相对源码根目录；当前哈希与核心源文件清单见 `BASELINE_CURRENT.json`。
+ArcDeck M2B 起的当前交付物（相对源码根目录）：
+
+| 用途 | 文件 |
+|---|---|
+| WebView2 绿色发布目录（< 15 MB） | `release/ArcDeckStudio-win64/`（`node scripts/package-release.mjs --build` 生成，`--verify` 核对） |
+| RP2040 双目标固件 | `release/firmware/arcdeck-curva-zero-v1-0.2.0.uf2`、`arcdeck-prime-keys-v1-0.2.0.uf2` 及同名 `.uf2.json` |
+| 源码包 / 交接包 | `python scripts/package-artifacts.py`、`python scripts/package-handoff.py` |
+| 旧 alpha.4 负例固件（无自识别头，原始字节） | `tests/fixtures/arcdeck-legacy-no-meta-0.1.0-alpha.4.uf2`（仅测试用，不发布） |
+
+下表为 alpha.11 历史交付物，保留作对照（其中 alpha.4 固件已移到上面的测试夹具）；当时的哈希与核心源文件清单见 `BASELINE_CURRENT.json`。
 
 | 用途 | 文件 |
 |---|---|
@@ -330,7 +339,7 @@ Electron 的显示器尺寸已是逻辑像素，不再除一次 DPI。竖屏缩�
 
 旧 INI：`[Curva Settings]`、`[Thresholds]`、`[TouchSheet]`、`[Latency]`。其中 `ChannelN=分区` 是物理到逻辑的文件表示，导入时反转成内部逻辑到物理数组。旧延迟 0～9 仅元数据往返。
 
-新完整 INI 增加产品/schema、原始阈值、键码和设备字段，避免显示换算丢精度；默认导出它。schema-1 JSON 继续支持。重复映射、缺项、冲突的显示/原始阈值、错误产品标识要拒绝。完整示例：`docs/examples/curva-studio.ini`；原用户样本在本机 `C:\ccurva\curva.ini`，不能在导入时直接覆盖。
+新完整 INI 增加产品/schema、原始阈值、键码和设备字段，避免显示换算丢精度；默认导出它。schema-1 JSON 继续支持。重复映射、缺项、冲突的显示/原始阈值、错误产品标识要拒绝。完整示例：`docs/examples/arcdeck-studio.ini`（`[ArcDeck Studio] Product=arcdeck-curva-v1`；旧 `[Curva Studio] Product=curva-rp2040-zero-v1` 文件会被拒绝）；原用户样本在本机 `C:\ccurva\curva.ini`，不能在导入时直接覆盖。
 
 软件偏好文件位于 `app.getPath('userData')/preferences.json`，不要在新环境硬猜固定 AppData 子目录。旧偏好缺字段时合并默认；`lightingConfigured` 决定是否主动推送已保存偏好，首次连接可读取设备策略。升级不清空用户偏好。
 
@@ -490,7 +499,7 @@ if ($LASTEXITCODE -ne 0) { throw 'status LED 测试失败' }
 - 固件变化：递增 `firmware/src/main.c` 的 `VERSION` 和 `firmware/CMakeLists.txt` 的版本，例如 alpha.3 的 GP16。
 - 不因两端数字不同而强行统一；兼容性靠协议/schema/能力声明。
 
-上位机版本检查点：`package.json`、lockfile 根及根包版本、`index.html` 的顶部标签和页脚、`docs/examples/curva-studio.ini`、使用说明、README、新版本说明；自动检查的截图前缀也要一起更新。
+上位机版本检查点：`package.json`、lockfile 根及根包版本、`index.html` 的顶部标签和页脚、`docs/examples/arcdeck-studio.ini`、使用说明、README、新版本说明；自动检查的截图前缀也要一起更新。
 
 ### 按顺序交付
 

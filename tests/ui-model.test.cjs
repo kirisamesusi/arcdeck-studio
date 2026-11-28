@@ -49,3 +49,24 @@ test("keyboard listener maps U I O and F1/F2 to actual HID usages", () => {
   assert.equal(M.keyName(24), "U");
   assert.equal(M.keyUsage("ShiftLeft"), null);
 });
+test("overview statistics: 34-bit trigger bitmask and the zone they describe", () => {
+  const active = Array(34).fill(false);
+  assert.equal(M.triggerMask(active), "0x000000000");
+  active[0] = active[9] = true;
+  assert.equal(M.triggerMask(active), "0x000000201");
+  active[31] = true; // bit 31 must not turn the mask negative
+  assert.equal(M.triggerMask(active), "0x080000201");
+  active[32] = active[33] = true;
+  assert.equal(M.triggerMask(active), "0x380000201");
+  assert.equal(M.triggerMask(Array(34).fill(true)), "0x3FFFFFFFF");
+  assert.equal(M.triggerMask(null), "0x000000000");
+  // The selected zone wins; otherwise the strongest one; nothing → null.
+  const levels = Array(34).fill(0);
+  assert.equal(M.focusZone(null, levels), null);
+  levels[5] = 40;
+  levels[20] = 90;
+  assert.equal(M.focusZone(null, levels), 20);
+  assert.equal(M.focusZone(5, levels), 5);
+  assert.equal(M.focusZone(0, null), 0);
+  assert.equal(M.focusZone(null, null), null);
+});

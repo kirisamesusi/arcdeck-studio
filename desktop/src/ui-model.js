@@ -101,6 +101,31 @@
     for (; mask; mask >>>= 1) n += mask & 1;
     return n;
   }
+  // 34-zone trigger bitmask (bit i = zone i) as 0x + 9 hex digits.
+  function triggerMask(active) {
+    let lo = 0,
+      hi = 0;
+    for (let i = 0; i < 34; i++)
+      if (active?.[i]) {
+        if (i < 32) lo |= 1 << i;
+        else hi |= 1 << (i - 32);
+      }
+    return (
+      "0x" +
+      hi.toString(16).toUpperCase() +
+      (lo >>> 0).toString(16).toUpperCase().padStart(8, "0")
+    );
+  }
+  // Zone shown by the overview statistics: the selected zone, else the
+  // strongest one right now (null when nothing is selected or touched).
+  function focusZone(selected, levels) {
+    if (Number.isInteger(selected)) return selected;
+    let best = null;
+    (levels || []).forEach((v, i) => {
+      if (v > 0 && (best === null || v > levels[best])) best = i;
+    });
+    return best;
+  }
   const preferences = () => ({
     presenceMode: "auto",
     manualMask: 1023,
@@ -143,6 +168,8 @@
     keyName,
     presence,
     countBits,
+    triggerMask,
+    focusZone,
     preferences,
     validatePreferences,
   };

@@ -3,6 +3,7 @@
 // (ARCDECK_ROUNDTABLE_HANDOFF.md §4.5, decision D2). The 64-byte meta block in
 // .rodata is authoritative; a sibling .uf2.json is only a SHA-256 register.
 const crypto = require("node:crypto");
+const path = require("node:path");
 const FAMILY = 0xe48bff56,
   FLASH_BASE = 0x10000000,
   CONFIG_BASE = 0x101fe000,
@@ -185,9 +186,116 @@ function validateUF2(bytes, manifest = null, options = {}) {
 function validateBootInfo(s) {
   return /Board-ID:\s*RPI-RP2\b/.test(s) && /UF2 Bootloader/.test(s);
 }
+// CURRENT.UF2 is the RP2040 ROM's live flash dump. Its first MiB of flash (far
+// past any ArcDeck image) is scanned for the installed firmware's meta.
+const INSTALLED_SCAN = 1024 * 1024,
+  INSTALLED_READ = (INSTALLED_SCAN / 256) * 512;
+const UNREADABLE = "无法读取启动盘的 CURRENT.UF2，不能确认板卡现有固件";
+// `bytes`: the start of CURRENT.UF2 (at most INSTALLED_READ bytes, shorter
+// only when the file itself ended there; see readInstalled). Returns the
+// installed target_kind, or 0 for a blank board (boot2 erased) or a complete
+// scan without a valid ArcDeck header. An empty, truncated or malformed dump
+// throws: a read failure must never pass for an unknown board.
+// Mirrors io/firmware_image.cpp installed_target_kind().
+function installedTargetKind(bytes) {
+  const b = Buffer.from(bytes).subarray(0, INSTALLED_READ);
+  if (!b.length) throw Error("CURRENT.UF2 为空，不能确认板卡现有固件");
+  if (b.length % 512) throw Error("CURRENT.UF2 读取不完整，不能确认板卡现有固件");
+  const flash = Buffer.alloc(b.length / 2);
+  let next = 0;
+  for (let i = 0; i < b.length / 512; i++) {
+    const p = b.subarray(i * 512, (i + 1) * 512);
+    if (
+      p.readUInt32LE(0) !== 0x0a324655 ||
+      p.readUInt32LE(4) !== 0x9e5d5157 ||
+      p.readUInt32LE(508) !== 0x0ab16f30 ||
+      p.readUInt32LE(16) !== 256 ||
+      p.readUInt32LE(12) !== FLASH_BASE + i * 256
+    )
+      throw Error("CURRENT.UF2 格式无效，不能确认板卡现有固件");
+    p.copy(flash, i * 256, 32, 32 + 256);
+    const covered = (i + 1) * 256;
+    // RP2040 always boots through the 256-byte boot2 stage: erased = blank.
+    if (i === 0 && flash.subarray(0, 256).every((v) => v === 0xff)) return 0;
+    for (; next + META_SIZE <= covered; next += 4) {
+      if (!flash.subarray(next, next + MAGIC.length).equals(MAGIC)) continue;
+      // A damaged header proves nothing about the hardware; keep looking.
+      const meta = decodeMeta(flash.subarray(next, next + META_SIZE));
+      try {
+        if (meta) return checkMeta(meta).targetKind;
+      } catch {}
+    }
+  }
+  return 0;
+}
+// Reads the start of CURRENT.UF2 with exact end-of-file detection, so an I/O
+// error is reported as such instead of looking like a short file.
+async function readInstalled(fsp, file) {
+  const handle = await fsp.open(file, "r");
+  try {
+    const buffer = Buffer.alloc(INSTALLED_READ);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    return buffer.subarray(0, length);
+  } finally {
+    await handle.close();
+  }
+}
+// Cross-flash gate. `recorded`: target_kind of the board Studio itself sent
+// to BOOTSEL (0 = none); `installed`: installedTargetKind() of the drive.
+// "ask" only when neither identifies the hardware (blank / non-ArcDeck board).
+function bootselGate(target, recorded, installed) {
+  if ((installed && installed !== target) || (recorded && recorded !== target))
+    return "block";
+  return installed || recorded ? "write" : "ask";
+}
+const BOARD_NAMES = Object.freeze({ 1: "Curva 主控", 2: "Prime Zero Keys" });
+// BOOTSEL write for hosts without the native gate (Electron compatibility
+// host); same order as io/studio_backend.cpp. Nothing is written unless the
+// folder is an RP2040 ROM BOOTSEL drive, CURRENT.UF2 was read completely and
+// neither the installed firmware nor the BOOTSEL record names other hardware.
+//   fs: node:fs/promises-like {readFile, open, writeFile}
+//   askModel(): Promise<0 | 1 | 2> board model chosen by the user (0 = cancel)
+//   confirm({gate, installed}): Promise<boolean> final confirmation
+// Resolves true once ARCDECK.UF2 was written, false when the user cancelled.
+async function installToBootsel({ fs: fsp, root, bytes, targetKind, recorded = 0, askModel, confirm }) {
+  if (!KIND_NAMES[targetKind]) throw Error("请先选择并校验 UF2 固件");
+  const info = await fsp.readFile(path.join(root, "INFO_UF2.TXT"), "utf8").catch(() => "");
+  if (!validateBootInfo(info)) throw Error("该目录不是 RP2040 ROM BOOTSEL 启动盘");
+  let current;
+  try {
+    current = await readInstalled(fsp, path.join(root, "CURRENT.UF2"));
+  } catch {
+    throw Error(UNREADABLE);
+  }
+  const installed = installedTargetKind(current);
+  const gate = bootselGate(targetKind, recorded, installed);
+  if (gate === "block") {
+    const owner = installed && installed !== targetKind ? installed : recorded;
+    throw Error(`这块板属于${BOARD_NAMES[owner]}，与所选 UF2 不符，已阻止跨硬件刷写`);
+  }
+  if (gate === "ask") {
+    const model = await askModel();
+    if (!model) return false;
+    if (model !== targetKind) throw Error("UF2 与所选板卡不符，已阻止刷写");
+  }
+  if (!(await confirm({ gate, installed }))) return false;
+  await fsp.writeFile(path.join(root, "ARCDECK.UF2"), bytes);
+  return true;
+}
 module.exports = {
   validateUF2,
   validateBootInfo,
+  installedTargetKind,
+  readInstalled,
+  bootselGate,
+  installToBootsel,
+  BOARD_NAMES,
+  INSTALLED_READ,
   encodeMeta,
   decodeMeta,
   findMeta,

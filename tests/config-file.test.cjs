@@ -160,3 +160,33 @@ test("configuration files are isolated per backend (§6.2)", () => {
   );
   assert.throws(() => parseConfigFile("{}", defaults(), "none"), /未连接/);
 });
+
+test("the shipped docs/examples/arcdeck-studio.ini imports on Curva and nowhere else", () => {
+  const example = fs.readFileSync(
+    path.join(__dirname, "../docs/examples/arcdeck-studio.ini"),
+    "utf8",
+  );
+  assert.match(example, /^\[ArcDeck Studio\]\r?\nProduct=arcdeck-curva-v1\r?$/m);
+  assert.ok(!/curva-studio|curva-rp2040-zero|\[Curva Studio\]/.test(example));
+  const parsed = parseConfigFile(example, defaults(), "curva");
+  assert.equal(parsed.format, "ini");
+  assert.equal(parsed.config.threshold[0], 1263); // [RawThresholds] A1, exact
+  assert.equal(parsed.config.role, 1);
+  assert.equal(new Set(parsed.config.map).size, 34);
+  for (const backend of ["prime-combo", "prime-keys-only", "prime-touch-only"])
+    assert.throws(() => parseConfigFile(example, defaults(), backend));
+  // The pre-rename example (old section and product id) is refused.
+  const legacy = example
+    .replace("[ArcDeck Studio]", "[Curva Studio]")
+    .replace("Product=arcdeck-curva-v1", "Product=curva-rp2040-zero-v1");
+  assert.throws(() => parseConfigFile(legacy, defaults(), "curva"), /旧版 Curva Studio/);
+  assert.throws(
+    () =>
+      parseConfigFile(
+        example.replace("Product=arcdeck-curva-v1", "Product=curva-rp2040-zero-v1"),
+        defaults(),
+        "curva",
+      ),
+    /型号或版本不匹配/,
+  );
+});

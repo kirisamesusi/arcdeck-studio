@@ -257,6 +257,18 @@ test("advanced parameters: ACC LUT, A-zone delay, report rate, filters, BaseTune
   assert.doesNotThrow(() =>
     P.validateAdvanced("baseTune", { idleDiv: 4, touchDiv: 64, quietPct: 0 }, "4.28"),
   );
+  // Same 1..9999 divisor bound as the native 0x59 writer (io/studio_prime.cpp)
+  assert.equal(P.BASE_TUNE_DIV_MAX, 9999);
+  assert.doesNotThrow(() =>
+    P.validateAdvanced("baseTune", { idleDiv: 9999, touchDiv: 1, quietPct: 100 }, "4.28"),
+  );
+  for (const bad of [
+    { idleDiv: 10000, touchDiv: 64, quietPct: 0 },
+    { idleDiv: 4, touchDiv: 65535, quietPct: 0 },
+    { idleDiv: 0, touchDiv: 64, quietPct: 0 },
+    { idleDiv: 4, touchDiv: 64, quietPct: 101 },
+  ])
+    assert.throws(() => P.validateAdvanced("baseTune", bad, "4.28"), /1～9999/);
   assert.doesNotThrow(() => P.validateAdvanced("agc", false, "4.28"));
   assert.throws(() => P.validateAdvanced("pwm", 1, "4.28"), /未知/);
 });

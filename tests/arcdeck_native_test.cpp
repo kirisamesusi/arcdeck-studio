@@ -1,3 +1,4 @@
+#include "../io/firmware_image.hpp"
 #include "../io/prime.hpp"
 #include "../io/studio_config.hpp"
 
@@ -12,8 +13,8 @@ using namespace arcdeck;
 
 namespace {
 template<class Fn>
-bool rejected(Fn operation) {
-  try { operation(); } catch (const std::runtime_error &) { return true; }
+bool rejected(Fn operation, std::string_view reason = {}) {
+  try { operation(); } catch (const std::runtime_error &e) { return std::string_view(e.what()).find(reason) != std::string_view::npos; }
   return false;
 }
 
@@ -65,6 +66,47 @@ int main() {
     write_le(damaged, 512 + 12, 0x101fe000, 4);
     assert(rejected([&] { inspect_uf2(damaged); }));
   }
+  // BOOTSEL drive: CURRENT.UF2 (live flash dump) names the installed hardware.
+  const auto drive = std::filesystem::temp_directory_path() / ("arcdeck-bootsel-" + token());
+  std::filesystem::create_directories(drive);
+  const auto current = drive / L"CURRENT.UF2";
+  for (const unsigned kind : {1u, 2u}) {
+    const auto installed = fake_uf2(kind);
+    write_file(current, installed);
+    assert(installed_target_kind(drive) == kind);
+  }
+  auto blank = fake_uf2(1);
+  std::fill(blank.begin() + 32, blank.begin() + 32 + 256, uint8_t(0xff));  // erased boot2
+  write_file(current, blank);
+  assert(installed_target_kind(drive) == 0);
+  auto foreign = fake_uf2(2);
+  foreign[512 + 32 + 17] ^= 1;  // header CRC broken: no ArcDeck identity
+  write_file(current, foreign);
+  assert(installed_target_kind(drive) == 0);
+  const Bytes truncated(100);
+  write_file(current, truncated);
+  assert(rejected([&] { installed_target_kind(drive); }));
+  // One good block, then the read stops mid-block (before the meta): that is a
+  // failed read, never "no ArcDeck header" (which would allow a first flash).
+  auto partial = fake_uf2(2);
+  partial.resize(512 + 100);
+  write_file(current, partial);
+  assert(rejected([&] { installed_target_kind(drive); }));
+  // A dump that ends cleanly on a block boundary was scanned completely.
+  partial.resize(512);
+  write_file(current, partial);
+  assert(installed_target_kind(drive) == 0);
+  std::filesystem::remove_all(drive);
+  assert(rejected([&] { installed_target_kind(drive); }));
+  // Cross-flash gate: installed meta or the Studio BOOTSEL record must agree.
+  assert(bootsel_gate(1, 0, 2) == FlashGate::block);
+  assert(bootsel_gate(2, 0, 1) == FlashGate::block);
+  assert(bootsel_gate(1, 2, 0) == FlashGate::block);
+  assert(bootsel_gate(2, 2, 1) == FlashGate::block);
+  assert(bootsel_gate(1, 0, 1) == FlashGate::write);
+  assert(bootsel_gate(2, 2, 0) == FlashGate::write);
+  assert(bootsel_gate(2, 2, 2) == FlashGate::write);
+  assert(bootsel_gate(1, 0, 0) == FlashGate::ask);
   const Bytes unauthorised{0, 1, 2, 3};
   assert(rejected([&] { verify_prime_image(unauthorised, prime_image_info(unauthorised)); }));
   bool confirmation = false;
@@ -73,6 +115,34 @@ int main() {
     no_device.flash(unauthorised, prime_image_info(unauthorised), {}, [&] { confirmation = true; return true; });
   }));
   assert(!confirmation);
+  // PRIME .bin: an online manifest only helps when size, MD5 and SHA-256 all
+  // match the bytes; any mismatch stops before the confirmation and ISP steps.
+  {
+    const Bytes image{1, 2, 3, 4, 5, 6, 7, 8};
+    const auto info = prime_image_info(image);
+    const auto online = [&](std::string md5, std::string sha) {
+      return Json(Object{{"schema", 1}, {"device", "prime-touch-stm32"},
+        {"releases", Array{Object{{"version", "9.99"}, {"filename", "test.bin"}, {"size", image.size()},
+                                  {"md5", std::move(md5)}, {"sha256", std::move(sha)}}}}});
+    };
+    const auto md5 = info.get("md5").string(), sha = info.get("sha256").string();
+    verify_prime_image(image, info, online(md5, sha));
+    assert(rejected([&] { verify_prime_image(image, info); }));
+    assert(rejected([&] { verify_prime_image(image, info, online(std::string(32, '0'), sha)); }));
+    assert(rejected([&] { verify_prime_image(image, info, online(md5, std::string(64, '0'))); }));
+    auto tampered = info;
+    tampered["md5"] = std::string(32, '0');  // picker token no longer matches the bytes
+    assert(rejected([&] { verify_prime_image(image, tampered, online(md5, sha)); }));
+    Prime located{};
+    located.location = L"PCIROOT(0)#USB(1)";
+    PrimeChannel board(located);
+    // Refused at the hash gate itself: confirm() precedes every HID write, so
+    // neither the ISP switch nor the 0x8A erase command was ever sent.
+    for (const auto &manifest : {online(std::string(32, '0'), sha), online(md5, std::string(64, '0'))})
+      assert(rejected([&] { board.flash(image, info, manifest, [&] { confirmation = true; return true; }); },
+                      "MD5 校验未通过"));
+    assert(!confirmation);
+  }
   Bytes delays(16);
   delays[0] = 0x80;
   delays[1] = 0xe8;
@@ -92,5 +162,6 @@ int main() {
     assert(parse_config(text, config, "curva").get("config").dump() == config.dump());
     assert(rejected([&] { parse_config(text, config, "prime-keys-only"); }));
   }
-  std::puts("PASS: native JSON and configuration, UF2 identity and protected sectors, PRIME whitelist and 0x5B");
+  std::puts("PASS: native JSON and configuration, UF2 identity and protected sectors, BOOTSEL cross-flash gate, "
+            "PRIME whitelist and 0x5B");
 }

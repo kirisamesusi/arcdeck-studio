@@ -14,7 +14,8 @@
     OPT_PRESS_WINDOW_MS = 900,
     UNIFORM_TARGET_OUT = 100,
     UNIFORM_IDLE_MARGIN = 1,
-    A_DELAY_MAX = 1000;
+    A_DELAY_MAX = 1000,
+    BASE_TUNE_DIV_MAX = 9999;
   const FACTORY = Object.freeze({
     thresholds: Object.freeze([
       54, 42, 54, 54, 46, 47, 54, 54, 68, 40, 40, 70, 58, 42, 50, 50, 49, 49, 42,
@@ -334,12 +335,13 @@
           throw Error("基线追踪参数无效");
         return value;
       case "baseTune":
+        // Same bounds the native host enforces for 0x59 (io/studio_prime.cpp).
         if (
-          !isInt(value?.idleDiv, 1, 65535) ||
-          !isInt(value.touchDiv, 1, 65535) ||
+          !isInt(value?.idleDiv, 1, BASE_TUNE_DIV_MAX) ||
+          !isInt(value.touchDiv, 1, BASE_TUNE_DIV_MAX) ||
           !isInt(value.quietPct, 0, 100)
         )
-          throw Error("BaseTune 参数无效");
+          throw Error(`BaseTune 参数无效（除数 1～${BASE_TUNE_DIV_MAX}，静默比例 0～100%）`);
         return value;
       default:
         throw Error("未知的 PRIME 高级参数");
@@ -415,6 +417,7 @@
     UNIFORM_TARGET_OUT,
     UNIFORM_IDLE_MARGIN,
     A_DELAY_MAX,
+    BASE_TUNE_DIV_MAX,
     FACTORY,
     PRESET_FACTORS,
     FILTER_LEVELS,

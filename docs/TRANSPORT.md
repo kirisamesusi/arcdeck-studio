@@ -36,14 +36,14 @@
 
 | op | args | result |
 |---|---|---|
-| `hello` | `[{v:1, client:"arcdeck-studio"}]` | `{v:1, host, capabilities:{desktop:true, prime:true, roleRestart:true}}` |
+| `hello` | `[{v:1, client:"arcdeck-studio"}]` | `{v:1, host, capabilities:{desktop:true, prime:true, roleRestart:true, rolePreflight:true, bootselVerify:true}}` |
 | `inventory` | `[]` | `{boards:[Board], primes:[Prime], unavailable?:bool}` |
 | `ports` | `[]` | 兼容保留 |
 | `connect` | `[path]`（Board.path 或 Prime.path） | `ConnectionState`（同时推送 `connection` 事件） |
 | `disconnect` | `[]` | `true` |
 | `action` | `[name, arg?]`：`read` `apply` `save` `calibrate` `psoc-link-read` `psoc-link-apply` `lighting-read` `lighting-apply` `maintenance` `lights` `bootsel` `restart` | 设备读回 |
 | `bind-board` | `[boardPath, "auto"\|"psoc"\|primeLocation]` | `bool`（写 `%LOCALAPPDATA%\ArcDeck\p1.ini/p2.ini`） |
-| `migrate-binding` | `[{serial, from, to}]` | `bool`：双 1P 向导改角色后把 `p<from>.ini` 迁到 `p<to>.ini`；目标角色已绑定其他手台时报错 |
+| `migrate-binding` | `[{serial, from, to, check?}]` | `bool`：双 1P 向导改角色后把 `p<from>.ini` 迁到 `p<to>.ini`；目标角色已绑定其他手台时报错。`check:true`（`rolePreflight`）为写入角色**之前**的预检，不改任何文件：该板仍在 `from`、`to` 没有其他在线手台、`p<to>.ini` 未绑定其他手台或触摸板、两个角色都不在游戏中，通过时返回 `{ok:true, migrate}`，否则报错 |
 | `export-config` | `[payload, metadata, format]` | `bool` |
 | `import-config` | `[base\|null]` | `{config?, prime?, metadata?, format, note}` 或 `null`（取消） |
 | `export-csv` | `[rows]` | `bool` |
@@ -71,7 +71,9 @@
 `Board`：`{role, serial, declaresPrime, path, location, hub, hid, live, pinned, selected, primePort, pairNeeded, primeLocation, backend:"psoc"|"prime", label, offline?}`。
 `Prime`：`{port, location, hub, path?}`；`path` 存在表示可不经 Prime Keys 单独连接（`prime-touch-only`）。
 
-双 1P 向导保存目标板的新角色后调用 `action("restart")`。宿主发送管理协议 v1 的命令 `17`，前端等待同一序列号以 PID `0x52A6` 重新枚举后迁移绑定。
+双 1P 向导先用最新 `inventory` 与 `migrate-binding {check:true}` 预检（目标角色已被其他在线手台占用或已绑定其他手台时直接拒绝，**不写设备**），再保存目标板的新角色并调用 `action("restart")`。宿主发送管理协议 v1 的命令 `17`，前端等待同一序列号以 PID `0x52A6` 重新枚举后迁移绑定。
+
+无 Hub 散件配对（§6.4 场景 4）：前端依次 `connect(Prime.path)` 每块 PRIME 触摸板并开启 `prime-stream`，用户“摸一下”时 `prime-levels.active` 出现触发的那块即为目标，随后预选为 `bind-board` 的触摸来源；按键板仍用“拍键识别”。打不开的候选（已拔出或被游戏占用）会被跳过并提示，其余候选继续探测。识别结果按 Prime Keys 序列号分别记录：切换到另一块 Prime Keys 时不会沿用上一块的触摸来源。
 
 ### 3.2 PRIME Touch（宿主与 `ArcDeckDiscover --prime-bridge` 共用原生 64B HID 实现）
 
@@ -106,4 +108,5 @@
 ## 5. 固件门禁（宿主与前端双重执行）
 
 - **RP2040 UF2**：宿主用 `uf2.cjs` 同等逻辑解析 UF2 块内嵌 `ARCDECKFWv1\0` Meta（恰好 1 个、CRC32 正确）；已连接设备时 `target_kind` 必须等于 `capabilities.js` 的 `UF2_KIND[backend]`（Curva = 1，Prime Keys = 2）。不一致直接拒绝，不提供强制覆盖。前端再次比对并禁用写入步骤。
+- **BOOTSEL 写盘（`install-firmware`，`bootselVerify`）**：宿主读取所选启动盘的 `CURRENT.UF2`（RP2040 ROM 导出的当前 Flash），在其中查找有效的 `ArcDeckFwMeta`。现有固件的 `target_kind` 或 Studio 本次进入 BOOTSEL 时记录的型号与 UF2 不一致时直接拒绝、**不写盘**；只有 boot2 已擦除的空白板或完整读取后确实没有 ArcDeck 自识别头的板，才让用户确认实际硬件型号（首刷）；`CURRENT.UF2` 读取失败、短读或格式异常一律拒绝，不当作“未知板卡”。兼容（Electron）宿主经 `uf2.cjs installToBootsel()` 执行同一门禁；宿主未声明 `bootselVerify` 时前端禁用写盘按钮。
 - **PRIME .bin**：前端 `prime-model.js verifyFirmware()` 以大小 + MD5 + SHA-256 三者同时匹配（在线清单或内置白名单）为准；宿主在 `prime-firmware-flash` 时必须对 `token` 指向的同一份内存重新计算并比对，再检查 BL `reply[2] == 0x77`，否则不得发送 `0x8A` 擦除。

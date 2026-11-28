@@ -9,6 +9,10 @@ const path = require("node:path");
 const {
   validateUF2,
   validateBootInfo,
+  installedTargetKind,
+  bootselGate,
+  installToBootsel,
+  INSTALLED_READ,
   encodeMeta,
   decodeMeta,
   crc32,
@@ -196,16 +200,24 @@ test("block format, family and reserved configuration sectors", () => {
   assert.equal(validateBootInfo("Board-ID: RPI-RP2350"), false);
 });
 
+test("pre-ArcDeck firmware (legacy fixture, original bytes) is refused", () => {
+  const file = path.join(__dirname, "fixtures/arcdeck-legacy-no-meta-0.1.0-alpha.4.uf2");
+  const bytes = fs.readFileSync(file);
+  const register = JSON.parse(fs.readFileSync(file + ".json", "utf8"));
+  assert.equal(crypto.createHash("sha256").update(bytes).digest("hex"), register.sha256);
+  assert.throws(() => validateUF2(bytes), /自识别/);
+  assert.throws(() => validateUF2(bytes, register), /自识别/);
+  // Flashed on a board, it does not identify the hardware: first-flash rules.
+  assert.equal(installedTargetKind(bytes.subarray(0, INSTALLED_READ)), 0);
+});
+
 test("released UF2 files carry a valid meta matching their manifest", () => {
   const dir = path.join(__dirname, "../release/firmware");
   const kinds = new Set();
   for (const name of fs.readdirSync(dir).filter((f) => f.endsWith(".uf2"))) {
     const bytes = fs.readFileSync(path.join(dir, name));
-    if (!name.startsWith("arcdeck-")) {
-      // Pre-ArcDeck builds (e.g. curva alpha.4) must be refused.
-      assert.throws(() => validateUF2(bytes), /自识别/);
-      continue;
-    }
+    // Only self-identifying ArcDeck images are published.
+    assert.match(name, /^arcdeck-/);
     const expected = name.startsWith(KEYS.targetId + "-") ? KEYS : CURVA;
     const otherKind = expected === KEYS ? CURVA.targetKind : KEYS.targetKind;
     const options = { expectKind: expected.targetKind };
@@ -224,4 +236,140 @@ test("released UF2 files carry a valid meta matching their manifest", () => {
     kinds.add(info.targetKind);
   }
   assert.deepEqual(kinds, new Set([CURVA.targetKind, KEYS.targetKind]));
+});
+
+// ---- BOOTSEL drive gate of the compatibility (Electron) host ----
+const INFO = "UF2 Bootloader v3.0\nModel: Raspberry Pi RP2\nBoard-ID: RPI-RP2\n";
+// CURRENT.UF2 of a board running firmware with `meta` (null = non-ArcDeck).
+const dump = (meta, at = 512, size = 4096) => uf2(firmware(meta, at, size));
+const blank = () => uf2(Buffer.alloc(4096, 0xff));
+// In-memory BOOTSEL drive (no temp directory): files by base name; reads of
+// CURRENT.UF2 return at most 4 KiB and fail with EIO from byte `failAt` on.
+function bootselDrive(files, failAt = Infinity) {
+  const writes = [];
+  const get = (p) => {
+    const value = files[path.basename(p)];
+    if (value === undefined) throw Object.assign(Error("ENOENT " + p), { code: "ENOENT" });
+    return value;
+  };
+  return {
+    writes,
+    readFile: async (p) => String(get(p)),
+    async open(p) {
+      const data = Buffer.from(get(p));
+      return {
+        async read(buffer, offset, length, position) {
+          if (position >= failAt) throw Object.assign(Error("EIO"), { code: "EIO" });
+          const n = Math.max(0, Math.min(length, 4096, data.length - position));
+          data.copy(buffer, offset, position, position + n);
+          return { bytesRead: n, buffer };
+        },
+        close: async () => {},
+      };
+    },
+    writeFile: async (p, bytes) => void writes.push([path.basename(p), Buffer.from(bytes)]),
+  };
+}
+const CURVA_UF2 = uf2(firmware(CURVA)),
+  KEYS_UF2 = uf2(firmware(KEYS));
+function install(files, { targetKind = 1, recorded = 0, model = 0, confirm = true, failAt } = {}) {
+  const drive = bootselDrive(files, failAt),
+    asked = [],
+    confirmed = [];
+  const run = installToBootsel({
+    fs: drive,
+    root: "E:\\",
+    bytes: targetKind === 1 ? CURVA_UF2 : KEYS_UF2,
+    targetKind,
+    recorded,
+    askModel: async () => (asked.push(true), model),
+    confirm: async (x) => (confirmed.push(x), confirm),
+  });
+  return { drive, asked, confirmed, run };
+}
+
+test("CURRENT.UF2 names the installed hardware; unreadable dumps never pass as unknown", () => {
+  assert.equal(installedTargetKind(dump(CURVA)), 1);
+  assert.equal(installedTargetKind(dump(KEYS)), 2);
+  assert.equal(installedTargetKind(dump(KEYS, 224)), 2); // straddles two blocks
+  assert.equal(installedTargetKind(dump(null)), 0); // non-ArcDeck firmware
+  assert.equal(installedTargetKind(blank()), 0); // boot2 erased
+  const damaged = firmware(CURVA);
+  damaged[512 + 30] ^= 0xff; // header CRC broken: proves nothing
+  assert.equal(installedTargetKind(uf2(damaged)), 0);
+  assert.throws(() => installedTargetKind(Buffer.alloc(0)), /为空/);
+  assert.throws(() => installedTargetKind(dump(CURVA).subarray(0, 700)), /不完整/);
+  assert.throws(
+    () => installedTargetKind(uf2(firmware(CURVA), (p, i) => i === 1 && p.writeUInt32LE(0x10000000, 12))),
+    /格式无效/,
+  );
+  // Same truth table as io/firmware_image.cpp bootsel_gate().
+  for (const [target, recorded, installed, gate] of [
+    [1, 0, 2, "block"],
+    [2, 0, 1, "block"],
+    [1, 2, 0, "block"],
+    [2, 2, 1, "block"],
+    [1, 0, 1, "write"],
+    [2, 2, 0, "write"],
+    [2, 2, 2, "write"],
+    [1, 0, 0, "ask"],
+  ])
+    assert.equal(bootselGate(target, recorded, installed), gate);
+});
+
+test("compatibility host: other hardware's board, bad drive or failed read → zero writes", async () => {
+  // CURRENT.UF2 runs the other target's firmware: blocked before any question.
+  for (const [targetKind, installed] of [[1, KEYS], [2, CURVA]]) {
+    const t = install({ "INFO_UF2.TXT": INFO, "CURRENT.UF2": dump(installed) }, { targetKind, model: targetKind });
+    await assert.rejects(t.run, /已阻止跨硬件刷写/);
+    assert.deepEqual([t.drive.writes, t.asked, t.confirmed], [[], [], []]);
+  }
+  // Studio sent a Prime Keys board to BOOTSEL: a Curva UF2 is refused even
+  // when the board looks blank.
+  const recorded = install({ "INFO_UF2.TXT": INFO, "CURRENT.UF2": blank() }, { targetKind: 1, recorded: 2, model: 1 });
+  await assert.rejects(recorded.run, /Prime Zero Keys.*已阻止跨硬件刷写/);
+  assert.deepEqual([recorded.drive.writes, recorded.asked], [[], []]);
+  // The other board's meta lies beyond an I/O error: never "unknown board".
+  const far = dump(KEYS, 65536, 131072);
+  for (const [files, failAt, pattern] of [
+    [{ "CURRENT.UF2": dump(CURVA) }, undefined, /不是 RP2040 ROM BOOTSEL/],
+    [{ "INFO_UF2.TXT": "UF2 Bootloader\nBoard-ID: RPI-RP2350", "CURRENT.UF2": dump(CURVA) }, undefined, /不是 RP2040/],
+    [{ "INFO_UF2.TXT": INFO }, undefined, /无法读取启动盘的 CURRENT\.UF2/],
+    [{ "INFO_UF2.TXT": INFO, "CURRENT.UF2": far }, 8192, /无法读取启动盘的 CURRENT\.UF2/],
+    [{ "INFO_UF2.TXT": INFO, "CURRENT.UF2": far.subarray(0, 4096 + 100) }, undefined, /不完整/],
+    [{ "INFO_UF2.TXT": INFO, "CURRENT.UF2": Buffer.alloc(0) }, undefined, /为空/],
+  ]) {
+    const t = install(files, { targetKind: 1, model: 1, failAt });
+    await assert.rejects(t.run, pattern);
+    assert.deepEqual([t.drive.writes, t.asked, t.confirmed], [[], [], []]);
+  }
+  // Without the I/O error the same dump is identified and blocked.
+  const whole = install({ "INFO_UF2.TXT": INFO, "CURRENT.UF2": far }, { targetKind: 1, model: 1 });
+  await assert.rejects(whole.run, /已阻止跨硬件刷写/);
+  assert.deepEqual(whole.drive.writes, []);
+});
+
+test("compatibility host: matching or user-identified boards are written exactly once", async () => {
+  const same = install({ "INFO_UF2.TXT": INFO, "CURRENT.UF2": dump(CURVA) }, { targetKind: 1 });
+  assert.equal(await same.run, true);
+  assert.equal(same.asked.length, 0);
+  assert.deepEqual(same.confirmed, [{ gate: "write", installed: 1 }]);
+  assert.deepEqual(same.drive.writes, [["ARCDECK.UF2", CURVA_UF2]]);
+  // Blank or non-ArcDeck board: the user names the model before anything else.
+  for (const current of [blank(), dump(null)]) {
+    const files = { "INFO_UF2.TXT": INFO, "CURRENT.UF2": current };
+    const ok = install(files, { targetKind: 2, model: 2 });
+    assert.equal(await ok.run, true);
+    assert.equal(ok.asked.length, 1);
+    assert.deepEqual(ok.drive.writes, [["ARCDECK.UF2", KEYS_UF2]]);
+    const wrong = install(files, { targetKind: 2, model: 1 });
+    await assert.rejects(wrong.run, /UF2 与所选板卡不符/);
+    assert.deepEqual([wrong.drive.writes, wrong.confirmed], [[], []]);
+    const cancelled = install(files, { targetKind: 2, model: 0 });
+    assert.equal(await cancelled.run, false);
+    assert.deepEqual([cancelled.drive.writes, cancelled.confirmed], [[], []]);
+  }
+  const declined = install({ "INFO_UF2.TXT": INFO, "CURRENT.UF2": dump(KEYS) }, { targetKind: 2, confirm: false });
+  assert.equal(await declined.run, false);
+  assert.deepEqual(declined.drive.writes, []);
 });

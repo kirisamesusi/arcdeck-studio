@@ -4,6 +4,8 @@ firmware/build/
 io/out/
 host/out/
 release/ArcDeckStudio-win64/
+release/ArcDeckStudio-win64.staging/
+release/ArcDeckStudio-win64.old/
 release/desktop-*/
 *.zip
 *.log

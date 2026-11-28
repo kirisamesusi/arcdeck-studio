@@ -8,6 +8,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test ../tests/*.test.cjs",
+    "e2e": "electron src/e2e-mock.cjs",
     "package": "node package.mjs",
     "release": "node ../scripts/package-release.mjs"
   },

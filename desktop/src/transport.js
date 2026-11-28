@@ -143,7 +143,8 @@
     for (const name of EVENTS) host.on(name, (data) => emit(name, data));
     return {
       kind: "electron",
-      capabilities: { desktop: true, prime: false },
+      // main.cjs gates BOOTSEL writes on CURRENT.UF2 (uf2.cjs installToBootsel)
+      capabilities: { desktop: true, prime: false, bootselVerify: true },
       call: (op, args) => host.call(op, ...args),
     };
   }

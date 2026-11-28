@@ -18,6 +18,15 @@ Path app_data();
 std::wstring environment(const wchar_t *name);
 std::string token();
 Json inspect_uf2(std::span<const uint8_t> bytes, const Json &manifest = {});
+// target_kind of the ArcDeckFwMeta inside the firmware currently on the board
+// behind an RP2040 BOOTSEL drive (read from its CURRENT.UF2 flash dump);
+// 0 = blank flash or firmware without a valid ArcDeck header.
+unsigned installed_target_kind(const Path &drive);
+// UF2 cross-flash gate. `recorded`: target_kind of the board Studio itself
+// sent to BOOTSEL (0 = none); `installed`: installed_target_kind() of the
+// drive. `ask` only when neither identifies the hardware (blank/unknown board).
+enum class FlashGate { write, ask, block };
+FlashGate bootsel_gate(unsigned target, unsigned recorded, unsigned installed);
 Json prime_manifest();
 Json fetch_prime_manifest();
 Json prime_image_info(std::span<const uint8_t> bytes);

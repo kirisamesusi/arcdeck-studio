@@ -407,16 +407,32 @@ Json StudioBackend::migrate(const Json &request) {
   const auto serial = upper(wide(request.get("serial").string()));
   const auto from = request.get("from").integer(1, 2), to = request.get("to").integer(1, 2);
   if (!valid_serial(serial) || from == to) throw std::runtime_error("角色迁移参数无效");
+  // check=true is the dual-1P wizard's preflight, run before any role is
+  // written: the board must still be on `from` and nothing may own `to`.
+  const bool check = !request.get("check").null() && request.get("check").boolean();
+  const unsigned at = check ? from : to;
   const auto devices = inventory();
   if (std::count_if(devices.boards.begin(), devices.boards.end(), [&](const auto &board) {
     return board.serial == serial;
   }) != 1 || std::none_of(devices.boards.begin(), devices.boards.end(), [&](const auto &board) {
-    return board.serial == serial && unsigned(board.role) == to && !board.management.empty();
-  })) throw std::runtime_error("未检测到目标角色下的同一块 RP2040");
+    return board.serial == serial && unsigned(board.role) == at && !board.management.empty();
+  })) throw std::runtime_error(check ? "所选手台已变化，请刷新后重试" : "未检测到目标角色下的同一块 RP2040");
+  const auto slot = std::to_string(to) + "P";
+  if (check && std::any_of(devices.boards.begin(), devices.boards.end(), [&](const auto &board) {
+        return unsigned(board.role) == to && board.serial != serial;
+      }))
+    throw std::runtime_error(slot + " 已有其他手台在线；双打最多两台，请先拔下多余的手台");
   const BindingLock lock;
   if (slot_busy(devices, from) || slot_busy(devices, to)) throw std::runtime_error("请退出游戏后迁移绑定");
   const auto source = load_binding(from), target = load_binding(to);
-  if (!source.present || !source.valid || source.serial != serial) return false;
+  const bool pinned = source.present && source.valid && source.serial == serial;
+  if (check) {
+    if (target.present && (!target.valid || target.serial != serial ||
+                           (pinned && target.prime_location != source.prime_location)))
+      throw std::runtime_error(slot + " 已绑定其他手台或触摸板，请先在设置页恢复 " + slot + " 自动识别");
+    return Object{{"ok", true}, {"migrate", pinned}};
+  }
+  if (!pinned) return false;
   if (target.present && (!target.valid || target.serial != serial || target.prime_location != source.prime_location))
     throw std::runtime_error("目标角色已绑定其他设备或触摸板");
   const auto origin = binding_path(from), destination = binding_path(to);
@@ -456,11 +472,22 @@ Json StudioBackend::firmware(std::string_view op) {
   const auto boot = file_text(root / L"INFO_UF2.TXT", 2048);
   if (boot.find("UF2 Bootloader") == std::string::npos || boot.find("Board-ID: RPI-RP2") == std::string::npos)
     throw std::runtime_error("设备启动盘标识与 RP2040 ROM 不匹配");
-  if (update_.kind && !update_.copied) {
-    if (place != update_.location) throw std::runtime_error("所选启动盘与进入 BOOTSEL 的板卡 USB 位置不一致");
-  } else {
+  const bool recorded = update_.kind && !update_.copied;
+  if (recorded && place != update_.location)
+    throw std::runtime_error("所选启动盘与进入 BOOTSEL 的板卡 USB 位置不一致");
+  // The firmware already on the board names its hardware (CURRENT.UF2 meta);
+  // only blank or non-ArcDeck boards fall back to the user's model choice.
+  const auto installed = installed_target_kind(root);
+  const auto gate = bootsel_gate(target, recorded ? update_.kind : 0u, installed);
+  if (gate == FlashGate::block) {
+    const auto owner = installed && installed != target ? installed : update_.kind;
+    throw std::runtime_error(std::string("这块板属于") + (owner == 1 ? "Curva 主控" : "Prime Zero Keys") +
+                             "，与所选 UF2 不符，已阻止跨硬件刷写");
+  }
+  if (gate == FlashGate::ask) {
     const auto answer = MessageBoxW(window_,
-      L"请选择当前启动盘实际对应的板卡。\n\n是：Curva 主控\n否：Prime Zero Keys\n取消：退出更新",
+      L"启动盘上的现有固件没有 ArcDeck 自识别信息（空白板或其他固件），无法自动确认硬件。\n"
+      L"请选择这块板实际的硬件：\n\n是：Curva 主控\n否：Prime Zero Keys\n取消：退出更新",
       L"确认 BOOTSEL 板卡型号", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
     if (answer != IDYES && answer != IDNO) return false;
     if (target != (answer == IDYES ? 1u : 2u)) throw std::runtime_error("UF2 与所选板卡不符，已阻止刷写");
@@ -613,7 +640,8 @@ void StudioBackend::sync_lighting(const Json &prefs) {
 Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::function<void(Json)> &respond) {
   static_cast<void>(args.array());
   if (op == "hello") return Object{{"v", 1}, {"host", "webview2"},
-    {"capabilities", Object{{"desktop", true}, {"prime", true}, {"roleRestart", true}}}};
+    {"capabilities", Object{{"desktop", true}, {"prime", true}, {"roleRestart", true},
+                            {"rolePreflight", true}, {"bootselVerify", true}}}};
   if (op == "inventory" || op == "ports") return discovery(op == "ports");
   if (op == "connect") return connect(args.at(0).string());
   if (op == "disconnect") { disconnect(); return true; }

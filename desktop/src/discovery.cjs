@@ -125,10 +125,13 @@ function psocOnline(snapshot, elapsed) {
 }
 
 class Discovery {
-  constructor({ helper, directory, scan = promisify(execFile) }) {
+  // `files`: node:fs/promises-like store for p1.ini / p2.ini (tests pass an
+  // in-memory one so they also run where the temp directory is read-only).
+  constructor({ helper, directory, scan = promisify(execFile), files = fs }) {
     this.helper = helper;
     this.directory = directory;
     this.scan = scan;
+    this.fs = files;
   }
   bindingPath(role) {
     return path.join(this.directory, `p${role}.ini`);
@@ -138,7 +141,7 @@ class Discovery {
       [1, 2].map(async (role) => {
         try {
           return parseBinding(
-            await fs.readFile(this.bindingPath(role), "utf8"),
+            await this.fs.readFile(this.bindingPath(role), "utf8"),
           );
         } catch (error) {
           return error.code === "ENOENT" ? null : { invalid: true };
@@ -199,21 +202,21 @@ class Discovery {
   }
   async writeBinding(role, serial, prime) {
     const file = this.bindingPath(role);
-    await fs.mkdir(this.directory, { recursive: true });
+    await this.fs.mkdir(this.directory, { recursive: true });
     const tmp = `${file}.${randomUUID()}.tmp`;
     try {
-      await fs.writeFile(tmp, `serial=${serial}\nprime=${prime}\n`, {
+      await this.fs.writeFile(tmp, `serial=${serial}\nprime=${prime}\n`, {
         flag: "wx",
       });
-      await fs.rename(tmp, file);
+      await this.fs.rename(tmp, file);
     } finally {
-      await fs.rm(tmp, { force: true });
+      await this.fs.rm(tmp, { force: true });
     }
   }
   async bind(board, target) {
     await this.verifyBinding(board, target);
     if (target === "auto") {
-      await fs.rm(this.bindingPath(board.role), { force: true });
+      await this.fs.rm(this.bindingPath(board.role), { force: true });
       return;
     }
     await this.writeBinding(
@@ -240,7 +243,7 @@ class Discovery {
     if (target && (target.invalid || target.serial !== serial))
       throw Error(`${to}P 已绑定其他手台，请先在设置页恢复 ${to}P 自动识别`);
     await this.writeBinding(to, serial, source.prime);
-    await fs.rm(this.bindingPath(from), { force: true });
+    await this.fs.rm(this.bindingPath(from), { force: true });
     return true;
   }
 }

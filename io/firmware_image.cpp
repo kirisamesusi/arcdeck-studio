@@ -36,6 +36,31 @@ std::string field(std::span<const uint8_t> data, size_t at, size_t width) {
   return {bytes.begin(), end};
 }
 
+constexpr std::string_view meta_magic("ARCDECKFWv1\0", 12);
+// CURRENT.UF2 is read until this much flash is covered (ArcDeck images are
+// ~50 KiB, so their embedded meta is far inside this window).
+constexpr size_t installed_scan = 1024 * 1024;
+
+struct Meta {
+  uint32_t kind{}, caps{};
+  std::string target, version;
+};
+
+// 64-byte ArcDeckFwMeta (handoff §4.5): length, CRC32 and target/caps agreement.
+Meta decode_meta(std::span<const uint8_t> meta) {
+  if (meta.size() != 64 || le(meta, 12, 2) != 64 || crc32(meta.first(60)) != le(meta, 60, 4))
+    throw std::runtime_error("UF2 必须有且只有一个通过 CRC32 的固件自识别头");
+  Meta m{le(meta, 14, 2), le(meta, 16, 4), field(meta, 20, 24), field(meta, 44, 16)};
+  const bool curva = m.kind == 1 && (m.caps & 1) && m.target.starts_with("arcdeck-curva-");
+  const bool keys = m.kind == 2 && !(m.caps & 1) && m.target.starts_with("arcdeck-prime-keys-");
+  if ((!curva && !keys) || m.target.size() > 23 || m.target.size() < 9 ||
+      m.target.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos ||
+      m.version.empty() ||
+      m.version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.+-") != std::string::npos)
+    throw std::runtime_error("UF2 固件目标、能力和版本字段不一致");
+  return m;
+}
+
 bool lowercase_hex(const std::string &text, size_t length) {
   return text.size() == length && text.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
@@ -162,12 +187,11 @@ Json inspect_uf2(std::span<const uint8_t> bytes, const Json &manifest) {
       throw std::runtime_error("UF2 地址、配置保留区或分块校验失败");
   }
   if (!blocks.contains(flash_base)) throw std::runtime_error("UF2 缺少启动块");
-  constexpr std::string_view magic("ARCDECKFWv1\0", 12);
   Bytes run, meta;
   unsigned matches = 0;
   const auto scan = [&] {
-    for (size_t at = 0; at + magic.size() <= run.size(); at += 4) {
-      if (!std::equal(magic.begin(), magic.end(), run.data() + at)) continue;
+    for (size_t at = 0; at + meta_magic.size() <= run.size(); at += 4) {
+      if (!std::equal(meta_magic.begin(), meta_magic.end(), run.data() + at)) continue;
       ++matches;
       if (run.size() - at >= 64) meta.assign(run.begin() + at, run.begin() + at + 64);
     }
@@ -180,19 +204,10 @@ Json inspect_uf2(std::span<const uint8_t> bytes, const Json &manifest) {
     end = address + 256;
   }
   scan();
-  if (matches != 1 || meta.size() != 64 || le(meta, 12, 2) != 64 ||
-      crc32(std::span(meta).first(60)) != le(meta, 60, 4))
-    throw std::runtime_error("UF2 必须有且只有一个通过 CRC32 的固件自识别头");
-  const auto kind = le(meta, 14, 2), caps = le(meta, 16, 4);
-  const auto target = field(meta, 20, 24), version = field(meta, 44, 16);
+  if (matches != 1) throw std::runtime_error("UF2 必须有且只有一个通过 CRC32 的固件自识别头");
+  const auto [kind, caps, target, version] = decode_meta(meta);
+  const bool curva = kind == 1;
   const auto hash = sha256(bytes);
-  const bool curva = kind == 1 && (caps & 1) && target.starts_with("arcdeck-curva-");
-  const bool keys = kind == 2 && !(caps & 1) && target.starts_with("arcdeck-prime-keys-");
-  if ((!curva && !keys) || target.size() > 23 || target.size() < 9 ||
-      target.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos ||
-      version.empty() ||
-      version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.+-") != std::string::npos)
-    throw std::runtime_error("UF2 固件目标、能力和版本字段不一致");
   if (!manifest.null() &&
       (manifest.get("family").string() != "0xe48bff56" || manifest.get("schema").integer() != 1 ||
        manifest.get("flashSize").integer() != 2097152 || manifest.get("sha256").string() != hash ||
@@ -203,6 +218,51 @@ Json inspect_uf2(std::span<const uint8_t> bytes, const Json &manifest) {
   return Object{{"version", version}, {"sha256", hash}, {"bytes", bytes.size()}, {"blocks", count},
                 {"target", target}, {"targetKind", kind}, {"capFlags", caps},
                 {"targetKindName", curva ? "CURVA_RP2040_MAIN" : "PRIME_RP2040_KEYS"}};
+}
+
+unsigned installed_target_kind(const Path &drive) {
+  const Handle input(CreateFileW((drive / L"CURRENT.UF2").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!input.valid()) throw std::runtime_error("无法读取启动盘的 CURRENT.UF2，不能确认板卡现有固件");
+  Bytes flash;
+  std::array<uint8_t, 512> raw{};
+  size_t next = 0;
+  while (flash.size() < installed_scan) {
+    // ReadFile reports I/O errors and returns 0 bytes only at end of file, so
+    // a failed or short read never passes for a complete scan without meta.
+    size_t got = 0;
+    while (got < raw.size()) {
+      DWORD count{};
+      if (!ReadFile(input, raw.data() + got, DWORD(raw.size() - got), &count, nullptr))
+        throw std::runtime_error("CURRENT.UF2 读取失败，不能确认板卡现有固件");
+      if (!count) break;
+      got += count;
+    }
+    if (!got) break;  // end of file: every block up to here was scanned
+    if (got != raw.size()) throw std::runtime_error("CURRENT.UF2 读取不完整，不能确认板卡现有固件");
+    const std::span<const uint8_t> block(raw);
+    if (le(block, 0, 4) != 0x0a324655 || le(block, 4, 4) != 0x9e5d5157 || le(block, 508, 4) != 0x0ab16f30 ||
+        le(block, 16, 4) != 256 || le(block, 12, 4) != flash_base + flash.size())
+      throw std::runtime_error("CURRENT.UF2 格式无效，不能确认板卡现有固件");
+    flash.insert(flash.end(), block.begin() + 32, block.begin() + 32 + 256);
+    // RP2040 always boots through the 256-byte boot2 stage at the start of
+    // flash; when it is erased nothing on the board can run: it is blank.
+    if (flash.size() == 256 && std::all_of(flash.begin(), flash.end(), [](uint8_t v) { return v == 0xff; }))
+      return 0;
+    for (; next + 64 <= flash.size(); next += 4) {
+      if (!std::equal(meta_magic.begin(), meta_magic.end(), flash.data() + next)) continue;
+      // A damaged header proves nothing about the hardware; keep looking.
+      try { return decode_meta(std::span(flash).subspan(next, 64)).kind; }
+      catch (const std::runtime_error &) {}
+    }
+  }
+  if (flash.empty()) throw std::runtime_error("CURRENT.UF2 为空，不能确认板卡现有固件");
+  return 0;
+}
+
+FlashGate bootsel_gate(unsigned target, unsigned recorded, unsigned installed) {
+  if ((installed && installed != target) || (recorded && recorded != target)) return FlashGate::block;
+  return installed || recorded ? FlashGate::write : FlashGate::ask;
 }
 
 Json prime_manifest() {

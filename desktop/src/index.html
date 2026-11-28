@@ -204,6 +204,33 @@
                 <span class="caption">触摸</span
                 ><strong id="stat-link">已断开</strong><small>34 个分区</small>
               </div>
+              <div id="touch-stats" class="status-card touch-stats" data-cap="touch">
+                <span class="caption"
+                  >分区诊断 · <b id="stats-zone">点选分区</b></span
+                >
+                <dl class="stats-grid">
+                  <div data-cap="touch-curva">
+                    <dt>Raw</dt>
+                    <dd id="stats-raw">—</dd>
+                  </div>
+                  <div data-cap="touch-curva">
+                    <dt>Baseline</dt>
+                    <dd id="stats-baseline">—</dd>
+                  </div>
+                  <div data-cap="touch-prime">
+                    <dt>Shaped Level</dt>
+                    <dd id="stats-level">—</dd>
+                  </div>
+                  <div>
+                    <dt>触发</dt>
+                    <dd id="stats-trigger">—</dd>
+                  </div>
+                  <div class="wide" data-cap="touch-prime">
+                    <dt>触发位掩码（bit n = 第 n 区）</dt>
+                    <dd id="stats-mask">—</dd>
+                  </div>
+                </dl>
+              </div>
               <div class="status-card input-count" data-cap="keys idle">
                 <span class="caption">按键 / 功能键</span
                 ><strong id="stat-inputs">待识别</strong
@@ -417,7 +444,8 @@
               <button id="pairing-identify">拍键识别</button>
             </li>
             <li>
-              <strong>选择它的 PRIME 触摸板：</strong>在下方“游戏触摸来源”中选择对应的 PRIME（同一 USB Hub 会标注）。分不清时，先只插一块 PRIME 触摸板并刷新。
+              <strong>认出它的 PRIME 触摸板：</strong>点击“摸板识别”，然后用手掌摸一下这台手台的触摸板；Studio 逐块监听，摸到的那块会自动选为下方的“游戏触摸来源”（同一 USB Hub 下没有序列号的触摸板也能分清）。也可以手动选择。
+              <button id="pairing-touch">摸板识别</button>
             </li>
             <li>
               <strong>保存绑定：</strong>点击“保存游戏绑定”，写入
@@ -845,7 +873,7 @@
                     class="prime-edit"
                     type="number"
                     min="1"
-                    max="65535"
+                    max="9999"
                 /></label>
                 <label class="setting-field"
                   >触摸除数<input
@@ -853,7 +881,7 @@
                     class="prime-edit"
                     type="number"
                     min="1"
-                    max="65535"
+                    max="9999"
                 /></label>
                 <label class="setting-field"
                   >静默比例（%）<input

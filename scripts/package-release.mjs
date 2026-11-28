@@ -4,9 +4,16 @@
 //   node scripts/package-release.mjs            assemble from existing build outputs
 //   node scripts/package-release.mjs --build    rebuild native parts first
 //                                               (io/build.ps1)
+//   node scripts/package-release.mjs --verify   check that the existing package
+//                                               still matches the current sources
+//                                               and build outputs (no writes)
 //   --subset-noto     subset NotoSansSC.woff2 to GB2312 + UI text (fontTools)
-//   --allow-missing   still write the folder when required artifacts are
-//                     missing (exit code stays non-zero, MISSING is listed)
+//   --allow-missing   keep the incomplete staging folder for inspection when
+//                     required artifacts are missing (exit code stays non-zero)
+//
+// The package is assembled in release/ArcDeckStudio-win64.staging/ and only
+// replaces release/ArcDeckStudio-win64/ after every gate has passed, so a
+// failed run never destroys the last good package.
 //
 // Gates (handoff §7, §8.3 M2): every required artifact present, both RP2040
 // UF2 targets carry the right embedded target_kind, the four cute fonts are
@@ -21,7 +28,8 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const out = path.join(root, "release", "ArcDeckStudio-win64");
+const dest = path.join(root, "release", "ArcDeckStudio-win64");
+const out = dest + ".staging";
 const args = new Set(process.argv.slice(2));
 const LIMIT = 15 * 1000 * 1000; // strictly below 15 MB (decimal, stricter than MiB)
 const NOTO_SUBSET_AT = 13.5 * 1000 * 1000;
@@ -52,6 +60,8 @@ const FRONTEND = [
 const LEGACY_NAME = /(^|[\\/])(curva|CurvaComHelper|CurvaStudio)/i;
 const LEGACY_TEXT =
   /CurvaComHelper|CurvaStudio|curva-rp2040-zero|curva-studio|window\.curva\b|Curva(Topology|UI|Color)\b|CURVA\.UF2/;
+const fontSrc = path.join(root, "desktop", "src", "fonts");
+const fontLicenses = path.join(root, "licenses", "fonts");
 
 const log = (...m) => console.log("[package]", ...m);
 const missing = [];
@@ -59,6 +69,41 @@ const problems = [];
 const rel = (p) => path.relative(root, p);
 const sha256 = (file) =>
   crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+const sameFile = (a, b) =>
+  fs.existsSync(a) &&
+  fs.existsSync(b) &&
+  fs.statSync(a).size === fs.statSync(b).size &&
+  sha256(a) === sha256(b);
+
+// Every file copied verbatim: [source, path inside the package]. NotoSansSC
+// (optionally subset) and the generated firmware manifest are handled apart.
+function assets() {
+  return [
+    [path.join(root, "io", "out", "ArcDeckStudio.exe"), "ArcDeckStudio.exe"],
+    [
+      path.join(root, "third_party", "webview2", "build", "native", "x64", "WebView2Loader.dll"),
+      "WebView2Loader.dll",
+    ],
+    [path.join(root, "io", "out", "arcdeck_io.dll"), "arcdeck_io.dll"],
+    [path.join(root, "desktop", "native", "bin", "ArcDeckDiscover.exe"), "ArcDeckDiscover.exe"],
+    [path.join(root, "desktop", "native", "bin", "ArcDeckPortHelper.exe"), "ArcDeckPortHelper.exe"],
+    ...FRONTEND.map((name) => [path.join(root, "desktop", "src", name), path.join("app", name)]),
+    ...Object.keys(CUTE_FONTS).map((name) => [
+      path.join(fontSrc, name),
+      path.join("app", "fonts", name),
+    ]),
+    [path.join(root, "LICENSE"), "LICENSE.txt"],
+    [path.join(root, "THIRD_PARTY.md"), "THIRD_PARTY.md"],
+    [path.join(root, "scripts", "release", "README.md"), "README.md"],
+    [
+      path.join(root, "third_party", "webview2", "LICENSE.txt"),
+      path.join("licenses", "Microsoft.Web.WebView2-LICENSE.txt"),
+    ],
+    ...(fs.existsSync(fontLicenses)
+      ? walk(fontLicenses).map((f) => [f, path.join("licenses", "fonts", path.relative(fontLicenses, f))])
+      : []),
+  ];
+}
 
 function run(cmd, argv, opts = {}) {
   log(">", cmd, argv.join(" "));
@@ -82,6 +127,29 @@ function walk(dir) {
     const p = path.join(dir, e.name);
     return e.isDirectory() ? walk(p) : [p];
   });
+}
+const sizeOf = (dir) => walk(dir).reduce((n, f) => n + fs.statSync(f).size, 0);
+// Native outputs older than any of their sources would ship yesterday's host
+// (e.g. without rolePreflight / bootselVerify): those need --build first.
+function staleNative() {
+  const newest = (files) => Math.max(0, ...files.map((f) => fs.statSync(f).mtimeMs));
+  const outDir = path.join(root, "io", "out") + path.sep;
+  const io = walk(path.join(root, "io")).filter((f) => !f.startsWith(outDir));
+  const nativeDir = path.join(root, "desktop", "native");
+  const cs = fs
+    .readdirSync(nativeDir)
+    .filter((n) => n.endsWith(".cs"))
+    .map((n) => path.join(nativeDir, n));
+  const ioTime = newest(io),
+    csTime = newest(cs);
+  return [
+    [path.join(root, "io", "out", "ArcDeckStudio.exe"), ioTime],
+    [path.join(root, "io", "out", "arcdeck_io.dll"), ioTime],
+    [path.join(nativeDir, "bin", "ArcDeckDiscover.exe"), ioTime],
+    [path.join(nativeDir, "bin", "ArcDeckPortHelper.exe"), csTime],
+  ]
+    .filter(([bin, source]) => fs.existsSync(bin) && fs.statSync(bin).mtimeMs < source)
+    .map(([bin]) => `${rel(bin)} is older than its sources; run with --build`);
 }
 
 // GB2312 level 1 + 2 hanzi and symbols, plus every character the UI uses.
@@ -129,7 +197,8 @@ function subsetNoto(source, target) {
   }
 }
 
-function firmware() {
+// Newest valid UF2 per target_kind (embedded ArcDeckFwMeta, sidecar agrees).
+function pickFirmware() {
   const { validateUF2 } = require(path.join(root, "desktop", "src", "uf2.cjs"));
   const dirs = [
     path.join(root, "release", "firmware"),
@@ -154,7 +223,7 @@ function firmware() {
         log(`skip ${rel(file)}: ${e.message}`);
       }
     }
-  const manifest = [];
+  const images = [];
   for (const [kind, label] of [
     [1, "CURVA_RP2040_MAIN"],
     [2, "PRIME_RP2040_KEYS"],
@@ -164,78 +233,128 @@ function firmware() {
       missing.push(`firmware: ${label} UF2 with embedded ArcDeckFwMeta (target_kind ${kind})`);
       continue;
     }
-    const name = `${hit.info.target}-${hit.info.version}.uf2`;
-    copy(hit.file, path.join(out, "firmware", name));
-    manifest.push({
-      file: name,
-      target_kind: kind,
-      target_kind_name: label,
-      target_id: hit.info.target,
-      version: hit.info.version,
-      bytes: hit.info.bytes,
-      sha256: hit.info.sha256,
+    images.push({
+      source: hit.file,
+      entry: {
+        file: `${hit.info.target}-${hit.info.version}.uf2`,
+        target_kind: kind,
+        target_kind_name: label,
+        target_id: hit.info.target,
+        version: hit.info.version,
+        bytes: hit.info.bytes,
+        sha256: hit.info.sha256,
+      },
     });
   }
-  fs.mkdirSync(path.join(out, "firmware"), { recursive: true });
-  fs.writeFileSync(
-    path.join(out, "firmware", "firmware-manifest.json"),
-    JSON.stringify({ schema: 1, family: "0xe48bff56", flashSize: 2097152, images: manifest }, null, 2) + "\n",
+  const manifest =
+    JSON.stringify(
+      { schema: 1, family: "0xe48bff56", flashSize: 2097152, images: images.map((i) => i.entry) },
+      null,
+      2,
+    ) + "\n";
+  return { images, manifest };
+}
+
+// --verify: is release/ArcDeckStudio-win64 exactly what packaging the current
+// tree would produce? (Catches a stale package after source/native changes.)
+function verify() {
+  if (!fs.existsSync(dest)) {
+    console.error(`${rel(dest)} does not exist; run node scripts/package-release.mjs first`);
+    return 1;
+  }
+  const stale = staleNative();
+  for (const [from, to] of assets())
+    if (!fs.existsSync(from)) stale.push(`${to}: source ${rel(from)} missing`);
+    else if (!sameFile(from, path.join(dest, to))) stale.push(`${to}: differs from ${rel(from)}`);
+  const noto = path.join(dest, "app", "fonts", "NotoSansSC.woff2");
+  if (!fs.existsSync(noto)) stale.push("app/fonts/NotoSansSC.woff2: missing");
+  const firmware = pickFirmware();
+  for (const { source, entry } of firmware.images)
+    if (!sameFile(source, path.join(dest, "firmware", entry.file)))
+      stale.push(`firmware/${entry.file}: differs from ${rel(source)}`);
+  const fwManifest = path.join(dest, "firmware", "firmware-manifest.json");
+  if (!fs.existsSync(fwManifest) || fs.readFileSync(fwManifest, "utf8") !== firmware.manifest)
+    stale.push("firmware/firmware-manifest.json: does not list the current UF2 images");
+  for (const m of missing) stale.push(`missing: ${m}`);
+  // release-manifest.json must describe exactly the files on disk.
+  let listed = [];
+  try {
+    listed = JSON.parse(fs.readFileSync(path.join(dest, "release-manifest.json"), "utf8")).files;
+  } catch {
+    stale.push("release-manifest.json: missing or unreadable");
+  }
+  const onDisk = new Set(
+    walk(dest)
+      .map((f) => path.relative(dest, f).replaceAll("\\", "/"))
+      .filter((p) => p !== "release-manifest.json"),
   );
+  for (const f of listed) {
+    const file = path.join(dest, f.path);
+    if (!onDisk.delete(f.path)) stale.push(`${f.path}: listed in release-manifest.json but absent`);
+    else if (fs.statSync(file).size !== f.bytes || sha256(file) !== f.sha256)
+      stale.push(`${f.path}: does not match release-manifest.json`);
+  }
+  for (const p of onDisk) stale.push(`${p}: not listed in release-manifest.json`);
+  const total = sizeOf(dest);
+  if (total >= LIMIT) stale.push(`release is ${total} B, must be < ${LIMIT} B (15 MB)`);
+  if (stale.length) {
+    console.error(`STALE ${rel(dest)} — re-run node scripts/package-release.mjs --build:\n  ` + stale.join("\n  "));
+    return 1;
+  }
+  log(`up to date: ${rel(dest)}, ${walk(dest).length} files, ${total} B (${(total / 1e6).toFixed(2)} MB)`);
+  return 0;
+}
+
+// Swap the verified staging folder in; the old package survives any failure.
+function publish() {
+  const old = dest + ".old";
+  fs.rmSync(old, { recursive: true, force: true });
+  if (fs.existsSync(dest))
+    try {
+      fs.renameSync(dest, old);
+    } catch (e) {
+      console.error(
+        `\ncannot replace ${rel(dest)} (is ArcDeckStudio.exe still running?): ${e.message}` +
+          `\nnew package left in ${rel(out)}; previous package untouched`,
+      );
+      process.exit(1);
+    }
+  try {
+    fs.renameSync(out, dest);
+  } catch (e) {
+    if (!fs.existsSync(dest) && fs.existsSync(old)) fs.renameSync(old, dest);
+    throw e;
+  }
+  fs.rmSync(old, { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------------------
+if (args.has("--verify")) process.exit(verify());
 if (args.has("--build")) build();
 fs.rmSync(out, { recursive: true, force: true });
 fs.mkdirSync(out, { recursive: true });
 log("assembling", rel(out));
 
-// Native shell, loader, game IO and helpers
-copy(path.join(root, "io", "out", "ArcDeckStudio.exe"), path.join(out, "ArcDeckStudio.exe"));
-copy(
-  path.join(root, "third_party", "webview2", "build", "native", "x64", "WebView2Loader.dll"),
-  path.join(out, "WebView2Loader.dll"),
-);
-copy(path.join(root, "io", "out", "arcdeck_io.dll"), path.join(out, "arcdeck_io.dll"));
-copy(
-  path.join(root, "desktop", "native", "bin", "ArcDeckDiscover.exe"),
-  path.join(out, "ArcDeckDiscover.exe"),
-);
-copy(
-  path.join(root, "desktop", "native", "bin", "ArcDeckPortHelper.exe"),
-  path.join(out, "ArcDeckPortHelper.exe"),
-);
-
-// Front-end and fonts
-for (const name of FRONTEND)
-  copy(path.join(root, "desktop", "src", name), path.join(out, "app", name));
-const fontSrc = path.join(root, "desktop", "src", "fonts"),
-  fontOut = path.join(out, "app", "fonts");
-for (const name of Object.keys(CUTE_FONTS)) copy(path.join(fontSrc, name), path.join(fontOut, name));
+// Native shell, loader, game IO, helpers, front-end, cute fonts, licences, docs
+for (const [from, to] of assets()) copy(from, path.join(out, to));
+const fontOut = path.join(out, "app", "fonts");
 copy(path.join(fontSrc, "NotoSansSC.woff2"), path.join(fontOut, "NotoSansSC.woff2"));
 
-// Firmware, licences, documentation
-firmware();
-copy(path.join(root, "LICENSE"), path.join(out, "LICENSE.txt"));
-copy(path.join(root, "THIRD_PARTY.md"), path.join(out, "THIRD_PARTY.md"));
-copy(path.join(root, "scripts", "release", "README.md"), path.join(out, "README.md"));
-copy(
-  path.join(root, "third_party", "webview2", "LICENSE.txt"),
-  path.join(out, "licenses", "Microsoft.Web.WebView2-LICENSE.txt"),
-);
-if (fs.existsSync(path.join(root, "licenses", "fonts")))
-  fs.cpSync(path.join(root, "licenses", "fonts"), path.join(out, "licenses", "fonts"), {
-    recursive: true,
-  });
+// Firmware (both RP2040 targets) and its manifest
+const firmware = pickFirmware();
+for (const { source, entry } of firmware.images) copy(source, path.join(out, "firmware", entry.file));
+fs.mkdirSync(path.join(out, "firmware"), { recursive: true });
+fs.writeFileSync(path.join(out, "firmware", "firmware-manifest.json"), firmware.manifest);
 
 // Optional NotoSansSC subset (only when asked or when the budget is tight)
-const sizeOf = () => walk(out).reduce((n, f) => n + fs.statSync(f).size, 0);
-if (args.has("--subset-noto") || sizeOf() > NOTO_SUBSET_AT) {
+if (args.has("--subset-noto") || sizeOf(out) > NOTO_SUBSET_AT) {
   const target = path.join(fontOut, "NotoSansSC.woff2");
   log("subsetting NotoSansSC.woff2 with fontTools");
   subsetNoto(path.join(fontSrc, "NotoSansSC.woff2"), target);
 }
 
 // ---- gates ----
+problems.push(...staleNative());
 for (const [name, bytes] of Object.entries(CUTE_FONTS)) {
   const a = path.join(fontSrc, name),
     b = path.join(fontOut, name);
@@ -243,8 +362,7 @@ for (const [name, bytes] of Object.entries(CUTE_FONTS)) {
   if (fs.statSync(b).size !== bytes || sha256(a) !== sha256(b))
     problems.push(`font ${name} is not byte-identical to the original (${bytes} B)`);
 }
-const files = walk(out);
-for (const f of files) {
+for (const f of walk(out)) {
   const r = path.relative(out, f);
   if (LEGACY_NAME.test(r)) problems.push(`legacy file name: ${r}`);
   if (/\.(html|js|css|md|json|txt)$/i.test(f) && !r.startsWith("licenses")) {
@@ -279,7 +397,7 @@ fs.writeFileSync(
     2,
   ) + "\n",
 );
-const total = sizeOf();
+const total = sizeOf(out);
 if (total >= LIMIT)
   problems.push(`release is ${total} B, must be < ${LIMIT} B (15 MB)`);
 
@@ -291,7 +409,15 @@ console.log(
 if (missing.length) console.error("\nMISSING:\n  " + missing.join("\n  "));
 if (problems.length) console.error("\nFAILED GATES:\n  " + problems.join("\n  "));
 if (missing.length || problems.length) {
-  if (!args.has("--allow-missing") || problems.length) fs.rmSync(out, { recursive: true, force: true });
+  if (args.has("--allow-missing") && !problems.length)
+    console.error(`\nincomplete package kept in ${rel(out)} for inspection`);
+  else fs.rmSync(out, { recursive: true, force: true });
+  console.error(
+    fs.existsSync(dest)
+      ? `previous package left untouched: ${rel(dest)}`
+      : `no package published to ${rel(dest)}`,
+  );
   process.exit(1);
 }
-log("OK", rel(out));
+publish();
+log("OK", rel(dest));

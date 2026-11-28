@@ -67,6 +67,14 @@ const MATRIX = {
   "prime-optimise": [false, true, false, true],
   "prime-preset-bar": [false, true, false, true],
   topology: [true, true, false, true],
+  // touch statistics: Curva Raw + Baseline; PRIME Shaped Level + bitmask
+  // (PRIME has no baseline: never a fake 0); trigger count on both
+  "touch-stats": [true, true, false, true],
+  "stats-raw": [true, false, false, false],
+  "stats-baseline": [true, false, false, false],
+  "stats-level": [false, true, false, true],
+  "stats-trigger": [true, true, false, true],
+  "stats-mask": [false, true, false, true],
   "key-matrix": [false, false, true, false],
   "function-keys": [true, true, true, false],
   // 2. config

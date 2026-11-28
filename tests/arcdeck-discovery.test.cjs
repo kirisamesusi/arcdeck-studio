@@ -1,7 +1,6 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const {
@@ -11,6 +10,7 @@ const {
   parseInventory,
   psocOnline,
 } = require("../desktop/src/discovery.cjs");
+const { memoryFs } = require("./memory-fs.cjs");
 
 const first = "0123456789ABCDEF",
   second = "1111111111111111";
@@ -99,19 +99,15 @@ test("两角色的 PRIME 位置冲突时，只封锁触摸端点", () => {
   );
 });
 
-test("普通发现只有只读扫描与配置读取；手动绑定对过期候选与跨角色抢占失败关闭", async (t) => {
-  const directory = await fs.mkdtemp(
-    path.join(os.tmpdir(), "arcdeck-binding-test-"),
-  );
-  t.after(async () => {
-    for (const role of [1, 2])
-      await fs.rm(path.join(directory, `p${role}.ini`), { force: true });
-    await fs.rmdir(directory);
-  });
+test("普通发现只有只读扫描与配置读取；手动绑定对过期候选与跨角色抢占失败关闭", async () => {
+  // p1.ini / p2.ini live in memory: no writable temp directory is needed.
+  const fs = memoryFs(),
+    directory = path.join(os.tmpdir(), "arcdeck-binding-test");
   let stdout = legacy + prime;
   const service = new Discovery({
     helper: "readonly-scan",
     directory,
+    files: fs,
     scan: async (helper, args) => {
       assert.equal(helper, "readonly-scan");
       assert.deepEqual(args, []);

@@ -678,6 +678,32 @@ small,
 .input-count {
   background: #ddf7ee;
 }
+.touch-stats {
+  background: #fff6d6;
+}
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+  margin: 4px 0 0;
+}
+.stats-grid div {
+  min-width: 0;
+}
+.stats-grid .wide {
+  grid-column: 1 / -1;
+}
+.stats-grid dt {
+  font-size: 12px;
+  color: var(--muted);
+}
+.stats-grid dd {
+  margin: 0;
+  font:
+    500 18px/1.4 "DM Mono",
+    monospace;
+  overflow-wrap: anywhere;
+}
 .input-count strong {
   font-size: 20px;
 }

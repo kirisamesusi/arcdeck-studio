@@ -1,8 +1,12 @@
 // In-browser simulation host for the "mock" Transport. Lets the unchanged UI
 // be reviewed for every backend without hardware:
 //   index.html?transport=mock&backend=curva|prime-combo|prime-keys-only|prime-touch-only
-//   &scenario=dual-1p   two boards both reporting 1P (role-switch wizard)
-//   &scenario=bad-md5   PRIME firmware picker returns a non-whitelisted image
+//   &scenario=dual-1p    two boards both reporting 1P (role-switch wizard)
+//   &scenario=dual-1p-2p two 1P boards plus one 2P (wizard must refuse: 2P taken)
+//   &scenario=diy-hub    two Prime Keys + two PRIME Touch on one external hub
+//                        (pairing guide; the player keeps touching PRIME:2)
+//   &scenario=diy-hub-busy  same, but PRIME:1 cannot be opened (game holds it)
+//   &scenario=bad-md5    PRIME firmware picker returns a non-whitelisted image
 // Development aid only; excluded from the release package.
 (function (root) {
   "use strict";
@@ -21,37 +25,40 @@
     psocFormat: 0,
   });
   function create({ backend = "curva", scenario = "", emit, timers = root }) {
+    const diy = scenario === "diy-hub" || scenario === "diy-hub-busy";
+    // Loose parts on one hub never auto-pair: each Keys board connects alone.
+    if (diy) backend = "prime-keys-only";
     const keys = backend !== "prime-touch-only",
       touchPrime = backend.startsWith("prime") && backend !== "prime-keys-only",
       start = Date.now();
+    const count = { "dual-1p": 2, "dual-1p-2p": 3, "diy-hub": 2, "diy-hub-busy": 2 }[scenario] || 1;
     const boards = keys
-      ? (scenario === "dual-1p" ? [1, 2] : [1]).map((n) => ({
-          role: 1,
-          serial: "MOCK00000000000" + n,
+      ? Array.from({ length: count }, (_, i) => ({
+          role: diy ? i + 1 : scenario === "dual-1p-2p" && i === 2 ? 2 : 1,
+          serial: "MOCK00000000000" + (i + 1),
           declaresPrime: backend !== "curva",
-          path: "MOCK" + n,
-          location: "PCIROOT(0)#USB(" + n + ")",
-          hub: "HUB" + n,
+          psocLink: backend === "curva" ? 1 : 0,
+          path: "MOCK" + (i + 1),
+          location: "PCIROOT(0)#USB(" + (i + 1) + ")",
+          hub: diy ? "HUBX" : "HUB" + (i + 1),
           hid: true,
           live: -1,
           pinned: false,
-          selected: scenario !== "dual-1p",
           primePort: "",
-          pairNeeded: false,
+          pairNeeded: diy,
           primeLocation: "",
         }))
       : [];
     // A PRIME board without Prime Keys is opened through its own handle.
-    const primes = touchPrime
-      ? [
-          {
-            port: "COM9",
-            location: "PCIROOT(0)#USB(1)#USB(4)",
-            hub: "HUB1",
-            ...(keys ? {} : { path: "PRIME:1" }),
-          },
-        ]
-      : [];
+    const primes =
+      touchPrime || diy
+        ? Array.from({ length: diy ? 2 : 1 }, (_, i) => ({
+            port: "COM" + (9 + i),
+            location: "PCIROOT(0)#USB(1)#USB(" + (4 + i) + ")",
+            hub: diy ? "HUBX" : "HUB1",
+            ...(keys && !diy ? {} : { path: "PRIME:" + (i + 1) }),
+          }))
+        : [];
     const d = P().ADVANCED_DEFAULTS;
     // Same shape as docs/TRANSPORT.md "prime-advanced-read".
     const prime = {
@@ -78,6 +85,11 @@
       },
       dirty: false,
     };
+    // PRIME .bin picked by "prime-firmware-choose" and the flash stages the
+    // simulated board went through (tests: refused images never reach erase).
+    let chosen = null,
+      picks = 0;
+    const hidLog = [];
     let current = null,
       config = defaults(),
       pressed = null,
@@ -85,6 +97,15 @@
       liveTimer = null,
       streamTimer = null;
     const board = () => boards.find((b) => b.path === current);
+    // Connected straight to a PRIME board (prime-touch-only or DIY pairing).
+    const touchOnly = () => String(current ?? "").startsWith("PRIME:");
+    const hasTouch = () => touchPrime || touchOnly();
+    const primeOf = () => primes.find((p) => p.path === current) || primes[0];
+    // DIY scenarios: the PRIME board the simulated player keeps touching
+    // (hint "touch-board" moves the hand, e.g. to pair the second kit).
+    let touchTarget = "PRIME:2";
+    const touching = () =>
+      diy && current === touchTarget && Math.floor((Date.now() - start) / 400) % 3 === 0;
     const info = () => ({
       product: backend === "curva" ? "Curva RP2040-Zero" : "ArcDeck Prime Zero Keys",
       version: "0.2.0-mock",
@@ -100,18 +121,18 @@
         ? { touchModel: 161, psocLink: 1 }
         : { touchBackend: "prime", touchSupported: 0, psocLink: 0 }),
     });
-    const raw = () =>
+    const raw = (zone = pressed) =>
       Array.from({ length: 34 }, (_, i) =>
         Math.round(
           3 + 3 * Math.abs(Math.sin((Date.now() - start) / 170 + i)) +
-            (pressed === i ? 44 + 6 * Math.sin(Date.now() / 90) : 0),
+            (zone === i ? 44 + 6 * Math.sin(Date.now() / 90) : 0),
         ),
       );
     function snapshot() {
       const t = Date.now() - start;
-      // dual-1p: the simulated player keeps tapping the second board only.
+      // Multi-board scenarios: the simulated player keeps tapping MOCK2 only.
       const buttons =
-        scenario !== "dual-1p"
+        count === 1
           ? 1 << (Math.floor(t / 600) % 10)
           : Date.now() < tapUntil ||
               (current === "MOCK2" && Math.floor(t / 400) % 3 === 0)
@@ -146,17 +167,18 @@
       return {
         connected: true,
         sim: true,
-        backend,
+        backend: touchOnly() ? "prime-touch-only" : backend,
         path: current,
-        info: keys ? info() : null,
-        config: keys ? structuredClone(config) : null,
-        prime: touchPrime
-          ? { connected: true, fw: prime.fw, port: primes[0].port, location: primes[0].location }
+        info: touchOnly() ? null : info(),
+        config: touchOnly() ? null : structuredClone(config),
+        prime: hasTouch()
+          ? { connected: true, fw: prime.fw, port: primeOf().port, location: primeOf().location }
           : null,
       };
     }
     function levels() {
-      const r = raw();
+      // Zone 9 (gate 10, gain 50) crosses its factory threshold when touched.
+      const r = raw(touching() ? 9 : pressed);
       const lv = r.map((v, i) =>
         P().displayLevel(v, prime.gates[i], prime.gains[i]),
       );
@@ -218,21 +240,25 @@
           return {
             boards: boards.map((b) => ({
               ...b,
+              // Like the host: a role held by two boards has no game entry.
+              selected: boards.filter((o) => o.role === b.role).length === 1,
               backend: b.declaresPrime ? "prime" : "psoc",
               label: `${b.path} · ${b.declaresPrime ? "Prime Zero" : "Curva Zero"} · ${b.role}P · ${b.serial.slice(-6)}`,
             })),
-            primes,
+            primes: primes.map((p) => ({ ...p })),
           };
         case "ports":
           return boards;
         case "connect": {
           const path = args[0];
-          if (keys ? !boards.some((b) => b.path === path) : !String(path).startsWith("PRIME:"))
+          if (!boards.some((b) => b.path === path) && !primes.some((p) => p.path && p.path === path))
             throw Error("请选择模拟设备");
+          if (scenario === "diy-hub-busy" && path === "PRIME:1")
+            throw Error("PRIME 游戏串口正在使用，请先退出游戏");
           stop();
           current = path;
           config = { ...defaults(), role: board()?.role || 1 };
-          if (keys)
+          if (!touchOnly())
             liveTimer = timers.setInterval(() => emit("snapshot", snapshot()), 40);
           const s = state();
           emit("connection", s);
@@ -244,7 +270,7 @@
           emit("connection", { connected: false });
           return true;
         case "action":
-          if (!current) throw Error("尚未连接设备");
+          if (!current || touchOnly()) throw Error("尚未连接 RP2040 管理接口");
           return action(args[0], args[1]);
         case "load-preferences":
           return UI().preferences();
@@ -256,10 +282,18 @@
           return null;
         case "toggle-maximize":
           return false;
-        case "migrate-binding":
-          return false;
+        case "migrate-binding": {
+          const { serial, from, to, check } = args[0] || {};
+          if (!check) return false; // the simulator never pins p1.ini / p2.ini
+          // Same preflight as the WebView2 host (io/studio_backend.cpp migrate).
+          const b = boards.find((x) => x.serial === serial);
+          if (!b || b.role !== from) throw Error("所选手台已变化，请刷新后重试");
+          if (boards.some((x) => x.role === to && x.serial !== serial))
+            throw Error(`${to}P 已有其他手台在线；双打最多两台，请先拔下多余的手台`);
+          return { ok: true, migrate: false };
+        }
         case "prime-read":
-          if (!touchPrime || !current) throw Error("未连接 PRIME 触摸板");
+          if (!current || !hasTouch()) throw Error("未连接 PRIME 触摸板");
           return {
             fw: prime.fw,
             thresholds: [...prime.thresholds],
@@ -311,31 +345,51 @@
           throw Error("模拟模式离线：无法连接固件服务器");
         case "prime-firmware-choose": {
           const r = P().BUILTIN_MANIFEST.releases[0];
-          return {
-            token: "mock-image",
+          chosen = {
+            token: "mock-image-" + ++picks,
             name: r.filename,
             size: r.size,
             md5: scenario === "bad-md5" ? "0".repeat(32) : r.md5,
             sha256: r.sha256,
           };
+          return { ...chosen };
         }
-        case "prime-firmware-flash":
+        case "prime-firmware-flash": {
+          // Same order as the WebView2 host (io/prime.cpp flash): the picked
+          // image must still be the one offered and pass the MD5 + SHA-256
+          // whitelist before the board is switched to ISP, let alone erased.
+          const request = args[0] || {},
+            image = chosen;
+          chosen = null;
+          if (!hasTouch() || !image || request.token !== image.token)
+            throw Error("PRIME 固件或设备已变化，请重新选择");
+          if (
+            request.size !== image.size ||
+            request.md5 !== image.md5 ||
+            request.sha256 !== image.sha256 ||
+            !P().verifyFirmware(image).ok
+          )
+            throw Error("固件 MD5 校验未通过，为防止变砖已禁止写入");
+          hidLog.push("isp", "erase", "write", "verify", "reboot");
           for (let i = 1; i <= 10; i++)
             timers.setTimeout(
               () => emit("prime-flash-progress", { stage: i < 10 ? "write" : "done", percent: i * 10 }),
               i * 150,
             );
           return { started: true };
+        }
         default:
           return unsupported();
       }
     }
     const host = {
-      capabilities: { desktop: true, prime: touchPrime, mock: true },
+      capabilities: { desktop: true, prime: touchPrime || diy, mock: true, rolePreflight: true },
+      hidLog,
       handle: (op, args) => handle.call(host, op, args),
       hint(kind, data) {
         if (kind === "press") pressed = Number.isInteger(data) ? data : null;
         if (kind === "tap") tapUntil = Date.now() + 800;
+        if (kind === "touch-board" && typeof data === "string") touchTarget = data;
       },
     };
     return host;

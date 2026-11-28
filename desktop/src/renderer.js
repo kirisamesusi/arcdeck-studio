@@ -24,7 +24,11 @@ let prime = null, // last PRIME params read back from the touch board
 let imageKind = null,
   wizard = null,
   optimiser = null,
-  pairing = { needed: false };
+  pairing = { needed: false },
+  // DIY pairing guide: Keys serial → PRIME location found by "摸板识别", and
+  // the Keys board the "游戏触摸来源" picker was last built for.
+  touchPicks = new Map(),
+  bindingOwner = null;
 const pendingPrime = new Map();
 let primeInlineTimer;
 let connected = false,
@@ -38,7 +42,10 @@ let connected = false,
   paused = false,
   rows = [],
   imageReady = false;
-let touchSelection = null;
+let touchSelection = null,
+  // Latest touch frame for the overview statistics, per zone:
+  // { level[34], active[34], raw?[34], baseline?[34] } (raw/baseline: Curva).
+  touchFrame = null;
 let comAvailable = false;
 let currentCom = null;
 let comEpoch = 0;
@@ -159,11 +166,14 @@ function updateControls() {
   $("prime-fw-choose").disabled = !primeLinked || busy;
   $("prime-fw-flash").disabled = !primeLinked || busy || !primeImage?.ok;
   $("open-role-wizard").disabled = busy;
-  $("pairing-identify").disabled = busy || !pairing.needed;
+  $("pairing-identify").disabled = $("pairing-touch").disabled =
+    busy || !pairing.needed;
   $("choose-firmware").disabled = busy;
   $("enter-boot").disabled =
     !connected || sim || !imageReady || busy || !caps.has("uf2");
-  $("install-firmware").disabled = connected || !imageReady || busy;
+  // Only hosts that check the BOOTSEL drive's CURRENT.UF2 meta may write.
+  $("install-firmware").disabled =
+    connected || !imageReady || busy || !api.capabilities?.bootselVerify;
   for (let i = 1; i <= 3; i++) {
     const current =
       i === 1
@@ -206,6 +216,8 @@ function clearLive() {
     text("delta-" + i, "—");
     $("strength-" + i).value = 0;
   }
+  touchFrame = null;
+  renderTouchStats();
   text("stat-link", "已断开");
 }
 // PRIME HID stream (0x46) runs only while live data is on screen; it is
@@ -976,6 +988,7 @@ function refreshSelection() {
     "selection-label",
     touchSelection === null ? "未选择分区" : names[touchSelection],
   );
+  renderTouchStats();
   text("table-selection-count", "已选 " + selected.size + " 个分区");
   controls();
 }
@@ -1263,6 +1276,33 @@ function renderPrimeLevels() {
     text("delta-" + i, v ?? "—");
     $("strength-" + i).value = v ?? 0;
   });
+  // PRIME has no Raw/Baseline here: those fields stay hidden, never a fake 0.
+  touchFrame = fresh
+    ? {
+        level: [...primeLevels.levels],
+        active: Array.from({ length: 34 }, (_, i) => !!primeLevels.active?.[i]),
+      }
+    : null;
+  renderTouchStats();
+}
+// §6.2 overview statistics for the selected (else strongest) zone. Curva:
+// Raw + Baseline + trigger; PRIME: Shaped Level + trigger + 34-bit bitmask.
+function renderTouchStats() {
+  const f = touchFrame,
+    zone = M.focusZone(touchSelection, f?.level);
+  text("stats-zone", zone === null ? "点选分区" : names[zone]);
+  const at = (list) => (f && zone !== null && list ? String(list[zone]) : "—");
+  text("stats-raw", at(f?.raw));
+  text("stats-baseline", at(f?.baseline));
+  text("stats-level", at(f?.level));
+  text(
+    "stats-trigger",
+    !f
+      ? "—"
+      : (zone === null ? "" : f.active[zone] ? "本区已触发 · " : "本区未触发 · ") +
+          `共 ${f.active.filter(Boolean).length} 区`,
+  );
+  text("stats-mask", f ? M.triggerMask(f.active) : "—");
 }
 
 // ---------- ZoneOptimiser: 8 s idle noise + per-zone held press ----------
@@ -1675,15 +1715,22 @@ function renderRoleBanner() {
   const group = Deck.roleConflicts(inventory)[0];
   $("role-conflict-banner").hidden = !group;
   if (group) {
+    const target = 3 - group.role;
+    // e.g. two 1P + one 2P: moving either 1P board would just make two 2P.
+    const blockers = group.boards.map((b) =>
+      Deck.roleSwitchBlocker(inventory, b, target),
+    );
     text(
       "role-conflict-title",
       `检测到 ${group.boards.length} 台手台同为 ${group.role}P`,
     );
     text(
       "role-conflict-detail",
-      `游戏只能识别其中一台。拍一下要改为 ${3 - group.role}P 的手台按键，一键切换并保存。`,
+      blockers.every(Boolean)
+        ? `游戏只能识别其中一台。${blockers[0]}`
+        : `游戏只能识别其中一台。拍一下要改为 ${target}P 的手台按键，一键切换并保存。`,
     );
-    text("open-role-wizard", `一键切换 ${3 - group.role}P 向导`);
+    text("open-role-wizard", `一键切换 ${target}P 向导`);
   }
 }
 function openRoleWizard() {
@@ -1700,7 +1747,15 @@ function openRoleWizard() {
   };
   text("role-wizard-target", "→ " + wizard.target + "P");
   text("role-wizard-apply", "改为 " + wizard.target + "P");
-  text("role-wizard-status", "请选择要改角色的手台，或点“拍键识别”。");
+  const blocked = group.boards.map((b) =>
+    Deck.roleSwitchBlocker(inventory, b, wizard.target),
+  );
+  text(
+    "role-wizard-status",
+    blocked.every(Boolean)
+      ? blocked[0]
+      : "请选择要改角色的手台，或点“拍键识别”。",
+  );
   renderWizard();
   $("role-wizard").showModal();
 }
@@ -1720,13 +1775,24 @@ function renderWizard() {
     item.textContent = `${board.label || board.path} · 序列号 ${board.serial}`;
     item.addEventListener("click", () => {
       wizard.pick = board;
+      const blocker = wizardBlocker();
+      text(
+        "role-wizard-status",
+        blocker || `已选择 ${board.path}（序列号 ${board.serial}）。确认后点“改为 ${wizard.target}P”。`,
+      );
       renderWizard();
     });
     list.append(item);
   }
   $("role-wizard-apply").disabled =
-    wizard.running || wizard.done || !wizard.pick;
+    wizard.running || wizard.done || !wizard.pick || !!wizardBlocker();
   $("role-wizard-identify").disabled = wizard.running || wizard.done;
+}
+// Target role already taken (or pinned elsewhere): refuse before writing.
+function wizardBlocker() {
+  return wizard?.pick
+    ? Deck.roleSwitchBlocker(inventory, wizard.pick, wizard.target)
+    : "";
 }
 async function wizardIdentify() {
   const w = wizard;
@@ -1748,7 +1814,8 @@ async function wizardIdentify() {
     text(
       "role-wizard-status",
       found
-        ? `已识别：${found.path}（序列号 ${found.serial}）。确认后点“改为 ${w.target}P”。`
+        ? wizardBlocker() ||
+            `已识别：${found.path}（序列号 ${found.serial}）。确认后点“改为 ${w.target}P”。`
         : "没有检测到按键。请重试，或直接在列表中点选。",
     );
   } finally {
@@ -1762,6 +1829,7 @@ async function wizardApply() {
   w.running = true;
   renderWizard();
   const steps = {
+    check: `正在确认 ${w.target}P 没有被其他手台占用或绑定…`,
     write: "正在写入角色并保存到设备…",
     replug: `已保存，等待手台以 ${w.target}P（PID ${w.target === 2 ? "0x52A6" : "0x52A5"}）重新出现；若长时间未出现请重新插拔…`,
     migrate: "正在迁移游戏绑定…",
@@ -1830,7 +1898,54 @@ async function pairingIdentify() {
   renderDeck();
   text(
     "pairing-status",
-    `已选中 ${found.path}（序列号 ${found.serial}）。请在下方“游戏触摸来源”选择它的 PRIME 触摸板，再点“保存游戏绑定”。`,
+    `已选中 ${found.path}（序列号 ${found.serial}）。接着点“摸板识别”并摸一下它的触摸板，或在下方“游戏触摸来源”手动选择，再点“保存游戏绑定”。`,
+  );
+}
+// "摸一下触摸板": serial-less PRIME boards on one hub are told apart by
+// streaming each one in turn until the touched board reports a zone.
+async function pairingTouch() {
+  if (!pairing.needed) return;
+  const candidates = pairing.primes.filter((p) => p.path);
+  if (!candidates.length) {
+    text(
+      "pairing-status",
+      "当前宿主无法单独打开 PRIME 触摸板；请先只插一块 PRIME 触摸板并刷新。",
+    );
+    return;
+  }
+  // The touch board found now belongs to the Keys board selected now.
+  const owner = Deck.keysId(selectedBoard());
+  if (connected) await api.call("disconnect");
+  const failed = [];
+  const found = await Deck.identifyTouch(api, candidates, {
+    onProbe: (p) =>
+      text(
+        "pairing-status",
+        `正在监听 ${p.port || p.location}：请用手掌摸一下要绑定的那块 PRIME 触摸板…`,
+      ),
+    onError: (p, e) => failed.push(`${p.port || p.location}：${e.message}`),
+  });
+  if (found) touchPicks.set(owner, found.location);
+  else touchPicks.delete(owner);
+  await refresh();
+  if (!found) {
+    text(
+      "pairing-status",
+      "没有检测到触摸。请重试，或先只插一块 PRIME 触摸板并刷新。" +
+        (failed.length
+          ? ` 无法打开：${[...new Set(failed)].join("；")}（已拔出或被游戏占用？）`
+          : ""),
+    );
+    return;
+  }
+  const picker = $("deck-binding");
+  const listed = [...picker.options].some((o) => o.value === found.location);
+  if (listed) picker.value = found.location;
+  text(
+    "pairing-status",
+    listed
+      ? `已识别触摸板 ${found.port || ""}（${found.location}），并选为“游戏触摸来源”。确认顶部选中的是同一台手台的 Prime Keys 后，点“保存游戏绑定”。`
+      : `已识别触摸板 ${found.port || ""}（${found.location}）。请先完成第 1 步选中它所属的 Prime Keys。`,
   );
 }
 function onConnection(s) {
@@ -1857,6 +1972,7 @@ function onConnection(s) {
   primeLevels = null;
   primeReceived = 0;
   primeStreamFailed = 0;
+  touchFrame = null;
   if (optimiser) stopOptimiser();
   for (let i = 0; i < 34; i++)
     $("strength-" + i).max = caps.has("touch-prime") ? 255 : 999;
@@ -2057,6 +2173,16 @@ function render(s) {
   });
   renderPresence();
   if (!curva) return;
+  // Zone i reads physical channel map[i]; triggers are already per zone.
+  touchFrame = fresh
+    ? {
+        raw: config.map.map((c) => s.raw[c]),
+        baseline: config.map.map((c) => s.baseline[c]),
+        level: config.map.map((c) => M.intensity(s.raw[c], s.baseline[c])),
+        active: Array.from({ length: 34 }, (_, i) => !!s.active[i]),
+      }
+    : null;
+  renderTouchStats();
   text(
     "diagnostics",
     "运行时间      " +
@@ -2153,7 +2279,9 @@ function collectPreferences() {
 }
 function renderLightChoices() {
   const keep = $("light-keep-on").checked;
-  $("light-timeout").disabled = keep;
+  // Never re-enable it inside a hidden capability (e.g. Prime Touch alone).
+  $("light-timeout").disabled =
+    keep || !!$("light-timeout").closest("[data-cap][hidden]");
   $("sleep-setting").classList.toggle("is-disabled", keep);
   document
     .querySelectorAll("[data-effect]")
@@ -2491,21 +2619,32 @@ function renderBindingChoices() {
   const picker = $("deck-binding");
   const before = picker.value;
   const board = selectedBoard();
+  // Touch picks are kept per Keys serial: switching Keys boards never carries
+  // the previous board's PRIME (or its manual choice) over to this one.
+  const { owner, pick, touched } = Deck.touchPickFor(touchPicks, board);
+  touchPicks = touched;
   picker.replaceChildren(new Option("恢复自动识别", "auto"));
   if (!board?.declaresPrime)
     picker.add(new Option("固定此 RP2040（不绑定 PRIME）", "psoc"));
   for (const prime of inventory.primes) {
     if (!board?.declaresPrime || prime.mode === "bootloader" || !prime.location) continue;
     const sameHub = board?.hub && board.hub === prime.hub;
+    const isPick = prime.location === pick;
     picker.add(
       new Option(
-        `${prime.port} · PRIME${sameHub ? " · 同一 USB Hub" : ""} · ${prime.location}`,
+        `${prime.port} · PRIME${sameHub ? " · 同一 USB Hub" : ""}${isPick ? " · 刚摸到" : ""} · ${prime.location}`,
         prime.location,
       ),
     );
   }
-  if ([...picker.options].some((option) => option.value === before))
-    picker.value = before;
+  picker.value = Deck.bindingValue({
+    options: [...picker.options].map((option) => option.value),
+    previous: before,
+    previousOwner: bindingOwner,
+    owner,
+    pick,
+  });
+  bindingOwner = owner;
 }
 async function refresh() {
   if (refreshing) return;
@@ -2586,6 +2725,8 @@ bind("connect", async () => {
 });
 bind("disconnect", () => api.call("disconnect"));
 $("ports").addEventListener("change", () => {
+  // renderBindingChoices() never preselects one Prime Keys' touch board for
+  // another (touch picks are kept per Keys serial).
   lastBoard =
     inventory.boards.find(
       (board) => board.path && board.path === $("ports").value,
@@ -2595,7 +2736,9 @@ $("ports").addEventListener("change", () => {
   controls();
 });
 bind("bind-board", async () => {
+  const owner = Deck.keysId(selectedBoard());
   if (await api.call("bind-board", $("ports").value, $("deck-binding").value)) {
+    touchPicks.delete(owner);
     toast("游戏绑定已保存；重启游戏生效。");
     await refresh();
   }
@@ -2907,6 +3050,8 @@ bind("enter-boot", async () => {
   toast("等待 BOOTSEL 启动盘出现");
 });
 bind("install-firmware", async () => {
+  if (!api.capabilities?.bootselVerify)
+    throw Error("当前宿主无法核对启动盘上的现有固件，已禁止写入");
   const result = await api.call("install-firmware");
   if (result) toast(result.message);
 });
@@ -3036,6 +3181,7 @@ $("open-pairing-guide").addEventListener("click", () => {
   $("pairing-guide").scrollIntoView({ block: "start" });
 });
 bind("pairing-identify", pairingIdentify);
+bind("pairing-touch", pairingTouch);
 // User activity keeps the PRIME stream alive; idling releases it (§5.4).
 for (const type of ["pointerdown", "keydown", "wheel"])
   window.addEventListener(
