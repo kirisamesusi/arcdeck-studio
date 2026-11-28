@@ -140,7 +140,7 @@ input::placeholder {
   color: #766d8c;
 }
 input[type="number"] {
-  font-family: "DM Mono", monospace;
+  font-family: "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
 }
 input[type="checkbox"] {
   width: 18px;
@@ -175,6 +175,8 @@ input[type="range"] {
   gap: 12px;
   font:
     600 20px/1.1 Fredoka,
+    "Noto Sans SC",
+    "Microsoft YaHei",
     sans-serif;
 }
 .brandmark {
@@ -261,6 +263,8 @@ nav button:hover:not(:disabled) {
   letter-spacing: 0.06em;
 }
 .pill {
+  border-radius: 999px;
+  padding: 3px 12px;
   font-weight: 700;
   letter-spacing: 0.02em;
 }
@@ -298,6 +302,8 @@ h1 {
   margin: 0;
   font:
     600 40px/1.1 Fredoka,
+    "Noto Sans SC",
+    "Microsoft YaHei",
     sans-serif;
 }
 h1 .pill,
@@ -314,10 +320,11 @@ h2 {
   font:
     400 26px/1.2 "ZCOOL KuaiLe",
     "Noto Sans SC",
+    "Microsoft YaHei",
     sans-serif;
 }
 .latin {
-  font-family: Fredoka, sans-serif;
+  font-family: Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
   font-weight: 600;
 }
 .studio-dialog {
@@ -365,7 +372,7 @@ h2 {
   background: #fff6d6;
 }
 .com-change-row span:not(:first-child) {
-  font-family: "DM Mono", monospace;
+  font-family: "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
 }
 .conflict-list {
   max-height: 160px;
@@ -391,8 +398,10 @@ h2 {
 }
 #light-color-text {
   font:
-    400 14px "DM Mono",
-    monospace;
+    500 14px "DM Mono",
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
 }
 .effect-tabs {
   display: grid;
@@ -552,7 +561,7 @@ svg.effect-symbol,
   padding: 8px 12px;
   border: 2px solid var(--ink);
   border-radius: 10px;
-  font-family: "DM Mono", monospace;
+  font-family: "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
 }
 p {
   margin: 6px 0 0;
@@ -561,7 +570,15 @@ p {
   line-height: 1.8;
 }
 #device-detail {
-  font-size: 14px;
+  font:
+    500 13.5px/1.6 "DM Mono",
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
+  color: #4f4763;
+}
+#deck-status {
+  margin-top: 2px;
 }
 small,
 .caption,
@@ -713,8 +730,16 @@ small,
   margin: 0;
   font:
     500 18px/1.4 "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
   overflow-wrap: anywhere;
+}
+#stats-trigger {
+  font-size: 15.5px;
+  font-weight: 700;
+  overflow-wrap: normal;
+  word-break: keep-all;
 }
 .input-count strong {
   font-size: 20px;
@@ -755,7 +780,9 @@ small,
   box-shadow: none;
   font:
     500 16px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
 }
 .function-key button:hover:not(:disabled) {
   transform: none;
@@ -868,19 +895,25 @@ small,
 .sensor .sensor-name {
   font:
     600 30px Fredoka,
+    "Noto Sans SC",
+    "Microsoft YaHei",
     sans-serif;
   fill: #f3edfb;
 }
 .sensor .sensor-value {
   font:
     400 18px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
   fill: #9a8eb8;
 }
 .sensor .sensor-intensity {
   font:
     400 18px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
   fill: var(--lavender);
 }
 .sensor.selected text,
@@ -924,7 +957,9 @@ small,
   text-align: center;
   font:
     500 18px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
   appearance: textfield;
 }
 .zone-threshold:focus,
@@ -1080,7 +1115,9 @@ td.logical-zone {
   white-space: nowrap;
   font:
     500 14px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
 }
 .zone-dot {
   display: inline-block;
@@ -1112,7 +1149,9 @@ td.logical-zone {
   gap: 12px;
   font:
     13px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
   color: #766d8c;
 }
 .strength-meter {
@@ -1157,9 +1196,16 @@ details[open] > summary {
 }
 .com-targets {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 14px;
   margin: 22px 0;
+}
+.com-card .row {
+  margin-top: 16px;
+}
+.com-prime-role-field {
+  display: inline-block;
+  margin: 12px 0 4px;
 }
 .com-targets > div {
   display: grid;
@@ -1178,7 +1224,9 @@ details[open] > summary {
 .com-targets strong {
   font:
     500 21px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
 }
 #com-progress {
   margin: 18px 0 0;
@@ -1307,7 +1355,9 @@ details[open] > summary {
   text-align: center;
   font:
     500 14px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
 }
 #light-brightness {
   width: 100%;
@@ -1423,13 +1473,14 @@ details[open] > summary {
   padding-top: 12px;
 }
 #lighting-support {
-  padding: 6px 12px;
+  padding: 4px 13px;
   background: var(--yellow);
   font:
     700 13px "Noto Sans SC",
+    "Microsoft YaHei",
     sans-serif;
-  letter-spacing: 0;
-  border-radius: 10px;
+  letter-spacing: 0.02em;
+  border-radius: 999px;
 }
 .settings-card.advanced-card {
   border-radius: 24px;
@@ -1457,6 +1508,7 @@ details[open] > summary {
   font:
     400 24px/1.3 "ZCOOL KuaiLe",
     "Noto Sans SC",
+    "Microsoft YaHei",
     sans-serif;
 }
 .advanced-card summary small {
@@ -1587,6 +1639,8 @@ details[open] > summary {
   box-shadow: 3px 3px 0 var(--ink);
   font:
     600 28px Fredoka,
+    "Noto Sans SC",
+    "Microsoft YaHei",
     sans-serif;
 }
 .device-tag {
@@ -1665,6 +1719,8 @@ details[open] > summary {
   border-radius: 50%;
   font:
     600 15px Fredoka,
+    "Noto Sans SC",
+    "Microsoft YaHei",
     sans-serif;
 }
 .is-current .step-number {
@@ -1685,7 +1741,8 @@ pre {
   font:
     13px/1.9 "DM Mono",
     "Noto Sans SC",
-    monospace;
+    "Microsoft YaHei",
+    sans-serif;
   color: var(--muted);
   margin: 0;
 }
@@ -1706,7 +1763,9 @@ pre {
   margin-top: 12px;
   font:
     500 28px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
 }
 #page-advanced > .card,
 .advanced-diagnostics > .card {
@@ -1729,7 +1788,9 @@ footer {
   color: var(--muted);
   font:
     12px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
 }
 footer span:last-child {
   margin-left: auto;
@@ -1898,7 +1959,8 @@ footer span:last-child {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  body[data-page="overview"] .device-state-card h2 {
+  body[data-page="overview"] .device-state-card h2,
+  body[data-page="overview"] .touch-stats {
     grid-column: 1/-1;
   }
   body[data-page="overview"] .function-keys {
@@ -1956,6 +2018,8 @@ body[data-backend="prime-touch-only"] .backend-badge {
   background: var(--pink);
   font:
     600 18px Fredoka,
+    "Noto Sans SC",
+    "Microsoft YaHei",
     sans-serif;
 }
 .guide-banner.pairing .guide-icon {
@@ -1978,14 +2042,16 @@ body[data-backend="prime-touch-only"] .backend-badge {
   gap: 6px;
 }
 .preset-steps button {
-  min-width: 42px;
+  min-width: 36px;
   min-height: 34px;
-  padding: 3px 8px;
+  padding: 3px 6px;
   border-radius: 10px;
   box-shadow: 2px 2px 0 var(--ink);
   font:
-    500 14px "DM Mono",
-    monospace;
+    500 13.5px "DM Mono",
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
 }
 .preset-steps button[data-level="0"] {
   background: var(--yellow);
@@ -1996,8 +2062,12 @@ body[data-backend="prime-touch-only"] .backend-badge {
 }
 .preset-end {
   font:
-    400 16px "ZCOOL KuaiLe",
+    400 15px "ZCOOL KuaiLe",
+    "Noto Sans SC",
+    "Microsoft YaHei",
     sans-serif;
+  color: var(--ink);
+  white-space: nowrap;
 }
 .preset-status {
   margin-left: auto;
@@ -2048,7 +2118,9 @@ body[data-backend="prime-touch-only"] .backend-badge {
   box-shadow: 2px 2px 0 var(--ink);
   font:
     500 14px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
 }
 .key-polarity {
   display: flex;
@@ -2094,37 +2166,65 @@ body[data-backend="prime-touch-only"] .backend-badge {
   margin-top: 7px;
   width: 100%;
 }
+.prime-baseline-check input[type="number"] {
+  width: 84px;
+  min-height: 36px;
+  margin-left: auto;
+}
+#prime-adelay-apply,
+#prime-base-apply,
+#prime-zfilter-apply {
+  margin-top: 14px;
+}
 .zone-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+  gap: 10px;
   margin: 16px 0;
 }
 .adelay-grid {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
+.acc-grid {
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+}
 .zone-cell {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 6px 8px;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 10px;
   border: 2px solid var(--line);
   border-radius: 10px;
+  background: #fffdf9;
   font:
     500 13px "DM Mono",
-    monospace;
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
+}
+.zone-cell > select {
+  display: inline-block;
+  margin-top: 0;
+  min-width: 0;
+  flex: 1;
+  width: auto;
+  max-width: 100%;
 }
 .zone-cell input[type="number"],
 .zone-cell select {
-  width: 72px;
   min-height: 32px;
   padding: 2px 6px;
   border-radius: 8px;
   font-size: 13px;
 }
+.zone-cell input[type="number"] {
+  width: 84px;
+  min-width: 0;
+}
 .acc-grid .zone-cell input[type="number"] {
-  width: 52px;
+  width: 56px;
 }
 .danger-zone {
   border-top-style: solid;
@@ -2182,7 +2282,8 @@ body[data-backend="prime-touch-only"] .backend-badge {
   font:
     500 13px "DM Mono",
     "Noto Sans SC",
-    monospace;
+    "Microsoft YaHei",
+    sans-serif;
 }
 .wizard-item[aria-selected="true"] {
   background: var(--mint);

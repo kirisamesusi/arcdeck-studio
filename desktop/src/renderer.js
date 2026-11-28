@@ -30,7 +30,28 @@ let imageKind = null,
   touchPicks = new Map(),
   bindingOwner = null;
 const pendingPrime = new Map();
-let primeInlineTimer;
+let primeInlineTimer,
+  inlineFlushPromise = null,
+  otherRamDirty = false,
+  inlineSavePending = false,
+  pointerDown = false,
+  comAdapting = false,
+  comStatusPinned = false;
+window.addEventListener("pointerdown", () => (pointerDown = true), true);
+for (const ev of ["pointerup", "pointercancel"])
+  window.addEventListener(ev, () => (pointerDown = false), true);
+function deferFlushAfterPointer(flushFn) {
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    window.removeEventListener("pointerup", finish, true);
+    window.removeEventListener("pointercancel", finish, true);
+    setTimeout(flushFn, 0);
+  };
+  window.addEventListener("pointerup", finish, true);
+  window.addEventListener("pointercancel", finish, true);
+}
 let connected = false,
   sim = false,
   config = null,
@@ -350,10 +371,16 @@ function makePrimeInlineEditor(group, index, x, y) {
     input.value = primeDraft ? primeDraft.thresholds[index] : "";
   };
   input.addEventListener("input", () => {
-    if (input.value !== "" && input.checkValidity())
+    if (
+      input.value !== "" &&
+      input.checkValidity() &&
+      (!prime ||
+        inlineSavePending ||
+        prime.dirty ||
+        Number(input.value) !== prime.thresholds[index])
+    )
       pendingPrime.set(index, Number(input.value));
     else pendingPrime.delete(index);
-    schedulePrimeInline();
   });
   input.addEventListener("keydown", (event) => {
     event.stopPropagation();
@@ -361,7 +388,10 @@ function makePrimeInlineEditor(group, index, x, y) {
       event.preventDefault();
       if (input.value === "" || !input.checkValidity())
         toast("请输入 0～255 的整数", true);
-      else flushPrimeInline();
+      else {
+        flushPrimeInline();
+        input.blur();
+      }
     }
     if (event.key === "Escape") {
       event.preventDefault();
@@ -369,52 +399,91 @@ function makePrimeInlineEditor(group, index, x, y) {
       input.blur();
     }
   });
-  input.addEventListener("blur", () => {
+  input.addEventListener("blur", (event) => {
     if (!connected || !primeDraft) return;
     if (input.value === "" || !input.checkValidity()) {
       reset();
       toast("请输入 0～255 的整数", true);
+      return;
     }
-    schedulePrimeInline();
+    if (!pendingPrime.size) return;
+    if (pointerDown && event.relatedTarget?.closest?.("button"))
+      deferFlushAfterPointer(() => {
+        if (pendingPrime.size) flushPrimeInline();
+      });
+    else flushPrimeInline();
   });
 }
-function schedulePrimeInline(delay = 400) {
+function schedulePrimeInline(delay = 100) {
   clearTimeout(primeInlineTimer);
   if (pendingPrime.size && connected)
     primeInlineTimer = setTimeout(flushPrimeInline, delay);
 }
 async function flushPrimeInline() {
   clearTimeout(primeInlineTimer);
-  if (!connected || !pendingPrime.size || !primeDraft) return;
+  if (!connected || !pendingPrime.size || !primeDraft) return true;
   if (busy) {
     schedulePrimeInline(100);
-    return;
+    return false;
   }
   const edits = new Map(pendingPrime),
     epoch = editEpoch;
-  await run(async () => {
+  pendingPrime.clear();
+  const zones = [...edits]
+    .filter(
+      ([index, threshold]) =>
+        !prime ||
+        inlineSavePending ||
+        prime.dirty ||
+        threshold !== prime.thresholds[index],
+    )
+    .map(([index, threshold]) => ({ index, threshold }));
+  if (!zones.length) return true;
+  const hasOtherDirty = otherRamDirty || (!!prime?.dirty && !inlineSavePending);
+  let save = true;
+  if (hasOtherDirty) {
+    save = window.confirm(
+      "参数与映射或高级设置中有尚未保存的试用修改，是否一并保存到触摸板 Flash？取消则仅将本次阈值应用到 RAM。",
+    );
+  }
+  let applied = false;
+  const task = run(async () => {
     try {
-      const zones = [...edits].map(([index, threshold]) => ({
-        index,
-        threshold,
-      }));
       const actual = await api.call("prime-zone-apply", {
         zones: P.validateZones(zones, prime.fw),
-        save: false,
+        save,
       });
       if (epoch !== editEpoch) return;
-      for (const [index] of edits)
-        primeDraft.thresholds[index] = actual.thresholds[index];
+      for (const z of zones)
+        primeDraft.thresholds[z.index] = actual.thresholds[z.index];
       prime = actual;
-      toast("阈值已生效；保存到设备后断电保留。");
-    } finally {
-      if (epoch === editEpoch) {
-        for (const [index, value] of edits)
-          if (pendingPrime.get(index) === value) pendingPrime.delete(index);
-        renderPrime();
+      if (save) {
+        otherRamDirty = false;
+        inlineSavePending = false;
       }
+      applied = true;
+      toast(
+        save
+          ? "阈值已保存并生效"
+          : "仅应用到 RAM（保留参数页未保存试用状态）",
+      );
+    } catch (e) {
+      if (save && epoch === editEpoch) inlineSavePending = true;
+      if (epoch === editEpoch && connected && caps.has("touch-prime"))
+        await loadPrime().catch(() => {});
+      throw e;
+    } finally {
+      if (epoch === editEpoch) renderPrime();
     }
   });
+  inlineFlushPromise = task;
+  try {
+    await task;
+  } finally {
+    if (inlineFlushPromise === task) inlineFlushPromise = null;
+  }
+  if (pendingPrime.size) schedulePrimeInline(0);
+  return applied;
 }
 function makeInlineEditor(group, index, x, y) {
   const slot = addSVG(
@@ -449,10 +518,16 @@ function makeInlineEditor(group, index, x, y) {
   for (const event of ["click", "pointerdown"])
     input.addEventListener(event, (e) => e.stopPropagation());
   input.addEventListener("input", () => {
-    if (input.value !== "" && input.checkValidity())
+    if (
+      input.value !== "" &&
+      input.checkValidity() &&
+      (!config ||
+        inlineSavePending ||
+        last?.dirty ||
+        Number(input.value) !== M.thresholdDisplay(config.threshold[index]))
+    )
       pendingInline.set(index, Number(input.value));
     else pendingInline.delete(index);
-    scheduleInline();
   });
   input.addEventListener("keydown", (event) => {
     event.stopPropagation();
@@ -460,7 +535,10 @@ function makeInlineEditor(group, index, x, y) {
       event.preventDefault();
       if (input.value === "" || !input.checkValidity())
         toast("请输入 1～999 的整数", true);
-      else flushInline();
+      else {
+        flushInline();
+        input.blur();
+      }
     }
     if (event.key === "Escape") {
       event.preventDefault();
@@ -469,56 +547,99 @@ function makeInlineEditor(group, index, x, y) {
       input.blur();
     }
   });
-  input.addEventListener("blur", () => {
+  input.addEventListener("blur", (event) => {
     if (!connected || !draft) return;
     if (input.value === "" || !input.checkValidity()) {
       pendingInline.delete(index);
       input.value = M.thresholdDisplay(draft.threshold[index]) || "";
       toast("请输入 1～999 的整数", true);
+      return;
     }
-    scheduleInline();
+    if (!pendingInline.size) return;
+    if (pointerDown && event.relatedTarget?.closest?.("button"))
+      deferFlushAfterPointer(() => {
+        if (pendingInline.size) flushInline();
+      });
+    else flushInline();
   });
 }
-function scheduleInline(delay = 400) {
+function scheduleInline(delay = 100) {
   clearTimeout(inlineTimer);
   if (pendingInline.size && connected)
     inlineTimer = setTimeout(flushInline, delay);
 }
 async function flushInline() {
   clearTimeout(inlineTimer);
-  if (!connected || !pendingInline.size) return;
+  if (!connected || !pendingInline.size) return true;
   if (busy) {
     scheduleInline(100);
-    return;
+    return false;
   }
   const edits = new Map(pendingInline),
     epoch = editEpoch;
+  pendingInline.clear();
+  const changed = [...edits].filter(
+    ([index, display]) =>
+      !config ||
+      inlineSavePending ||
+      last?.dirty ||
+      display !== M.thresholdDisplay(config.threshold[index]),
+  );
+  if (!changed.length) return true;
+  const hasOtherDirty =
+    otherRamDirty || (!inlineSavePending && (last === null || !!last.dirty));
+  let save = true;
+  if (hasOtherDirty) {
+    save = window.confirm(
+      "参数与映射中有尚未保存的试用修改，是否一并保存到设备 Flash？取消则仅将本次灵敏度应用到 RAM。",
+    );
+  }
   let applied = false;
-  await run(async () => {
+  const task = run(async () => {
     const next = structuredClone(config);
-    for (const [index, display] of edits)
-      next.threshold[index] = M.thresholdRaw(display);
+    for (const [index, display] of changed)
+      if (display !== M.thresholdDisplay(config.threshold[index]))
+        next.threshold[index] = M.thresholdRaw(display);
     try {
       const actual = await api.call("action", "apply", next);
       if (epoch !== editEpoch) return;
       config = structuredClone(actual);
-      applied = true;
-      for (const [index] of edits)
+      for (const [index] of changed)
         draft.threshold[index] = actual.threshold[index];
-      toast("灵敏度已生效；保存到设备后断电保留。");
+      if (save) {
+        try {
+          await api.call("action", "save");
+        } catch (e) {
+          if (epoch === editEpoch) inlineSavePending = true;
+          throw Error("灵敏度已生效，但写入 Flash 失败：" + e.message);
+        }
+        if (epoch !== editEpoch) return;
+        otherRamDirty = false;
+        inlineSavePending = false;
+      }
+      applied = true;
+      toast(
+        save
+          ? "灵敏度已保存并生效"
+          : "仅应用到 RAM（保留参数页未保存试用状态）",
+      );
     } finally {
       if (epoch === editEpoch) {
-        for (const [index, display] of edits)
-          if (pendingInline.get(index) === display) {
-            pendingInline.delete(index);
+        for (const [index] of changed)
+          if (!pendingInline.has(index))
             $("zone-threshold-" + index).value =
               M.thresholdDisplay(draft.threshold[index]) || "";
-          }
         renderThresholds();
       }
     }
   });
-  scheduleInline();
+  inlineFlushPromise = task;
+  try {
+    await task;
+  } finally {
+    if (inlineFlushPromise === task) inlineFlushPromise = null;
+  }
+  if (pendingInline.size) scheduleInline(0);
   return applied;
 }
 function makeUI() {
@@ -865,9 +986,9 @@ function makePrimePanels() {
     b.setAttribute("aria-pressed", "false");
     b.title =
       level === 0
-        ? "出厂基础档"
-        : `阈值 ${level < 0 ? "+" : "−"}${Math.abs(level) * 10}%（${level < 0 ? "更难" : "更易"}）`;
-    b.addEventListener("click", () => run(() => applyPreset(level)));
+        ? "出厂标准灵敏度"
+        : `阈值 ${level < 0 ? "+" : "−"}${Math.abs(level) * 10}%（${level < 0 ? "更低敏" : "更高敏"}）`;
+    b.addEventListener("click", () => runAfterInline(() => applyPreset(level)));
     $("prime-presets").append(b);
   }
   for (const [value, label] of P.FILTER_LEVELS)
@@ -1176,7 +1297,7 @@ function renderPrime() {
       ? "当前：—"
       : level === null
         ? "当前：自定义"
-        : "当前：" + (level === 0 ? "基础档" : levelText(level)),
+        : "当前：" + (level === 0 ? "标准档" : levelText(level)),
   );
   if (touch)
     text(
@@ -1215,7 +1336,7 @@ async function applyPreset(level) {
   if (
     custom &&
     !window.confirm(
-      "难易档位使用出厂死区与增益，会覆盖当前（含自动优化得到的）死区与增益。继续吗？",
+      "灵敏度档位使用出厂死区与增益，会覆盖当前（含自动优化得到的）死区与增益。继续吗？",
     )
   )
     return;
@@ -1226,9 +1347,11 @@ async function applyPreset(level) {
     gain: P.FACTORY.gains[index],
   }));
   const { actual } = await writePrimeZones(zones, true);
+  otherRamDirty = false;
+  inlineSavePending = false;
   setPrime(actual);
   toast(
-    `已应用难易档位 ${level === 0 ? "基础档" : levelText(level)} 并保存到触摸板`,
+    `已应用灵敏度档位 ${level === 0 ? "标准档" : levelText(level)} 并保存到触摸板`,
   );
 }
 function primeBatchValues() {
@@ -1262,6 +1385,7 @@ async function applyPrimeBatch(indices) {
     return z;
   });
   const { actual } = await writePrimeZones(zones, false);
+  otherRamDirty = true;
   adoptPrime(actual, indices);
   toast("已修改 " + indices.length + " 个分区；保存到设备后断电保留。");
 }
@@ -1491,6 +1615,8 @@ async function applyOptimiser() {
     }));
   if (!zones.length) throw Error("没有可应用的优化结果");
   const { actual } = await writePrimeZones(zones, true);
+  otherRamDirty = false;
+  inlineSavePending = false;
   stopOptimiser();
   setPrime(actual);
   toast(`已优化并保存 ${zones.length} 个分区的死区与增益`);
@@ -1563,9 +1689,11 @@ function intOf(id, label) {
 async function applyAdvanced(entries) {
   if (!primeAdvanced) throw Error("请先读取 PRIME 高级参数");
   for (const [key, value] of entries) P.validateAdvanced(key, value, prime.fw);
-  for (const [key, value] of entries)
+  for (const [key, value] of entries) {
     primeAdvanced = await api.call("prime-advanced-apply", { key, value });
-  prime.dirty = primeDraft.dirty = true;
+    prime.dirty = primeDraft.dirty = true;
+    otherRamDirty = true;
+  }
   renderAdvanced();
   renderPrime();
   toast("已写入触摸板 RAM；在“参数与映射”点“保存到设备”后断电保留。");
@@ -1992,6 +2120,9 @@ function onConnection(s) {
   primeImage = null;
   pendingPrime.clear();
   clearTimeout(primeInlineTimer);
+  otherRamDirty = false;
+  inlineSavePending = false;
+  if (!comAdapting) comStatusPinned = false;
   primeStreamWanted = primeStreaming = false;
   primeLevels = null;
   primeReceived = 0;
@@ -2057,7 +2188,7 @@ function onConnection(s) {
         s.prime && "PRIME " + (s.prime.fw ? "固件 " + s.prime.fw : "触摸板"),
       ]
         .filter(Boolean)
-        .join(" ｜ "),
+        .join(" · "),
     );
     text("current-version", s.info?.version || "无 RP2040");
     text("footer-message", "设备已连接");
@@ -2074,6 +2205,7 @@ function onConnection(s) {
     text("diagnostics", "设备已断开");
   }
   renderComTargets();
+  renderComProgressDefault();
   refreshSelection();
   renderPresence();
   renderLightingNote();
@@ -2099,7 +2231,23 @@ function renderComTargets() {
   ])
     text(id, currentCom?.current[kind] || "—");
 }
-async function refreshCurrentCom() {
+function renderComProgressDefault() {
+  if (comStatusPinned) return;
+  $("com-progress").classList.remove("error");
+  text(
+    "com-progress",
+    !connected
+      ? "连接设备后可应用。"
+      : sim
+        ? "模拟预览模式不修改 Windows 真实端口。"
+        : !comAvailable
+          ? "当前宿主不支持 Windows 端口适配。"
+          : caps.has("com-prime") && !currentCom?.current?.touch
+            ? "已连接，未检测到 PRIME 虚拟串口（或正在识别端口）。"
+            : "已连接，点击“应用适配”可预览全部端口改动。",
+  );
+}
+async function refreshCurrentCom({ keepStatus = false } = {}) {
   const epoch = comEpoch;
   const serial = $("device-detail").textContent;
   const value = await api.call("com-current");
@@ -2110,10 +2258,12 @@ async function refreshCurrentCom() {
   ) {
     currentCom = value;
     renderComTargets();
+    if (!keepStatus) renderComProgressDefault();
     controls();
   }
 }
 function showComStatus(state) {
+  comStatusPinned = true;
   text("com-progress", state.message || "正在适配…");
   $("com-progress").classList.toggle("error", state.ok === false);
   const plan = state.plan;
@@ -2266,6 +2416,7 @@ async function applyThresholds(indices, display) {
   indices.forEach((i) => (next.threshold[i] = raw));
   const actual = await api.call("action", "apply", next);
   config = structuredClone(actual);
+  otherRamDirty = true;
   indices.forEach((i) => (draft.threshold[i] = actual.threshold[i]));
   renderThresholds();
   refreshSelection();
@@ -2497,7 +2648,7 @@ function draw() {
     h = canvas.height,
     ch = Number($("wave-channel").value);
   ctx.clearRect(0, 0, w, h);
-  ctx.font = '13px "DM Mono"';
+  ctx.font = '13px "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif';
   const points = rows.slice(-500);
   let low = 10000,
     high = 20000;
@@ -2733,15 +2884,23 @@ async function refresh() {
   })();
   return refreshPromise;
 }
+async function runAfterInline(fn, { flush = true } = {}) {
+  if (inlineFlushPromise) await inlineFlushPromise.catch(() => {});
+  if (busy) return;
+  if (flush && pendingInline.size) {
+    if (!(await flushInline())) return;
+    if (pendingInline.size) return;
+  }
+  if (flush && pendingPrime.size) {
+    if (!(await flushPrimeInline())) return;
+    if (pendingPrime.size) return;
+  }
+  return run(fn);
+}
 function bind(id, fn) {
-  $(id).addEventListener("click", async () => {
-    if (busy) return;
-    if (id !== "disconnect" && pendingInline.size) {
-      if (!(await flushInline())) return;
-      if (pendingInline.size) return;
-    }
-    return run(fn);
-  });
+  $(id).addEventListener("click", () =>
+    runAfterInline(fn, { flush: id !== "disconnect" }),
+  );
 }
 makeUI();
 document
@@ -2856,6 +3015,7 @@ bind("adapt-com", async () => {
   $("com-restart").hidden = true;
   $("com-details").hidden = true;
   text("com-log", "");
+  comAdapting = true;
   showComStatus({ message: "正在读取设备角色并检查端口…" });
   try {
     const preview = backend === "prime-touch-only"
@@ -2874,10 +3034,12 @@ bind("adapt-com", async () => {
       !result.ok,
     );
     await refresh();
-    await refreshCurrentCom();
+    await refreshCurrentCom({ keepStatus: true });
   } catch (e) {
     showComStatus({ ok: false, message: e.message });
     throw e;
+  } finally {
+    comAdapting = false;
   }
 });
 function confirmCom(preview) {
@@ -2976,6 +3138,7 @@ bind("read-config", async () => {
 });
 async function applyRp2040() {
   fill(await api.call("action", "apply", currentDraft()));
+  otherRamDirty = true;
   toast("参数已应用并读回核对；保存后断电保留。");
 }
 async function saveRp2040() {
@@ -2988,6 +3151,8 @@ async function saveRp2040() {
   )
     throw Error("还有未应用的编辑，请先应用参数");
   await api.call("action", "save");
+  otherRamDirty = false;
+  inlineSavePending = false;
   toast("设备参数已保存");
 }
 bind("apply-config", async () => {
@@ -2998,6 +3163,7 @@ bind("apply-config", async () => {
     return;
   }
   const { actual, bad } = await writePrimeZones(zones, false);
+  otherRamDirty = true;
   setPrime(actual);
   if (!bad)
     toast(`已应用 ${zones.length} 个分区并读回核对；保存后断电保留。`);
@@ -3007,6 +3173,8 @@ bind("save-config", async () => {
   if (primeChanges().length) throw Error("还有未应用的编辑，请先应用参数");
   await api.call("prime-save");
   prime.dirty = primeDraft.dirty = false;
+  otherRamDirty = false;
+  inlineSavePending = false;
   renderPrime();
   toast("PRIME 参数已保存到触摸板 Flash");
 });
@@ -3081,6 +3249,7 @@ window.addEventListener(
       next.key[index] = usage;
       const actual = await api.call("action", "apply", next);
       config = structuredClone(actual);
+      otherRamDirty = true;
       draft.key[index] = actual.key[index];
       renderFunctionKeys();
       toast(

@@ -526,13 +526,15 @@ async function runSmoke(win, device, temp) {
   // An inline edit targets only its own zone.
   await select(0);
   await js(
-    "document.getElementById('zone-threshold-0').value='500';document.getElementById('zone-threshold-0').dispatchEvent(new Event('input'))",
+    "document.getElementById('zone-threshold-0').value='500';document.getElementById('zone-threshold-0').dispatchEvent(new Event('input'));document.getElementById('zone-threshold-0').dispatchEvent(new Event('blur'))",
   );
   await wait(700);
   let current = await device.action("read");
   assert.equal(current.threshold[0], M.thresholdRaw(500));
   assert.deepEqual(current.threshold.slice(1), original.threshold.slice(1));
-  assert.equal(decodeSnapshot(await device.request(2)).maintenance, false);
+  const snapAfterInline = decodeSnapshot(await device.request(2));
+  assert.equal(snapAfterInline.maintenance, false);
+  assert.equal(snapAfterInline.dirty, false);
   // Escape cancels the not-yet-applied editor value.
   await select(1);
   await js(
@@ -573,7 +575,7 @@ async function runSmoke(win, device, temp) {
     await wait(30);
     await select(2);
     await js(
-      "document.getElementById('zone-threshold-2').value='333';document.getElementById('zone-threshold-2').dispatchEvent(new Event('input'))",
+      "document.getElementById('zone-threshold-2').value='333';document.getElementById('zone-threshold-2').dispatchEvent(new Event('input'));document.getElementById('zone-threshold-2').dispatchEvent(new Event('blur'))",
     );
     await wait(1000);
     current = await action("read");

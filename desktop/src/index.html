@@ -140,11 +140,11 @@
               <div>
                 <h2>触摸</h2>
                 <p data-cap="!touch-prime">
-                  单选区块，直接修改灵敏度（1～999）。回车或稍停生效；批量修改在“参数与映射”。
+                  单选区块，直接修改灵敏度（1～999）。回车或取消焦点后自动保存生效；批量修改在“参数与映射”。
                 </p>
                 <p data-cap="touch-prime">
                   单选区块，直接修改 PRIME 阈值（0～255，作用于整形后
-                  Level）。死区与增益在“参数与映射”。
+                  Level）。回车或取消焦点后自动保存生效；死区与增益在“参数与映射”。
                 </p>
               </div>
               <div class="row selection-actions">
@@ -172,11 +172,11 @@
               class="preset-bar"
               data-cap="touch-prime"
               role="group"
-              aria-label="PRIME 全局难易档位"
+              aria-label="PRIME 全局灵敏度档位"
             >
-              <span class="preset-end">难</span>
+              <span class="preset-end">低敏</span>
               <div id="prime-presets" class="preset-steps"></div>
-              <span class="preset-end">易</span>
+              <span class="preset-end">高敏</span>
               <span id="prime-preset-status" class="preset-status"
                 >当前：—</span
               >
@@ -233,11 +233,11 @@
                     <dt>Baseline</dt>
                     <dd id="stats-baseline">—</dd>
                   </div>
-                  <div data-cap="touch-prime">
+                  <div class="wide" data-cap="touch-prime">
                     <dt>Shaped Level</dt>
                     <dd id="stats-level">—</dd>
                   </div>
-                  <div>
+                  <div class="wide">
                     <dt>触发</dt>
                     <dd id="stats-trigger">—</dd>
                   </div>
@@ -513,7 +513,11 @@
             PRIME 触摸板的虚拟串口按 Keys 的角色改号：1P → COM3，2P →
             COM4（与 Curva 相同的注册表逻辑）。
           </p>
-          <label data-cap="com-prime !rp2040" for="com-prime-role">
+          <label
+            class="com-prime-role-field"
+            data-cap="com-prime !rp2040"
+            for="com-prime-role"
+          >
             触摸板目标端口
             <select id="com-prime-role">
               <option value="1">1P · COM3</option>
@@ -841,7 +845,7 @@
           <div id="prime-advanced-warning" class="guard-panel" hidden>
             <p>
               这些参数直接影响 PRIME
-              触摸判定与固件，日常调难易请使用概览页的档位条。确认要展开吗？
+              触摸判定与固件，日常调灵敏度请使用概览页的档位条。确认要展开吗？
             </p>
             <div class="row">
               <button id="prime-advanced-cancel">取消</button
@@ -913,9 +917,9 @@
                 <span class="setting-tag device-setting-tag">BaseTune · AGC</span>
               </div>
               <div class="settings-grid prime-grid">
-                <label class="setting-check"
+                <label class="setting-check prime-baseline-check"
                   ><input id="prime-baseline" class="prime-edit" type="checkbox" /><span
-                    ><strong>基线动态追踪</strong><small>步进</small></span
+                    ><strong>基线动态追踪</strong><small>步进 1～255</small></span
                   ><input
                     id="prime-baseline-step"
                     class="prime-edit"

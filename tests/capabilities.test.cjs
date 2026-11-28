@@ -191,6 +191,23 @@ test("PWM / FET case-light controls are gone from every page", () => {
   assert.doesNotMatch(renderer, /\bpwm\b|fet_output/i);
 });
 
+test("style.css enforces CJK font fallback on every non-CJK font rule and prevents zone-cell select overflow", () => {
+  const css = fs.readFileSync(path.join(src, "style.css"), "utf8");
+  for (const block of css.replace(/\/\*[\s\S]*?\*\//g, "").split("}")) {
+    if (block.includes("@font-face")) continue;
+    for (const decl of block.match(/(?:font-family|font)\s*:[^;]+/g) || []) {
+      if (/(DM Mono|ZCOOL KuaiLe|Fredoka)/.test(decl)) {
+        assert.match(decl, /Noto Sans SC/, `missing Noto Sans SC fallback in: ${decl.trim()}`);
+        assert.match(decl, /Microsoft YaHei/, `missing Microsoft YaHei fallback in: ${decl.trim()}`);
+        assert.doesNotMatch(decl, /monospace\s*$/, `trailing monospace fallback in: ${decl.trim()}`);
+      }
+    }
+  }
+  assert.match(css, /\.zone-cell\s*>\s*select\s*\{[\s\S]*?min-width:\s*0/);
+  assert.match(html, /<span class="preset-end">低敏<\/span>/);
+  assert.match(html, /<span class="preset-end">高敏<\/span>/);
+});
+
 test("config file formats are offered per backend only", () => {
   const select = byId("config-format");
   const options = select.children.filter((c) => c.tag === "option");

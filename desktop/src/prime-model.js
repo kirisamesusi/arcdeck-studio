@@ -234,7 +234,7 @@
   }
   function presetThresholds(level, base = FACTORY.thresholds) {
     const factor = PRESET_FACTORS[level];
-    if (factor === undefined) throw Error("难易档位应为 -5～+5");
+    if (factor === undefined) throw Error("灵敏度档位应为 -5～+5");
     if (!Array.isArray(base) || base.length !== ZONES)
       throw Error("预设基准应为 34 路阈值");
     return base.map((v) => clamp(pyRound(v * (1.0 + factor)), 1, LEVEL_MAX));
