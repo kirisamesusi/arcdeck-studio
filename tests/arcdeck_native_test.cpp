@@ -180,6 +180,94 @@ int main() {
     assert(parse_config(text, config, "curva").get("config").dump() == config.dump());
     assert(rejected([&] { parse_config(text, config, "prime-keys-only"); }));
   }
+
+  assert(!unsupported_nfc_status().get("supported").boolean());
+  assert(unsupported_nfc_status().get("card").null());
+  {
+    Bytes nfc(36);
+    nfc[0] = 2; nfc[1] = 0; nfc[2] = 0; nfc[3] = 1;
+    nfc[4] = 7; nfc[5] = 0;
+    nfc[6] = 3; nfc[7] = 1; nfc[8] = 19;
+    const std::string_view tunion_id = "3105000012345678901";
+    std::copy(tunion_id.begin(), tunion_id.end(), nfc.begin() + 9);
+    nfc[29] = 1;
+    write_le(nfc, 30, uint32_t(-250), 4);
+    nfc[34] = 1;
+    nfc[35] = 1;
+    const auto status = decode_nfc_status(nfc);
+    assert(status.get("supported").boolean());
+    assert(status.get("module").string() == "ready");
+    assert(status.get("studioScan").boolean());
+    assert(status.get("eventSeq").integer() == 7);
+    assert(status.get("cardPresent").boolean());
+    assert(!status.get("gameActive").boolean());
+    assert(status.get("card").get("type").string() == "tunion");
+    assert(status.get("card").get("id").string() == tunion_id);
+    assert(status.get("card").get("balance").number() == -250);
+    assert(status.get("card").get("currency").string() == "CNY");
+
+    // BCD (idFormat = 2): a 2-byte Aime access code violates contract §2.3.
+    Bytes short_bcd(36);
+    short_bcd[0] = 2; short_bcd[6] = 2; short_bcd[7] = 2; short_bcd[8] = 2;
+    short_bcd[9] = 0x12; short_bcd[10] = 0x34;
+    assert(rejected([&] { decode_nfc_status(short_bcd); }));
+
+    // Valid 10-byte BCD access code -> 20 decimal digits.
+    Bytes bcd(36);
+    bcd[0] = 2; bcd[6] = 2; bcd[7] = 2; bcd[8] = 10;
+    const uint8_t digits[10] = {0x01, 0x23, 0x45, 0x67, 0x89, 0x01, 0x23, 0x45, 0x67, 0x89};
+    std::copy(std::begin(digits), std::end(digits), bcd.begin() + 9);
+    const auto bcd_status = decode_nfc_status(bcd);
+    assert(bcd_status.get("card").get("type").string() == "aime_mifare");
+    assert(bcd_status.get("card").get("id").string() == "01234567890123456789");
+    bcd[9] = 0x1a;
+    assert(rejected([&] { decode_nfc_status(bcd); }));
+
+    // Cross-field violations: Suica with 1-byte ASCII id and CNY; T-Union with JPY;
+    // AIC carrying a balance; unknown with an ASCII id.
+    Bytes suica_bad(36);
+    suica_bad[0] = 2; suica_bad[6] = 4; suica_bad[7] = 1; suica_bad[8] = 1; suica_bad[9] = 'X';
+    suica_bad[29] = 1; suica_bad[34] = 1;
+    assert(rejected([&] { decode_nfc_status(suica_bad); }));
+    Bytes tunion_jpy = nfc;
+    tunion_jpy[34] = 2;
+    assert(rejected([&] { decode_nfc_status(tunion_jpy); }));
+    Bytes aic(36);
+    aic[0] = 2; aic[6] = 1; aic[7] = 0; aic[8] = 8;
+    for (int i = 0; i < 8; ++i) aic[9 + i] = uint8_t(0x10 + i);
+    assert(decode_nfc_status(aic).get("card").get("id").string() == "1011121314151617");
+    aic[29] = 1; aic[34] = 2;
+    assert(rejected([&] { decode_nfc_status(aic); }));
+    Bytes unknown_ascii(36);
+    unknown_ascii[0] = 2; unknown_ascii[6] = 5; unknown_ascii[7] = 1; unknown_ascii[8] = 2;
+    unknown_ascii[9] = 'A'; unknown_ascii[10] = 'B';
+    assert(rejected([&] { decode_nfc_status(unknown_ascii); }));
+
+    Bytes bad_len(36);
+    bad_len[6] = 1; bad_len[8] = 21;
+    assert(rejected([&] { decode_nfc_status(bad_len); }));
+  }
+  {
+    assert((encode_nfc_control("probe", {}) == Bytes{0, 0}));
+    assert((encode_nfc_control("mode", Json("passthrough")) == Bytes{1, 1}));
+    assert((encode_nfc_control("pollPref", Json("felica")) == Bytes{2, 1}));
+    assert((encode_nfc_control("studioScan", Json(true)) == Bytes{3, 1}));
+    assert(rejected([&] { encode_nfc_control("mode", Json("bad")); }));
+    const Json light_req = Object{{"color", "#7CE3C6"}, {"brightness", 65}, {"flashOnTap", true},
+                                  {"idleMode", "breathe"}, {"sleepMinutes", 5}};
+    auto light_payload = encode_nfc_light(light_req);
+    assert((light_payload == Bytes{1, 1, 2, 65, 5, 0x7c, 0xe3, 0xc6}));
+    light_payload.push_back(2);
+    light_payload.push_back(1);
+    const auto light_dto = decode_nfc_light(light_payload);
+    assert(light_dto.get("color").string() == "#7ce3c6");
+    assert(light_dto.get("state").string() == "idle");
+    assert(light_dto.get("dirty").boolean() && !light_dto.get("saved").boolean());
+    assert(rejected([&] {
+      encode_nfc_light(Object{{"color", "#7ce3c6"}, {"brightness", 65}, {"flashOnTap", true},
+                              {"idleMode", "breathe"}, {"sleepMinutes", 7}});
+    }));
+  }
   std::puts("PASS: native JSON and configuration, UF2 identity and protected sectors, BOOTSEL cross-flash gate, "
             "PRIME whitelist and 0x5B");
 }

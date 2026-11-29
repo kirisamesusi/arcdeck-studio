@@ -217,8 +217,17 @@ handle("com-current", async () => {
   if (!device.transport || device.sim || !device.info) return null;
   const info = { ...device.info },
     port = device.transport.path;
-  const current = currentPorts(await comBackend().inventory(), info, port);
-  return { current, serial: info.serial, role: info.bootRole };
+  const nfcStatus = await device
+    .action("nfc-status")
+    .catch(() => ({ supported: false }));
+  const fwNfcReady = Boolean(
+    nfcStatus?.supported && nfcStatus.module === "ready",
+  );
+  const current = currentPorts(await comBackend().inventory(), info, port, {
+    fwNfcReady,
+  });
+  const nfcReady = Boolean(fwNfcReady && current.nfc);
+  return { current, serial: info.serial, role: info.bootRole, nfcReady };
 });
 handle("com-preview", async () => {
   if (process.argv.includes("--smoke-test"))

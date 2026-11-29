@@ -63,6 +63,7 @@ const FRONTEND = [
   "mock-host.js",
   /* DEV_PREVIEW_END */
 ];
+const CARDS = ["suica.jpg", "aic.jpg", "aime.jpg", "tunion.jpg"];
 const LEGACY_NAME = /(^|[\\/])(curva|CurvaComHelper|CurvaStudio)/i;
 const LEGACY_TEXT =
   /CurvaComHelper|CurvaStudio|curva-rp2040-zero|curva-studio|window\.curva\b|Curva(Topology|UI|Color)\b|CURVA\.UF2/;
@@ -94,6 +95,10 @@ function assets() {
     [path.join(root, "desktop", "native", "bin", "ArcDeckDiscover.exe"), "ArcDeckDiscover.exe"],
     [path.join(root, "desktop", "native", "bin", "ArcDeckPortHelper.exe"), "ArcDeckPortHelper.exe"],
     ...FRONTEND.map((name) => [path.join(root, "desktop", "src", name), path.join("app", name)]),
+    ...CARDS.map((name) => [
+      path.join(root, "desktop", "src", "cards", name),
+      path.join("app", "cards", name),
+    ]),
     ...Object.keys(CUTE_FONTS).map((name) => [
       path.join(fontSrc, name),
       path.join("app", "fonts", name),

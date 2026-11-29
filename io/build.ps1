@@ -56,8 +56,16 @@ if ($LASTEXITCODE) { throw 'ArcDeck Port Helper self-test failed' }
 $web = Join-Path $Output 'app'
 $front = Join-Path $root 'desktop\src'
 New-Item -ItemType Directory -Force -Path $web | Out-Null
+# mock-host.js is copied too: the DEV_PREVIEW header buttons load it on demand
+# (same temporary asset list as scripts/package-release.mjs).
 Get-ChildItem -LiteralPath $front -File | Where-Object {
-    $_.Extension -in '.html', '.css', '.js' -and $_.Name -ne 'mock-host.js'
+    $_.Extension -in '.html', '.css', '.js'
 } | Copy-Item -Destination $web -Force
+if (Test-Path -LiteralPath (Join-Path $front 'icon.png')) {
+    Copy-Item -LiteralPath (Join-Path $front 'icon.png') -Destination $web -Force
+}
 Copy-Item -LiteralPath (Join-Path $front 'fonts') -Destination $web -Recurse -Force
+if (Test-Path -LiteralPath (Join-Path $front 'cards')) {
+    Copy-Item -LiteralPath (Join-Path $front 'cards') -Destination $web -Recurse -Force
+}
 Copy-Item -LiteralPath $helper, (Join-Path $sdk 'x64\WebView2Loader.dll') -Destination $Output -Force

@@ -41,16 +41,18 @@ uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance) {
                                             : instance == 2 ? io_command_hid : NULL;
 }
 #define TOTAL_LEN                                                              \
-  (TUD_CONFIG_DESC_LEN + 3 * TUD_CDC_DESC_LEN + 2 * TUD_HID_DESC_LEN + TUD_HID_INOUT_DESC_LEN)
+  (TUD_CONFIG_DESC_LEN + 4 * TUD_CDC_DESC_LEN + 2 * TUD_HID_DESC_LEN + TUD_HID_INOUT_DESC_LEN)
 static const uint8_t desc[] = {
-    TUD_CONFIG_DESCRIPTOR(1, 9, 0, TOTAL_LEN, 0, 100),
+    TUD_CONFIG_DESCRIPTOR(1, 11, 0, TOTAL_LEN, 0, 100),
     TUD_CDC_DESCRIPTOR(0, 4, 0x81, 8, 0x02, 0x82, 64),
     TUD_CDC_DESCRIPTOR(2, 5, 0x83, 8, 0x04, 0x84, 64),
     TUD_CDC_DESCRIPTOR(4, 6, 0x85, 8, 0x06, 0x86, 64),
     TUD_HID_DESCRIPTOR(6, 7, HID_ITF_PROTOCOL_NONE, sizeof(hid), 0x87, 16, 1),
     TUD_HID_DESCRIPTOR(7, 8, HID_ITF_PROTOCOL_NONE, sizeof(io_input_hid), 0x88, 24, 1),
     TUD_HID_INOUT_DESCRIPTOR(8, 9, HID_ITF_PROTOCOL_NONE, sizeof(io_command_hid),
-                             0x09, 0x89, 64, 1)};
+                             0x09, 0x89, 64, 1),
+    TUD_CDC_DESCRIPTOR(9, 10, 0x8A, 8, 0x0B, 0x8B, 64)};
+_Static_assert(sizeof desc == TOTAL_LEN, "USB configuration length");
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
   (void)index;
   return desc;
@@ -62,7 +64,7 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
   const char *strings[] = {
       "",           "Curva DIY",        arcdeck_fw_product, "",
       "Curva Game", "Curva Management", "Curva Lighting",    "Curva Keys",
-      "Curva Mai Input", "Curva Mai Command"};
+      "Curva Mai Input", "Curva Mai Command", "Curva NFC"};
   if (index == 0) {
     out[0] = (TUSB_DESC_STRING << 8) | 4;
     out[1] = 0x0409;

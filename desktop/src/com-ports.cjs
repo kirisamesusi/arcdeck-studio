@@ -86,22 +86,29 @@ async function prepareDevice({ device, backend, emit = () => {} }) {
   const { decodeSnapshot } = require("./protocol.cjs");
   if (decodeSnapshot(status).game) throw Error("请先关闭游戏，再适配 COM 口");
   emit({ stage: "checking", message: "正在检查 Windows 端口与占用记录…" });
+  const inventory = await backend.inventory();
+  const nfcStatus = await device
+    .action("nfc-status")
+    .catch(() => ({ supported: false }));
+  const fwNfcReady = Boolean(
+    nfcStatus?.supported && nfcStatus.module === "ready",
+  );
+  const current = currentPorts(inventory, identity, device.transport.path, {
+    fwNfcReady,
+  });
+  const includeNfc = Boolean(fwNfcReady && current.nfc);
   const request = {
     schema: 1,
     role: config.role,
     serial: identity.serial,
     managementPort: device.transport.path,
-    inventory: await backend.inventory(),
+    includeNfc,
+    inventory,
   };
   const plan = await backend.plan(request);
-  const current = currentPorts(
-    request.inventory,
-    identity,
-    request.managementPort,
-  );
-  return { request, plan, identity, current };
+  return { request, plan, identity, current, nfcReady: includeNfc };
 }
-function currentPorts(inventory, identity, managementPort) {
+function currentPorts(inventory, identity, managementPort, options = {}) {
   const parent =
     `USB\\VID_AFF1&PID_${identity.bootRole === 1 ? "52A5" : "52A6"}\\${identity.serial}`.toUpperCase();
   const siblings = inventory.ports.filter(
@@ -116,11 +123,17 @@ function currentPorts(inventory, identity, managementPort) {
     const found = siblings.filter((p) =>
       p.id.toUpperCase().includes("&MI_" + mi + "\\"),
     );
-    if (found.length !== 1) throw Error("未完整识别当前设备的三个接口");
+    if (found.length !== 1) throw Error("未完整识别当前设备的接口");
+    if (found[0].disabled) throw Error("COM 设备接口已禁用");
     result[kind] = found[0].port;
   }
   if (result.management !== managementPort)
     throw Error("当前管理接口身份不一致");
+  const mi09 = siblings.filter((p) => p.id.toUpperCase().includes("&MI_09\\"));
+  const nfcPort =
+    mi09.length === 1 && !mi09[0].disabled ? mi09[0].port : null;
+  const fwNfcReady = Boolean(options.fwNfcReady ?? options.nfcReady);
+  result.nfc = fwNfcReady && nfcPort ? nfcPort : null;
   return result;
 }
 async function adaptDevice({
@@ -142,8 +155,56 @@ async function adaptDevice({
       throw Error("确认期间连接的设备已变化，请重新应用");
     if ((await device.action("read")).role !== request.role)
       throw Error("确认期间角色参数已变化，请重新应用");
+    if (request.includeNfc) {
+      const nfcStatus = await device
+        .action("nfc-status")
+        .catch(() => ({ supported: false }));
+      if (!nfcStatus?.supported || nfcStatus.module !== "ready")
+        throw Error("确认期间读卡器状态已变化，请重新应用");
+    }
     if (require("./protocol.cjs").decodeSnapshot(await device.request(2)).game)
       throw Error("游戏已经启动，请关闭游戏后重新应用");
+  }
+  if (prepared && !plan.needsAdmin && typeof backend?.plan === "function") {
+    const liveInventory =
+      typeof backend.inventory === "function"
+        ? await backend.inventory()
+        : request.inventory;
+    const livePlan = await backend.plan({
+      ...request,
+      inventory: liveInventory,
+    });
+    if (
+      livePlan.needsAdmin ||
+      livePlan.touch !== plan.touch ||
+      livePlan.lighting !== plan.lighting ||
+      livePlan.management !== plan.management ||
+      (livePlan.nfc || null) !== (plan.nfc || null)
+    )
+      throw Error("确认期间端口状态已变化，请重新应用");
+    if (Array.isArray(liveInventory?.ports)) {
+      const livePorts = new Set(
+        liveInventory.ports
+          .filter((p) => p.present && !p.disabled)
+          .map((p) => p.port),
+      );
+      // Same rule as studio_backend.cpp: a registered port is only usable by
+      // the game if QueryDosDevice also reports its active DOS name.
+      if (!Array.isArray(liveInventory.live))
+        throw Error("确认期间端口状态已变化，请重新应用");
+      const liveNames = new Set(liveInventory.live.map(Number));
+      for (const p of [
+        livePlan.touch,
+        livePlan.lighting,
+        livePlan.management,
+        livePlan.nfc,
+      ]) {
+        if (!p) continue;
+        const m = /^COM([1-9][0-9]{0,3})$/.exec(p);
+        if (!livePorts.has(p) || !m || !liveNames.has(Number(m[1])))
+          throw Error("确认期间目标端口已离线，请重新应用");
+      }
+    }
   }
   emit({
     stage: "planned",

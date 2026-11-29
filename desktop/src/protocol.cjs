@@ -142,6 +142,7 @@ function decodeSnapshot(b) {
     ),
   };
 }
+const nfcWire = require("./nfc-wire.cjs");
 module.exports = {
   Parser,
   encode,
@@ -151,4 +152,5 @@ module.exports = {
   encodeConfig,
   decodeConfig,
   decodeSnapshot,
+  ...nfcWire,
 };

@@ -26,6 +26,7 @@
       "uf2-curva",
       "config-curva",
       "rp2040",
+      "nfc",
     ]),
     "prime-combo": Object.freeze([
       "touch",
@@ -39,6 +40,7 @@
       "uf2-prime-keys",
       "config-prime",
       "rp2040",
+      "nfc",
     ]),
     "prime-keys-only": Object.freeze([
       "keys",
@@ -49,6 +51,7 @@
       "uf2-prime-keys",
       "config-keys",
       "rp2040",
+      "nfc",
     ]),
     "prime-touch-only": Object.freeze([
       "touch",
@@ -94,10 +97,16 @@
     if (keys) return touch ? "prime-combo" : "prime-keys-only";
     return "curva";
   }
+  // `env.nfcComReady` (NFC_READER_CONTRACT.md §4.3): true only when
+  // `com-current` reports `nfcReady === true` with a string `current.nfc`,
+  // i.e. the firmware module is ready and Windows enumerates a live MI_09.
+  // It adds the 4th COM slot ("com-nfc"); the reader tab itself never
+  // depends on it. Only RP2040 backends ("nfc") can own an MI_09 port.
   function capabilities(backend, env = {}) {
     const caps = new Set(MATRIX[backend] || MATRIX.none);
     if (env.desktop) caps.add("desktop");
     else caps.add("web");
+    if (env.nfcComReady === true && caps.has("nfc")) caps.add("com-nfc");
     return caps;
   }
   function visible(spec, caps) {

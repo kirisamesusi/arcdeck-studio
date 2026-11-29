@@ -1,10 +1,10 @@
 {
-    "target":  "arcdeck-curva-zero-v1",
-    "target_kind":  1,
-    "cap_flags":  15,
-    "family":  "0xe48bff56",
-    "flashSize":  2097152,
-    "schema":  1,
-    "version":  "0.2.0",
-    "sha256":  "049a469e97c6240fc9428b6eea6fa85d6536aee754292544364d39341f0b36c9"
+  "target": "arcdeck-curva-zero-v1",
+  "target_kind": 1,
+  "cap_flags": 15,
+  "family": "0xe48bff56",
+  "flashSize": 2097152,
+  "schema": 1,
+  "version": "0.2.0",
+  "sha256": "f7c15afd099d72026f2e56fa65958fad71cf881e9e2c01b54b37f2b1fe34c27e"
 }

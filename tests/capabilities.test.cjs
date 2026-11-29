@@ -236,7 +236,7 @@ test("top navigation splits settings into basic and advanced and absorbs diagnos
   const pages = nav.children
     .filter((c) => c.tag === "button")
     .map((b) => b.attrs["data-page"]);
-  assert.deepEqual(pages, ["overview", "config", "settings", "advanced", "update"]);
+  assert.deepEqual(pages, ["overview", "config", "settings", "reader", "advanced", "update"]);
   assert.equal(all.find((n) => n.attrs.id === "open-diagnostics"), undefined);
   assert.equal(all.find((n) => n.attrs.id === "page-wave"), undefined);
   const inside = (id, pageId) => {

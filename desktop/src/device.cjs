@@ -11,6 +11,14 @@ const {
 const { Simulator } = require("./simulator.cjs");
 const { psocOnline } = require("./discovery.cjs");
 const { encodeLighting, decodeLighting } = require("./lighting-wire.cjs");
+const {
+  unsupportedNfcStatus,
+  unsupportedNfcLight,
+  decodeNfcStatus,
+  encodeNfcControl,
+  encodeNfcLight,
+  decodeNfcLight,
+} = require("./nfc-wire.cjs");
 const { declaresPrimeKeys } = require("./capabilities.js");
 // Firmware identities accepted on the management CDC. alpha.4 builds report
 // the legacy product string for both variants; M1 builds report ArcDeck names.
@@ -403,6 +411,76 @@ class Device extends EventEmitter {
           }
         actual = await this.action("delay-read");
         return { ...actual, saved: saved && !actual.dirty };
+      }
+      case "nfc-status":
+      case "nfc-probe":
+      case "nfc-mode":
+      case "nfc-poll-pref":
+      case "nfc-scan": {
+        if (this.info?.nfc !== 1) return unsupportedNfcStatus();
+        try {
+          if (name !== "nfc-status") {
+            let payload;
+            if (name === "nfc-probe") payload = encodeNfcControl("probe", arg);
+            else if (name === "nfc-mode")
+              payload = encodeNfcControl("mode", arg?.mode);
+            else if (name === "nfc-poll-pref")
+              payload = encodeNfcControl("pollPref", arg?.pollPref);
+            else payload = encodeNfcControl("studioScan", arg?.enabled);
+            await this.request(22, payload);
+          }
+          return decodeNfcStatus(await this.request(21));
+        } catch (error) {
+          if (error.status === 1) return unsupportedNfcStatus();
+          throw error;
+        }
+      }
+      case "nfc-light-get":
+        if (this.info?.nfc !== 1) return unsupportedNfcLight();
+        try {
+          return decodeNfcLight(await this.request(23));
+        } catch (error) {
+          if (error.status === 1) return unsupportedNfcLight();
+          throw error;
+        }
+      case "nfc-light-apply": {
+        if (this.info?.nfc !== 1) return unsupportedNfcLight();
+        const payload = encodeNfcLight(arg);
+        try {
+          await this.request(24, payload);
+          const actual = decodeNfcLight(await this.request(23));
+          if (!encodeNfcLight(actual).equals(payload)) {
+            throw Error("读卡器灯光配置读回不一致");
+          }
+          return actual;
+        } catch (error) {
+          if (error.status === 1) return unsupportedNfcLight();
+          throw error;
+        }
+      }
+      case "nfc-light-save": {
+        if (this.info?.nfc !== 1) return unsupportedNfcLight();
+        let busy = false;
+        try {
+          await this.edit(async () => {
+            await this.request(25);
+          });
+        } catch (error) {
+          if (error.status === 1) return unsupportedNfcLight();
+          if (error.status === 3) busy = true;
+          else throw error;
+        }
+        try {
+          const actual = decodeNfcLight(await this.request(23));
+          if (busy) {
+            actual.saved = false;
+            actual.dirty = true;
+          }
+          return actual;
+        } catch (error) {
+          if (error.status === 1) return unsupportedNfcLight();
+          throw error;
+        }
       }
       case "bootsel":
         if (this.sim) throw Error("此连接不支持固件更新");

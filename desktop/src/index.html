@@ -43,6 +43,7 @@
         </button>
         <button data-page="config">参数与映射</button>
         <button data-page="settings">基础设置</button>
+        <button data-page="reader">读卡器</button>
         <button data-page="advanced">高级设置</button>
         <button data-page="update">固件与更新</button>
       </nav>
@@ -524,6 +525,9 @@
             <div data-cap="rp2040 idle">
               <span>管理</span><strong id="com-management">—</strong>
             </div>
+            <div class="com-nfc-slot" data-cap="com-nfc">
+              <span>读卡器</span><strong id="com-nfc">—</strong>
+            </div>
           </div>
           <p data-cap="serial-curva idle">
             1P：触摸 COM3、灯光 COM21；2P：触摸 COM4、灯光 COM22。管理接口使用
@@ -535,6 +539,10 @@
           </p>
           <p data-cap="com-prime no-keys">
             单独连接 PRIME 触摸板时仅调整触摸板虚拟串口：1P → COM3，2P → COM4。
+          </p>
+          <p data-cap="com-nfc">
+            已检测到读卡器：1P 读卡器 → COM1，2P 读卡器 → COM2。若 COM1／COM2
+            被电脑自带串口占用，会先把它移到 COM30 以上再改号。
           </p>
           <label
             class="com-prime-role-field"
@@ -820,6 +828,394 @@
         </article>
         <button id="save-preferences" class="primary">保存软件设置</button>
         <p class="hint">软件偏好保存在此电脑；设备参数使用“保存到设备”。</p>
+      </section>
+      <section id="page-reader" class="page" aria-labelledby="reader-title">
+        <div class="reader-header">
+          <div class="reader-header-title">
+            <h2 id="reader-title">读卡器</h2>
+            <span id="reader-module-pill" class="pill reader-pill" data-tone="off"
+              >未连接设备</span
+            >
+          </div>
+          <button id="reader-probe" type="button" disabled>
+            <svg
+              class="reader-btn-icon"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5" />
+            </svg>
+            重新检测模块
+          </button>
+        </div>
+        <article
+          id="reader-scan-card"
+          class="card reader-card reader-scan-card"
+          aria-labelledby="reader-scan-title"
+        >
+          <div class="card-heading reader-card-heading">
+            <div class="settings-title">
+              <span class="settings-icon reader-icon" aria-hidden="true"
+                ><svg viewBox="0 0 24 24">
+                  <rect x="3" y="6" width="14" height="12" rx="2.5" />
+                  <path
+                    d="M7 10h5M7 14h3M19.5 8.5a5 5 0 0 1 0 7M21.8 6.3a8 8 0 0 1 0 11.4"
+                  /></svg
+              ></span>
+              <div>
+                <h2 id="reader-scan-title">刷卡检测</h2>
+                <p>把卡片放到读卡区，即可查看卡片类型与卡号。</p>
+              </div>
+            </div>
+            <div class="reader-heading-tools">
+              <span class="select-shell reader-pref-shell"
+                ><select id="reader-poll-pref" aria-label="识别偏好" disabled>
+                  <option value="auto">自动识别</option>
+                  <option value="felica">优先 FeliCa</option>
+                  <option value="typea">优先 Type-A</option>
+                </select></span
+              >
+              <span id="reader-scan-pill" class="pill reader-pill" data-tone="off"
+                >未开始</span
+              >
+            </div>
+          </div>
+          <div class="reader-scan-layout">
+            <div
+              id="reader-stage"
+              class="reader-stage"
+              data-state="offline"
+              aria-describedby="reader-pad-hint"
+            >
+              <div class="reader-pad" aria-hidden="true">
+                <i class="reader-corner tl"></i><i class="reader-corner tr"></i
+                ><i class="reader-corner bl"></i><i class="reader-corner br"></i>
+                <div class="reader-pad-top">
+                  <span class="reader-pad-brand">ARCDECK</span>
+                  <span class="reader-pad-status"
+                    ><i class="reader-pad-dot"></i
+                    ><span id="reader-pad-badge">未连接</span></span
+                  >
+                </div>
+                <span class="reader-ripple r1"></span
+                ><span class="reader-ripple r2"></span>
+                <span class="reader-seal"
+                  ><svg viewBox="0 0 24 24">
+                    <path id="reader-seal-path" d="" /></svg
+                ></span>
+              </div>
+              <div class="reader-pad-text">
+                <strong id="reader-pad-title">未连接设备</strong>
+                <small id="reader-pad-hint">连接手台后即可使用读卡器。</small>
+              </div>
+              <img id="reader-face-img" class="reader-face" alt="" hidden />
+              <div
+                id="reader-face-generic"
+                class="reader-face reader-face-generic"
+                hidden
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="M8.5 8.5a5 5 0 0 1 0 7M11.8 6.2a8.2 8.2 0 0 1 0 11.6M15.1 4a11.4 11.4 0 0 1 0 16"
+                  />
+                </svg>
+                <span>感应卡</span>
+              </div>
+            </div>
+            <div class="reader-info">
+              <div class="reader-info-head">
+                <div>
+                  <h3 id="reader-card-title">等待刷卡</h3>
+                  <small id="reader-card-sub">识别到卡片后在这里显示详情</small>
+                </div>
+                <button
+                  id="reader-copy"
+                  type="button"
+                  class="primary"
+                  aria-disabled="true"
+                >
+                  <svg
+                    class="reader-btn-icon"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <rect x="8" y="8" width="12" height="12" rx="2.5" />
+                    <path d="M16 8V6.5A2.5 2.5 0 0 0 13.5 4h-7A2.5 2.5 0 0 0 4 6.5v7A2.5 2.5 0 0 0 6.5 16H8" />
+                  </svg>
+                  复制卡号
+                </button>
+              </div>
+              <dl class="reader-fields">
+                <div class="reader-field">
+                  <dt>卡片协议</dt>
+                  <dd id="reader-protocol">—</dd>
+                </div>
+                <div class="reader-field">
+                  <dt id="reader-id-label">卡号</dt>
+                  <dd id="reader-id" class="reader-id">—</dd>
+                </div>
+                <div id="reader-balance-field" class="reader-field balance" hidden>
+                  <dt>卡内余额</dt>
+                  <dd id="reader-balance">—</dd>
+                </div>
+              </dl>
+              <p id="reader-view-note" class="hint reader-view-note" hidden></p>
+            </div>
+          </div>
+          <div class="reader-recent">
+            <div class="reader-recent-head">
+              <h3>最近刷卡</h3>
+              <small>仅保存在本次打开期间，断开设备后清空</small>
+              <button id="reader-recent-clear" type="button" class="text-button" disabled>
+                清空
+              </button>
+            </div>
+            <div
+              id="reader-recent-list"
+              class="reader-recent-list"
+              role="list"
+              aria-label="最近刷卡"
+            ></div>
+            <p id="reader-recent-empty" class="hint reader-recent-empty">
+              还没有刷卡记录。
+            </p>
+          </div>
+          <!-- DEV_PREVIEW_START -->
+          <div
+            id="reader-sim-bar"
+            class="dev-preview-bar reader-sim-bar"
+            role="group"
+            aria-label="模拟刷卡（临时测试）"
+            hidden
+          >
+            <span class="dev-preview-label">模拟</span>
+            <button type="button" data-sim-card="aime_mifare">Aime</button>
+            <button type="button" data-sim-card="aic">AIC</button>
+            <button type="button" data-sim-card="tunion">交通联合</button>
+            <button type="button" data-sim-card="suica">Suica</button>
+            <button type="button" data-sim-card="unknown">其他卡</button>
+            <button type="button" data-sim-module="ready">模块在线</button>
+            <button type="button" data-sim-module="absent">模块拔出</button>
+          </div>
+          <!-- DEV_PREVIEW_END -->
+          <p id="reader-announce" class="visually-hidden" aria-live="polite"></p>
+        </article>
+        <div class="reader-lower">
+          <article
+            id="reader-mode-card"
+            class="card reader-card reader-mode-card"
+            aria-labelledby="reader-mode-title"
+          >
+            <div class="card-heading reader-card-heading">
+              <div class="settings-title">
+                <span class="settings-icon reader-mode-icon" aria-hidden="true"
+                  ><svg viewBox="0 0 24 24">
+                    <path d="M4 8h13l-3.5-3.5M20 16H7l3.5 3.5" /></svg
+                ></span>
+                <div>
+                  <h2 id="reader-mode-title">模式切换</h2>
+                  <p>重启手台后自动回到 Aime 模式。</p>
+                </div>
+              </div>
+              <span id="reader-com-pill" class="pill reader-com-pill" hidden
+                >COM1</span
+              >
+            </div>
+            <div
+              id="reader-mode-tabs"
+              class="reader-mode-tabs"
+              role="group"
+              aria-label="读卡器模式"
+            >
+              <button
+                type="button"
+                data-reader-mode="aime"
+                aria-pressed="false"
+                disabled
+              >
+                <strong>Aime 读卡器模式</strong>
+                <small>游戏刷卡与刷卡检测</small>
+              </button>
+              <button
+                type="button"
+                data-reader-mode="passthrough"
+                aria-pressed="false"
+                disabled
+              >
+                <strong>PN532 串口直通</strong>
+                <small>交给写卡工具直接使用</small>
+              </button>
+            </div>
+            <p id="reader-mode-note" class="hint" role="status">
+              连接手台后可切换模式。
+            </p>
+          </article>
+          <article
+            id="reader-light-card"
+            class="card settings-card reader-card reader-light-card"
+            aria-labelledby="reader-light-title"
+          >
+            <div class="card-heading reader-card-heading">
+              <div class="settings-title">
+                <span class="settings-icon light-icon" aria-hidden="true"
+                  ><svg viewBox="0 0 24 24">
+                    <path
+                      d="M9 18h6m-5 3h4M8 14a6 6 0 1 1 8 0c-1 .8-1 1.5-1 2H9c0-.5 0-1.2-1-2ZM12 1v1M3 5l1 1m16-1-1 1M1 11h2m18 0h2"
+                    /></svg
+                ></span>
+                <div>
+                  <h2 id="reader-light-title">读卡器灯光</h2>
+                  <p>读卡区灯光单独设置；未接读卡器模块时也可以调整。</p>
+                </div>
+              </div>
+              <span id="reader-light-pill" class="pill reader-light-pill"
+                >未连接</span
+              >
+            </div>
+            <div class="lighting-layout reader-light-layout">
+              <section
+                class="setting-panel light-common"
+                aria-labelledby="reader-light-common-title"
+              >
+                <h3 id="reader-light-common-title" class="setting-panel-title">
+                  <span class="setting-dot"></span>颜色与亮度
+                </h3>
+                <div class="setting-field">
+                  <label for="reader-open-color">读卡区颜色</label
+                  ><input
+                    id="reader-light-color"
+                    type="hidden"
+                    value="#7ce3c6"
+                  /><button
+                    id="reader-open-color"
+                    type="button"
+                    class="color-trigger"
+                    aria-label="选择读卡区颜色"
+                    disabled
+                  >
+                    <span id="reader-light-swatch" class="reader-swatch"></span
+                    ><span id="reader-light-color-text" class="reader-color-text"
+                      >#7CE3C6</span
+                    >
+                    <svg
+                      class="control-chevron"
+                      viewBox="0 0 16 16"
+                      aria-hidden="true"
+                    >
+                      <path d="m6 3 5 5-5 5" />
+                    </svg>
+                  </button>
+                </div>
+                <div class="setting-field brightness-field">
+                  <div class="field-label">
+                    <label for="reader-light-brightness">亮度</label
+                    ><output
+                      id="reader-brightness-value"
+                      class="reader-brightness-value"
+                      for="reader-light-brightness"
+                      >65%</output
+                    >
+                  </div>
+                  <input
+                    id="reader-light-brightness"
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value="65"
+                    disabled
+                  />
+                  <small class="hint">0% 熄灯 · 100% 最亮</small>
+                </div>
+                <label class="setting-check detection-check"
+                  ><input id="reader-flash-on-tap" type="checkbox" checked disabled /><span
+                    ><strong>刷卡反馈</strong
+                    ><small>识别到卡片时闪烁提示</small></span
+                  ></label
+                >
+              </section>
+              <section
+                class="setting-panel light-idle"
+                aria-labelledby="reader-light-idle-title"
+              >
+                <h3 id="reader-light-idle-title" class="setting-panel-title">
+                  <span class="setting-dot"></span>空闲策略
+                </h3>
+                <label class="setting-check idle-check"
+                  ><input id="reader-keep-on" type="checkbox" checked disabled /><span
+                    ><strong>没有控制信号时不休眠</strong
+                    ><small>空闲时播放下方选定的灯效</small></span
+                  ></label
+                >
+                <div
+                  id="reader-effect-tabs"
+                  class="effect-tabs"
+                  role="group"
+                  aria-label="读卡区待机灯效"
+                >
+                  <button
+                    type="button"
+                    data-reader-effect="solid"
+                    aria-pressed="false"
+                    disabled
+                  >
+                    <span
+                      class="effect-symbol solid-symbol"
+                      aria-hidden="true"
+                    ></span
+                    >单色
+                  </button>
+                  <button
+                    type="button"
+                    data-reader-effect="breathe"
+                    aria-pressed="true"
+                    disabled
+                  >
+                    <svg
+                      class="effect-symbol"
+                      viewBox="0 0 20 20"
+                      aria-hidden="true"
+                    >
+                      <path d="M2 11c4-11 5-11 8 0s4 8 8-2" /></svg
+                    >呼吸
+                  </button>
+                  <button
+                    type="button"
+                    data-reader-effect="gradient"
+                    aria-pressed="false"
+                    disabled
+                  >
+                    <span
+                      class="effect-symbol gradient-symbol"
+                      aria-hidden="true"
+                    ></span
+                    >渐变
+                  </button>
+                </div>
+                <div id="reader-sleep-setting" class="setting-field sleep-field">
+                  <label for="reader-sleep-minutes">无信号后休眠</label
+                  ><span class="select-shell"
+                    ><select id="reader-sleep-minutes" disabled>
+                      <option value="1">1 分钟</option>
+                      <option value="3">3 分钟</option>
+                      <option value="5" selected>5 分钟</option>
+                      <option value="10">10 分钟</option>
+                      <option value="30">30 分钟</option>
+                    </select></span
+                  >
+                </div>
+              </section>
+            </div>
+            <div class="row reader-light-actions">
+              <button id="reader-light-save" type="button" class="primary" disabled>
+                保存灯光设置
+              </button>
+              <p id="reader-light-note" class="hint" role="status">
+                连接手台后读取读卡器灯光。
+              </p>
+            </div>
+          </article>
+        </div>
       </section>
       <section id="page-advanced" class="page">
         <div

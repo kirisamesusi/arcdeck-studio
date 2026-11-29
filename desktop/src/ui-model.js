@@ -539,7 +539,99 @@
       throw Error("设置内容无效");
     return p;
   }
+  // ---- Card reader (NFC_READER_CONTRACT.md §4) ----
+  const NFC_RECENT_LIMIT = 5,
+    NFC_IDLE_MODES = Object.freeze(["sleep", "solid", "breathe", "gradient"]),
+    NFC_SLEEP_MINUTES = Object.freeze([1, 3, 5, 10, 30]);
+  const nfcLightDefaults = () => ({
+    color: "#7ce3c6",
+    brightness: 65,
+    flashOnTap: true,
+    idleMode: "breathe",
+    sleepMinutes: 5,
+  });
+  // Masks the middle of a card number for the "最近刷卡" chips: first 4 +
+  // "••••" + last 4. Shorter IDs show fewer edge characters so that at least
+  // one original character is always hidden (ABCD -> A••D, 12345678 -> 12••••78).
+  function maskCardId(id) {
+    const s = String(id ?? "");
+    if (!s) return "";
+    const n = s.length;
+    if (n <= 2) return "••••";
+    if (n <= 4) return s[0] + "••" + s[n - 1];
+    if (n <= 8) return s.slice(0, 2) + "••••" + s.slice(-2);
+    return s.slice(0, 4) + "••••" + s.slice(-4);
+  }
+  function groupThousands(digits) {
+    return digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  }
+  // Integer minor units only (CNY = 分, JPY = 円); never goes through floats.
+  // Returns null when there is no displayable balance.
+  function formatCardBalance(balance, currency) {
+    if (!Number.isInteger(balance)) return null;
+    const sign = balance < 0 ? "-" : "",
+      abs = Math.abs(balance);
+    if (currency === "CNY")
+      return (
+        "¥ " +
+        sign +
+        groupThousands(String(Math.trunc(abs / 100))) +
+        "." +
+        String(abs % 100).padStart(2, "0")
+      );
+    if (currency === "JPY") return "¥ " + sign + groupThousands(String(abs));
+    return null;
+  }
+  // Recent taps live in page memory only (never persisted). Newest first, at
+  // most 5; the same type + id moves to the top with its latest balance/time.
+  function pushRecentCard(list, card, at = Date.now(), limit = NFC_RECENT_LIMIT) {
+    if (!card || typeof card.type !== "string" || typeof card.id !== "string")
+      return Array.isArray(list) ? [...list] : [];
+    const entry = {
+      type: card.type,
+      id: card.id,
+      hasBalance: card.hasBalance === true,
+      balance: card.hasBalance === true ? card.balance : null,
+      currency: card.hasBalance === true ? card.currency : null,
+      at,
+    };
+    return [
+      entry,
+      ...(Array.isArray(list) ? list : []).filter(
+        (c) => !(c.type === entry.type && c.id === entry.id),
+      ),
+    ].slice(0, limit);
+  }
+  // Builds the NfcLightRequest for `nfc-light-apply` (contract §4.2).
+  function validateNfcLight(req) {
+    const r = { ...nfcLightDefaults(), ...(req || {}) };
+    if (
+      !/^#[0-9a-fA-F]{6}$/.test(r.color) ||
+      !Number.isInteger(r.brightness) ||
+      r.brightness < 0 ||
+      r.brightness > 100 ||
+      typeof r.flashOnTap !== "boolean" ||
+      !NFC_IDLE_MODES.includes(r.idleMode) ||
+      !NFC_SLEEP_MINUTES.includes(r.sleepMinutes)
+    )
+      throw Error("读卡器灯光设置无效");
+    return {
+      color: r.color.toLowerCase(),
+      brightness: r.brightness,
+      flashOnTap: r.flashOnTap,
+      idleMode: r.idleMode,
+      sleepMinutes: r.sleepMinutes,
+    };
+  }
   const api = {
+    NFC_RECENT_LIMIT,
+    NFC_IDLE_MODES,
+    NFC_SLEEP_MINUTES,
+    nfcLightDefaults,
+    maskCardId,
+    formatCardBalance,
+    pushRecentCard,
+    validateNfcLight,
     CURVA_CAL_IDLE_SECONDS,
     CURVA_CAL_PRESS_WINDOW_MS,
     CURVA_CAL_PRESS_SETTLE_MS,

@@ -6,6 +6,15 @@ const {
   encodeConfig,
   decodeConfig,
 } = require("./protocol.cjs");
+const {
+  NFC_POLL_PREFS,
+  NFC_LIGHT_STATES,
+  NFC_SLEEP_MINUTES,
+  defaultNfcLightConfig,
+  encodeNfcStatus,
+  encodeNfcLight,
+  decodeNfcLight,
+} = require("./nfc-wire.cjs");
 class Simulator {
   constructor(receive) {
     this.receive = receive;
@@ -15,6 +24,20 @@ class Simulator {
     this.live = false;
     this.dirty = false;
     this.saved = defaults();
+    this.nfc = {
+      module: "ready",
+      mode: "aime",
+      pollPref: "auto",
+      studioScan: false,
+      eventSeq: 0,
+      cardPresent: false,
+      gameActive: false,
+      card: null,
+    };
+    this.nfcLight = defaultNfcLightConfig();
+    this.nfcLightDirty = false;
+    this.nfcLightState = "idle";
+    this.savedNfcLight = structuredClone(this.nfcLight);
     this.parser = new Parser((p) => this.command(p));
     this.timer = setInterval(() => {
       if (this.live) receive(encode(0x40, 0, this.snapshot()));
@@ -75,6 +98,7 @@ class Simulator {
               touchModel: 161,
               ioHid: 1,
               psocLink: 1,
+              ...(this.legacyNfc ? {} : { nfc: 1 }),
             }),
           );
           break;
@@ -187,6 +211,91 @@ class Simulator {
               buttonDelayMs: this.delayButtonMs || 0,
               touchDelayMs: this.delayTouchMs || 0,
             };
+          }
+          break;
+        case 21:
+          if (this.legacyNfc) status = 1;
+          else if (data.length) status = 2;
+          else result = encodeNfcStatus(this.nfc);
+          break;
+        case 22:
+          if (this.legacyNfc) status = 1;
+          else if (data.length !== 2) status = 2;
+          else {
+            const op = data[0],
+              arg = data[1];
+            if (op === 0) {
+              if (arg !== 0) status = 2;
+              else this.nfc.mode = "aime";
+            } else if (op === 1) {
+              if (arg > 1) status = 2;
+              else if (arg === 1 && this.nfc.module === "absent") status = 4;
+              else {
+                this.nfc.mode = arg === 1 ? "passthrough" : "aime";
+                if (arg === 1) this.nfc.studioScan = false;
+              }
+            } else if (op === 2) {
+              if (arg > 2) status = 2;
+              else this.nfc.pollPref = NFC_POLL_PREFS[arg];
+            } else if (op === 3) {
+              if (arg > 1) status = 2;
+              else if (
+                arg === 1 &&
+                (this.nfc.module !== "ready" || this.nfc.mode === "passthrough")
+              )
+                status = 4;
+              else if (arg === 1 && this.nfc.gameActive) status = 3;
+              else this.nfc.studioScan = arg === 1;
+            } else status = 2;
+          }
+          break;
+        case 23:
+          if (this.legacyNfc) status = 1;
+          else if (data.length) status = 2;
+          else
+            result = Buffer.concat([
+              encodeNfcLight(this.nfcLight),
+              Buffer.from([
+                NFC_LIGHT_STATES.indexOf(this.nfcLightState),
+                +!!this.nfcLightDirty,
+              ]),
+            ]);
+          break;
+        case 24:
+          if (this.legacyNfc) status = 1;
+          else if (
+            data.length !== 8 ||
+            data[0] !== 1 ||
+            data[1] > 1 ||
+            data[2] > 3 ||
+            data[3] > 100 ||
+            !NFC_SLEEP_MINUTES.includes(data[4])
+          )
+            status = 2;
+          else {
+            const prev = encodeNfcLight(this.nfcLight);
+            if (!prev.equals(data)) {
+              const decoded = decodeNfcLight(
+                Buffer.concat([data, Buffer.from([0, 1])]),
+              );
+              this.nfcLight = {
+                color: decoded.color,
+                brightness: decoded.brightness,
+                flashOnTap: decoded.flashOnTap,
+                idleMode: decoded.idleMode,
+                sleepMinutes: decoded.sleepMinutes,
+              };
+              this.nfcLightDirty = true;
+            }
+          }
+          break;
+        case 25:
+          if (this.legacyNfc) status = 1;
+          else if (!this.maintenance) status = 3;
+          else if (data.length) status = 2;
+          else {
+            this.nfcLightDirty = false;
+            this.savedNfcLight = structuredClone(this.nfcLight);
           }
           break;
         default:

@@ -98,6 +98,59 @@
       tapUntil = 0,
       liveTimer = null,
       streamTimer = null;
+    const NFC_MODULES = ["absent", "probing", "ready", "error"],
+      NFC_MODES = ["aime", "passthrough"],
+      NFC_POLL_PREFS = ["auto", "felica", "typea"],
+      NFC_CARD_TYPES = ["aic", "aime_mifare", "tunion", "suica", "unknown"],
+      NFC_IDLE_MODES = ["sleep", "solid", "breathe", "gradient"],
+      NFC_SLEEP_MINUTES = [1, 3, 5, 10, 30];
+    // Reader state, reader lighting and simulated COM numbers belong to one
+    // physical board: keep them per serial so switching 1P → 2P never leaks
+    // the previous board's card, presence flag or port assignment.
+    const nfcBoards = new Map();
+    const deviceKey = () =>
+      board()?.serial ||
+      (current ? String(current) : boards[0]?.serial || "MOCKPRIME");
+    function nfcDevice() {
+      const key = deviceKey();
+      if (!nfcBoards.has(key))
+        nfcBoards.set(key, {
+          status: {
+            supported: true,
+            module: "ready",
+            mode: "aime",
+            pollPref: "auto",
+            studioScan: false,
+            eventSeq: 0,
+            cardPresent: false,
+            gameActive: false,
+            card: null,
+          },
+          light: {
+            supported: true,
+            color: "#7ce3c6",
+            brightness: 65,
+            flashOnTap: true,
+            idleMode: "breathe",
+            sleepMinutes: 5,
+            state: "idle",
+            dirty: false,
+            saved: true,
+          },
+          com: {
+            touch: "COM20",
+            lighting: "COM36",
+            management: "COM35",
+            nfc: "COM37",
+          },
+        });
+      return nfcBoards.get(key);
+    }
+    const nfc = () => nfcDevice().status;
+    const nfcLightOf = () => nfcDevice().light;
+    const comOf = () => nfcDevice().com;
+    let reviewedCom = null,
+      comTickets = 0;
     const flashTimers = new Set(),
       boardTimers = new Set();
     function schedule(bucket, fn, ms) {
@@ -134,6 +187,7 @@
       inputPresenceMask: 1023,
       lightingPolicy: 1,
       ioHid: 1,
+      nfc: 1,
       ...(backend === "curva"
         ? { touchModel: 161, psocLink: 1 }
         : { touchBackend: "prime", touchSupported: 0, psocLink: 0 }),
@@ -226,11 +280,13 @@
       liveTimer = streamTimer = null;
       curvaCal = false;
       pressed = null;
+      nfc().studioScan = false;
       clearBucket(flashTimers);
     }
     function dispose() {
       stop();
       clearBucket(boardTimers);
+      reviewedCom = null;
       current = null;
     }
     const unsupported = () => {
@@ -299,6 +355,74 @@
         case "maintenance":
         case "lights":
           return true;
+        case "nfc-status":
+          return structuredClone(nfc());
+        case "nfc-probe":
+          if (nfc().mode === "passthrough") nfc().mode = "aime";
+          return structuredClone(nfc());
+        case "nfc-mode":
+          if (!NFC_MODES.includes(arg?.mode)) throw Error("读卡器工作模式无效");
+          if (arg.mode === "passthrough" && nfc().module === "absent")
+            throw Error("读卡器模块未就绪或当前模式不支持");
+          nfc().mode = arg.mode;
+          if (arg.mode === "passthrough") nfc().studioScan = false;
+          return structuredClone(nfc());
+        case "nfc-poll-pref":
+          if (!NFC_POLL_PREFS.includes(arg?.pollPref))
+            throw Error("读卡器轮询偏好无效");
+          nfc().pollPref = arg.pollPref;
+          return structuredClone(nfc());
+        case "nfc-scan":
+          if (typeof arg?.enabled !== "boolean")
+            throw Error("读卡器主动检测开关参数无效");
+          if (
+            arg.enabled &&
+            (nfc().module !== "ready" || nfc().mode === "passthrough")
+          )
+            throw Error("读卡器模块未就绪或当前模式不支持");
+          if (arg.enabled && nfc().gameActive)
+            throw Error("游戏正在使用读卡器");
+          nfc().studioScan = arg.enabled;
+          return structuredClone(nfc());
+        case "nfc-light-get":
+          return structuredClone(nfcLightOf());
+        case "nfc-light-apply": {
+          if (
+            !arg ||
+            typeof arg !== "object" ||
+            Array.isArray(arg) ||
+            typeof arg.color !== "string" ||
+            !/^#[0-9a-fA-F]{6}$/.test(arg.color) ||
+            !Number.isInteger(arg.brightness) ||
+            arg.brightness < 0 ||
+            arg.brightness > 100 ||
+            typeof arg.flashOnTap !== "boolean" ||
+            !NFC_IDLE_MODES.includes(arg.idleMode) ||
+            !NFC_SLEEP_MINUTES.includes(arg.sleepMinutes)
+          )
+            throw Error("读卡器灯光参数无效");
+          const color = arg.color.toLowerCase();
+          if (
+            color !== nfcLightOf().color ||
+            arg.brightness !== nfcLightOf().brightness ||
+            arg.flashOnTap !== nfcLightOf().flashOnTap ||
+            arg.idleMode !== nfcLightOf().idleMode ||
+            arg.sleepMinutes !== nfcLightOf().sleepMinutes
+          ) {
+            nfcLightOf().color = color;
+            nfcLightOf().brightness = arg.brightness;
+            nfcLightOf().flashOnTap = arg.flashOnTap;
+            nfcLightOf().idleMode = arg.idleMode;
+            nfcLightOf().sleepMinutes = arg.sleepMinutes;
+            nfcLightOf().dirty = true;
+            nfcLightOf().saved = false;
+          }
+          return structuredClone(nfcLightOf());
+        }
+        case "nfc-light-save":
+          nfcLightOf().dirty = false;
+          nfcLightOf().saved = true;
+          return structuredClone(nfcLightOf());
         default:
           return unsupported();
       }
@@ -327,6 +451,7 @@
           if (scenario === "diy-hub-busy" && path === "PRIME:1")
             throw Error("PRIME 游戏串口正在使用，请先退出游戏");
           stop();
+          reviewedCom = null;
           current = path;
           config = { ...defaults(), role: board()?.role || 1 };
           if (!touchOnly())
@@ -337,6 +462,7 @@
         }
         case "disconnect":
           stop();
+          reviewedCom = null;
           current = null;
           emit("connection", { connected: false });
           return true;
@@ -349,8 +475,104 @@
           return UI().validatePreferences(args[0]);
         case "com-capabilities":
           return { available: false };
-        case "com-current":
-          return null;
+        case "com-current": {
+          if (!current) return null;
+          if (touchOnly())
+            return { current: { touch: primeOf().port, nfc: null }, role: 1, nfcReady: false };
+          if (backend === "prime-keys-only") return {};
+          const nfcReady = nfc().module === "ready";
+          return {
+            current: {
+              touch: touchPrime ? primeOf().port : comOf().touch,
+              lighting: comOf().lighting,
+              management: comOf().management,
+              nfc: nfcReady ? comOf().nfc : null,
+            },
+            serial: board()?.serial || "",
+            role: board()?.role || 1,
+            nfcReady,
+          };
+        }
+        case "com-preview": {
+          if (!current || backend === "prime-keys-only")
+            throw Error("COM 适配需要端口助手和可用的游戏串口");
+          const role = touchOnly() ? Number(args?.[0] || 1) : board()?.role || 1;
+          if (role !== 1 && role !== 2) throw Error("设备角色无效");
+          const nfcReady = !touchOnly() && nfc().module === "ready";
+          const cur = touchOnly()
+            ? { touch: primeOf().port, nfc: null }
+            : {
+                touch: touchPrime ? primeOf().port : comOf().touch,
+                lighting: comOf().lighting,
+                management: comOf().management,
+                nfc: nfcReady ? comOf().nfc : null,
+              };
+          const plan = {
+            role,
+            serial: touchOnly() ? null : board()?.serial || "",
+            touch: role === 1 ? "COM3" : "COM4",
+            lighting: touchOnly() ? null : role === 1 ? "COM21" : "COM22",
+            management: touchOnly() ? null : comOf().management,
+            nfc: nfcReady ? (role === 1 ? "COM1" : "COM2") : null,
+            changes: [],
+            stale: [],
+            claims: [],
+            needsAdmin: false,
+          };
+          for (const [kind, label] of [
+            ["touch", touchOnly() || touchPrime ? `PRIME Touch ${role}P` : `ArcDeck ${role}P 触摸`],
+            ["lighting", `ArcDeck ${role}P 灯光`],
+            ["nfc", `ArcDeck ${role}P 读卡器`],
+          ]) {
+            if (!plan[kind] || cur[kind] === plan[kind]) continue;
+            plan.changes.push({
+              id: `MOCK\\${kind.toUpperCase()}`,
+              from: cur[kind],
+              to: plan[kind],
+              kind,
+              label,
+              friendly: `${label} (${plan[kind]})`,
+            });
+          }
+          plan.needsAdmin = plan.changes.length > 0;
+          const ticket = "mock-com-" + ++comTickets;
+          reviewedCom = {
+            token: ticket,
+            includeNfc: nfcReady,
+            plan,
+            current: cur,
+            path: current,
+            device: deviceKey(),
+            role: touchOnly() ? null : board()?.role || 1,
+          };
+          return { token: ticket, plan, current: cur };
+        }
+        case "com-apply": {
+          const review = reviewedCom;
+          reviewedCom = null;
+          if (!review || args?.[0] !== review.token)
+            throw Error("COM 适配方案已过期，请重新预览");
+          // Same re-checks as the WebView2 host: the ticket belongs to one
+          // board/role, and a reader plan requires module == ready right now.
+          if (
+            review.path !== current ||
+            review.device !== deviceKey() ||
+            (review.role !== null && review.role !== (board()?.role || 1)) ||
+            (review.includeNfc && nfc().module !== "ready")
+          )
+            throw Error("COM 适配目标已变化");
+          const { plan } = review;
+          if (touchOnly()) {
+            primeOf().port = plan.touch;
+          } else {
+            if (touchPrime) primeOf().port = plan.touch;
+            else comOf().touch = plan.touch;
+            if (plan.lighting) comOf().lighting = plan.lighting;
+            if (plan.management) comOf().management = plan.management;
+            if (plan.nfc) comOf().nfc = plan.nfc;
+          }
+          return { ok: true, plan, reconnected: true, message: "端口适配完成" };
+        }
         case "toggle-maximize":
           return false;
         case "migrate-binding": {
@@ -464,6 +686,32 @@
         if (kind === "curva-cal") curvaCal = !!data;
         if (kind === "tap") tapUntil = Date.now() + 800;
         if (kind === "touch-board" && typeof data === "string") touchTarget = data;
+        if (kind === "nfc-module" && NFC_MODULES.includes(data)) {
+          nfc().module = data;
+          if (data !== "ready") {
+            nfc().studioScan = false;
+            nfc().cardPresent = false;
+          }
+        }
+        if (kind === "nfc-tap") {
+          if (!data) {
+            nfc().cardPresent = false;
+            return;
+          }
+          if (!NFC_CARD_TYPES.includes(data.type)) return;
+          nfc().eventSeq =
+            nfc().eventSeq >= 65535 ? 1 : nfc().eventSeq + 1;
+          nfc().cardPresent =
+            data.cardPresent !== undefined ? !!data.cardPresent : true;
+          const hasBalance = !!data.hasBalance;
+          nfc().card = {
+            type: data.type,
+            id: String(data.id ?? ""),
+            hasBalance,
+            balance: hasBalance ? data.balance : null,
+            currency: hasBalance ? data.currency : null,
+          };
+        }
       },
     };
     return host;

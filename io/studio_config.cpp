@@ -9,6 +9,23 @@ namespace arcdeck {
 namespace {
 constexpr std::array modes{"sleep", "solid", "breathe", "gradient"};
 constexpr std::array keys{"key", "role", "activeHigh", "debounceMs"};
+constexpr std::array nfc_modules{"absent", "probing", "ready", "error"};
+constexpr std::array nfc_modes{"aime", "passthrough"};
+constexpr std::array nfc_poll_prefs{"auto", "felica", "typea"};
+constexpr std::array nfc_card_types{"none", "aic", "aime_mifare", "tunion", "suica", "unknown"};
+constexpr std::array nfc_light_states{"sleep", "active", "idle", "tap_flash"};
+
+bool valid_sleep_minutes(uint32_t value) {
+  return value == 1 || value == 3 || value == 5 || value == 10 || value == 30;
+}
+
+std::string upper_hex(std::span<const uint8_t> data) {
+  const char *hex = "0123456789ABCDEF";
+  std::string result;
+  result.reserve(data.size() * 2);
+  for (auto b : data) { result += hex[b >> 4]; result += hex[b & 15]; }
+  return result;
+}
 
 Array values(std::span<const uint8_t> bytes, size_t start, size_t count, size_t stride) {
   Array out;
@@ -201,6 +218,121 @@ Json decode_lighting(std::span<const uint8_t> data) {
   return Object{{"supported", true}, {"lightOnConnect", bool(data[1])}, {"lightIdleMode", modes[data[2]]},
     {"lightBrightness", data[3]}, {"lightIdleMinutes", data[4]}, {"lightColor", color(data.subspan(5, 3))},
     {"state", data[8]}, {"dirty", bool(data[9])}};
+}
+
+Json unsupported_nfc_status() {
+  return Object{{"supported", false}, {"module", "absent"}, {"mode", "aime"}, {"pollPref", "auto"},
+    {"studioScan", false}, {"eventSeq", 0}, {"cardPresent", false}, {"gameActive", false}, {"card", nullptr}};
+}
+
+Json decode_nfc_status(std::span<const uint8_t> data) {
+  if (data.size() != 36 || data[0] > 3 || data[1] > 1 || data[2] > 2 || data[3] > 1 ||
+      data[6] > 5 || data[7] > 2 || data[8] > 20 || data[29] > 1 || data[34] > 2)
+    throw std::runtime_error("读卡器状态数据格式无效");
+  const auto event_seq = le(data, 4, 2);
+  const auto card_type = data[6];
+  const auto id_format = data[7];
+  const auto id_len = data[8];
+  const auto has_balance = data[29];
+  const auto balance_raw = static_cast<int32_t>(le(data, 30, 4));
+  const auto currency = data[34];
+  const auto flags = data[35];
+
+  Json card = nullptr;
+  if (card_type == 0) {
+    if (id_len != 0 || has_balance != 0 || currency != 0)
+      throw std::runtime_error("空卡片状态字段不一致");
+  } else {
+    if (id_len == 0) throw std::runtime_error("卡片编号长度无效");
+    if ((has_balance == 0 && currency != 0) || (has_balance == 1 && currency == 0))
+      throw std::runtime_error("卡片余额与货币类型不一致");
+    // Contract §2.3: cardType constrains idFormat / idLen / balance / currency.
+    bool fields_ok = false;
+    switch (card_type) {
+      case 1: fields_ok = id_format == 0 && id_len == 8 && !has_balance; break;  // aic
+      case 2: fields_ok = ((id_format == 0 && (id_len == 4 || id_len == 7 || id_len == 10)) ||
+                           (id_format == 2 && id_len == 10)) && !has_balance; break;  // aime_mifare
+      case 3: fields_ok = id_format == 1 && id_len == 19 && (!has_balance || currency == 1); break;  // tunion
+      case 4: fields_ok = id_format == 0 && id_len == 8 && (!has_balance || currency == 2); break;  // suica
+      case 5: fields_ok = id_format == 0 && id_len >= 1 && id_len <= 10 && !has_balance; break;  // unknown
+      default: break;
+    }
+    if (!fields_ok) throw std::runtime_error("读卡器卡片类型与卡号编码、长度或货币不一致");
+    const auto id_bytes = data.subspan(9, id_len);
+    std::string card_id;
+    if (id_format == 0) {
+      card_id = upper_hex(id_bytes);
+    } else if (id_format == 1) {
+      card_id.reserve(id_bytes.size());
+      for (uint8_t b : id_bytes) {
+        if (b < 0x20 || b > 0x7e) throw std::runtime_error("读卡器 ASCII 卡号包含不可打印字符");
+        card_id.push_back(char(b));
+      }
+    } else {
+      card_id.reserve(id_bytes.size() * 2);
+      for (uint8_t b : id_bytes) {
+        const uint8_t hi = b >> 4, lo = b & 0x0f;
+        if (hi > 9 || lo > 9) throw std::runtime_error("读卡器 BCD 卡号格式无效");
+        card_id.push_back(char('0' + hi));
+        card_id.push_back(char('0' + lo));
+      }
+    }
+    const char *currency_name = currency == 1 ? "CNY" : "JPY";
+    card = Object{{"type", nfc_card_types[card_type]}, {"id", std::move(card_id)},
+      {"hasBalance", bool(has_balance)},
+      {"balance", has_balance ? Json(int(balance_raw)) : Json(nullptr)},
+      {"currency", has_balance ? Json(currency_name) : Json(nullptr)}};
+  }
+
+  return Object{{"supported", true}, {"module", nfc_modules[data[0]]}, {"mode", nfc_modes[data[1]]},
+    {"pollPref", nfc_poll_prefs[data[2]]}, {"studioScan", bool(data[3])}, {"eventSeq", event_seq},
+    {"cardPresent", bool(flags & 1)}, {"gameActive", bool(flags & 2)}, {"card", std::move(card)}};
+}
+
+Bytes encode_nfc_control(std::string_view op, const Json &arg) {
+  if (op == "probe") return {0, 0};
+  if (op == "mode") {
+    const auto &mode = arg.string();
+    const auto it = std::find(nfc_modes.begin(), nfc_modes.end(), mode);
+    if (it == nfc_modes.end()) throw std::runtime_error("读卡器工作模式无效");
+    return {1, uint8_t(it - nfc_modes.begin())};
+  }
+  if (op == "pollPref") {
+    const auto &pref = arg.string();
+    const auto it = std::find(nfc_poll_prefs.begin(), nfc_poll_prefs.end(), pref);
+    if (it == nfc_poll_prefs.end()) throw std::runtime_error("读卡器轮询偏好无效");
+    return {2, uint8_t(it - nfc_poll_prefs.begin())};
+  }
+  if (op == "studioScan") return {3, uint8_t(arg.boolean())};
+  throw std::runtime_error("读卡器控制操作无效");
+}
+
+Bytes encode_nfc_light(const Json &req) {
+  const auto &rgb = req.get("color").string();
+  const auto &mode = req.get("idleMode").string();
+  const auto it = std::find(modes.begin(), modes.end(), mode);
+  const auto minutes = req.get("sleepMinutes").integer(1, 30);
+  if (it == modes.end() || !valid_sleep_minutes(minutes) || rgb.size() != 7 || rgb[0] != '#' ||
+      rgb.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos)
+    throw std::runtime_error("读卡器灯光参数无效");
+  Bytes bytes{1, uint8_t(req.get("flashOnTap").boolean()), uint8_t(it - modes.begin()),
+    uint8_t(req.get("brightness").integer(0, 100)), uint8_t(minutes)};
+  for (size_t i = 1; i < 7; i += 2) {
+    unsigned byte{};
+    std::from_chars(rgb.data() + i, rgb.data() + i + 2, byte, 16);
+    bytes.push_back(uint8_t(byte));
+  }
+  return bytes;
+}
+
+Json decode_nfc_light(std::span<const uint8_t> data) {
+  if (data.size() != 10 || data[0] != 1 || data[1] > 1 || data[2] > 3 ||
+      data[3] > 100 || !valid_sleep_minutes(data[4]) || data[8] > 3 || data[9] > 1)
+    throw std::runtime_error("读卡器灯光配置数据格式无效");
+  const bool dirty = data[9] == 1;
+  return Object{{"supported", true}, {"color", color(data.subspan(5, 3))}, {"brightness", data[3]},
+    {"flashOnTap", bool(data[1])}, {"idleMode", modes[data[2]]}, {"sleepMinutes", data[4]},
+    {"state", nfc_light_states[data[8]]}, {"dirty", dirty}, {"saved", !dirty}};
 }
 
 std::string serialize_config(const Json &config, const Json &metadata, const std::string &format,

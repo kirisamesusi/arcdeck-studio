@@ -101,6 +101,7 @@ let touchSelection = null,
   touchFrame = null;
 let comAvailable = false;
 let currentCom = null;
+let connInfo = null; // RP2040 INFO of the current connection
 let comEpoch = 0;
 let psocLinkReady = false;
 let inventory = { boards: [], primes: [] },
@@ -135,6 +136,119 @@ const meter = {
   prevBtnDown: false,
   lastTapAt: 0,
   summary: null,
+};
+// Card reader page (NFC_READER_CONTRACT.md §4). Everything here lives in page
+// memory only: recent taps are never written to preferences or localStorage.
+const READER_POLL_MS = 250,
+  READER_HOLD_MS = 8000,
+  READER_LIGHT_THROTTLE_MS = 120;
+const READER_CARD_META = Object.freeze({
+  aic: {
+    name: "Amusement IC",
+    protocol: "FeliCa",
+    idLabel: "IDm",
+    face: "./cards/aic.jpg",
+  },
+  aime_mifare: {
+    name: "Aime",
+    protocol: "MIFARE Classic",
+    idLabel: "UID",
+    face: "./cards/aime.jpg",
+  },
+  tunion: {
+    name: "交通联合",
+    protocol: "ISO 14443-A",
+    idLabel: "卡号",
+    face: "./cards/tunion.jpg",
+    transit: true,
+  },
+  suica: {
+    name: "Suica / PASMO",
+    protocol: "FeliCa",
+    idLabel: "IDm",
+    face: "./cards/suica.jpg",
+    transit: true,
+  },
+  unknown: {
+    name: "其他感应卡",
+    protocol: "ISO 14443-A",
+    idLabel: "UID",
+    face: null,
+  },
+});
+// #reader-stage seal icon per data-state.
+const READER_SEAL_PATHS = Object.freeze({
+  offline: "M9 3v4M15 3v4M7 7h10v4a5 5 0 0 1-10 0V7ZM12 16v5",
+  absent:
+    "M10 14l-2.3 2.3a3 3 0 0 1-4.3-4.3L6 9.5M14 10l2.3-2.3a3 3 0 0 1 4.3 4.3L18 14.5M6.7 6.7l10.6 10.6",
+  probing: "M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5",
+  error: "M7 7l10 10M17 7 7 17",
+  idle: "M7.5 12a.5.5 0 1 0 0 .01M11 8.6a4.8 4.8 0 0 1 0 6.8M14.3 5.8a8.8 8.8 0 0 1 0 12.4M17.6 3.5a12 12 0 0 1 0 17",
+  passthrough:
+    "M7 7h10v10H7ZM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4",
+});
+// Safe NfcStatusDto for old firmware (`supported: false`, contract §4.2).
+const READER_SAFE_STATUS = Object.freeze({
+  supported: false,
+  module: "absent",
+  mode: "aime",
+  pollPref: "auto",
+  studioScan: false,
+  eventSeq: 0,
+  cardPresent: false,
+  gameActive: false,
+  card: null,
+});
+const readerInitialState = () => ({
+  status: null, // last NfcStatusDto
+  lastSeq: null, // eventSeq already handled
+  live: null, // last tapped card { type, id, hasBalance, balance, currency, at }
+  liveAt: 0, // when the live card was tapped
+  liveLeftAt: 0, // when the live card left the reader (0 = still there)
+  faceSeq: 0, // bumps on every tap / recall to replay the face-in animation
+  recall: null, // recent entry the user is looking back at
+  recent: [],
+  // null (not "") so the first render after a reset always rebuilds the list
+  // and drops buttons (with full data-key card numbers) of the old device.
+  recentKey: null,
+  // Back on the reader page: the first snapshot only re-syncs lastSeq unless
+  // the card is still on the reader (contract: no phantom / duplicate taps).
+  syncAfterReturn: false,
+  timer: 0,
+  inFlight: false,
+  failures: 0,
+  backoffUntil: 0,
+  scanOn: false, // Studio enabled studioScan and must release it
+  // Leaving the page sent nfc-scan(false) but it has not been confirmed yet:
+  // retried with bounded backoff on the same connection epoch.
+  scanReleasePending: false,
+  releaseTimer: 0,
+  releaseTries: 0,
+  scanBusy: false,
+  scanRetryAt: 0,
+  prevReady: null,
+  probing: false,
+  probeWatch: false, // toast the outcome once an async probe settles
+  modeBusy: false,
+  prefBusy: false,
+  light: null, // last NfcLightDto
+  lightLoading: false,
+  lightDraft: M.nfcLightDefaults(),
+  lightEffect: "breathe",
+  lightPending: false,
+  lightTimer: 0,
+  lightFlight: null,
+  lightApplyError: "",
+  lightSaving: false,
+  lightSent: "", // JSON of the last NfcLightRequest the device holds
+});
+// pickerOrigin / pickerPreview: colour-picker live preview for GP6 (survive
+// resetReader so an open dialog still closes cleanly).
+const reader = {
+  epoch: 0,
+  pickerOrigin: null,
+  pickerPreview: null,
+  ...readerInitialState(),
 };
 let prefs = M.preferences(),
   reportedPresence = null,
@@ -313,6 +427,7 @@ function updateControls() {
     .querySelectorAll("#dev-preview-bar button")
     .forEach((b) => (b.disabled = busy || primeFlashing));
   /* DEV_PREVIEW_END */
+  renderReader();
 }
 function activeMask() {
   return M.presence(reportedPresence, observedPresence, prefs);
@@ -402,12 +517,17 @@ function choosePage(name) {
       overview: "设备概览",
       config: "参数与映射",
       settings: "基础设置",
+      reader: "读卡器",
       advanced: "高级设置",
       update: "固件与更新",
     }[name],
   );
   if (name === "advanced") draw();
+  // Entering 基础设置 re-reads the ports once (MI_09 may have appeared late).
+  if (name === "settings" && comTracked() && !comAdapting)
+    refreshCurrentCom({ keepStatus: true }).catch(() => {});
   updatePrimeStream();
+  updateReaderPolling();
 }
 function addSVG(tag, attrs, parent) {
   const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -3241,9 +3361,10 @@ function onConnection(s) {
   connected = s.connected;
   connectPath = s.path || "";
   backend = Caps.resolveBackend(s);
-  caps = Caps.capabilities(backend, api.capabilities);
-  // Curva firmware older than the PSoC link commands has no rate setting.
-  if (backend === "curva" && s.info?.psocLink !== 1) caps.delete("psoc-link");
+  connInfo = connected ? s.info || null : null;
+  currentCom = null;
+  recomputeCaps();
+  resetReader();
   document.body.dataset.backend = backend;
   text("backend-badge", connected ? Caps.LABELS[backend] : "未连接");
   comEpoch++;
@@ -3300,7 +3421,6 @@ function onConnection(s) {
   }
   lightingStatus =
     connected && s.info ? { supported: s.info.lightingPolicy === 1 } : null;
-  currentCom = null;
   sim = !!s.sim;
   reportedPresence =
     connected && Number.isInteger(s.info?.inputPresenceMask)
@@ -3358,12 +3478,44 @@ function onConnection(s) {
   renderDeck();
   controls();
   if (page === "advanced") draw();
-  if (
-    connected &&
-    !sim &&
-    (caps.has("serial-curva") || caps.has("com-prime"))
-  )
-    refreshCurrentCom().catch(() => {});
+  updateReaderPolling();
+  if (comTracked()) refreshCurrentCom().catch(() => {});
+}
+// Hosts that can adapt Windows ports for this backend (§1.3).
+function comTracked() {
+  return (
+    connected && !sim && (caps.has("serial-curva") || caps.has("com-prime"))
+  );
+}
+// 4th COM slot (contract §4.3): only when com-current reports a live MI_09
+// for a ready reader module.
+function nfcComReady() {
+  return comNfcReadyOf(currentCom);
+}
+// env.nfcComReady from a com-current / com-preview / com-apply result.
+// com-preview / com-apply carry no nfcReady flag: there a planned reader port
+// (plan.nfc, only set when the host passed includeNfc) stands in for it.
+function comNfcReadyOf(res) {
+  const ready = res?.nfcReady ?? typeof res?.plan?.nfc === "string";
+  return Boolean(ready && typeof res?.current?.nfc === "string");
+}
+// Single entry point for COM results: updates the 4th slot ("com-nfc") via
+// syncCapabilities and the reader page's COM pill.
+function setCurrentCom(value) {
+  currentCom = value
+    ? { ...value, nfcReady: comNfcReadyOf(value) }
+    : null;
+  recomputeCaps();
+  renderComTargets();
+  controls();
+}
+function recomputeCaps() {
+  caps = Caps.capabilities(backend, {
+    ...api.capabilities,
+    nfcComReady: connected && nfcComReady(),
+  });
+  // Curva firmware older than the PSoC link commands has no rate setting.
+  if (backend === "curva" && connInfo?.psocLink !== 1) caps.delete("psoc-link");
 }
 function renderComTargets() {
   const role = backend === "prime-touch-only"
@@ -3374,8 +3526,9 @@ function renderComTargets() {
     ["touch", "com-touch"],
     ["lighting", "com-lighting"],
     ["management", "com-management"],
+    ["nfc", "com-nfc"],
   ])
-    text(id, currentCom?.current[kind] || "—");
+    text(id, currentCom?.current?.[kind] || "—");
 }
 function renderComProgressDefault() {
   if (comStatusPinned) return;
@@ -3397,19 +3550,52 @@ function renderComProgressDefault() {
             : "已连接，点击“应用适配”可预览全部端口改动。",
   );
 }
-async function refreshCurrentCom({ keepStatus = false } = {}) {
+// After a reset the management port can come back before the lighting / MI_09
+// interfaces are enumerated (com-current throws), or MI_09 can show up after
+// the firmware already reports a ready reader: retry with bounded backoff on
+// the same connection (comEpoch); a new call restarts the schedule.
+const COM_RETRY_MS = [500, 1000, 1500];
+let comRetryTimer = 0;
+async function refreshCurrentCom({ keepStatus = false, probeRetry = 0 } = {}) {
   const epoch = comEpoch;
+  clearTimeout(comRetryTimer);
+  comRetryTimer = 0;
   const serial = $("device-detail").textContent;
-  const value = await api.call("com-current");
+  const retry = () => {
+    if (probeRetry >= COM_RETRY_MS.length) return;
+    clearTimeout(comRetryTimer);
+    comRetryTimer = setTimeout(() => {
+      comRetryTimer = 0;
+      if (connected && epoch === comEpoch && !comAdapting)
+        refreshCurrentCom({ keepStatus: true, probeRetry: probeRetry + 1 }).catch(() => {});
+    }, COM_RETRY_MS[probeRetry]);
+  };
+  let value;
+  try {
+    value = await api.call("com-current");
+  } catch (e) {
+    if (connected && epoch === comEpoch) retry();
+    throw e;
+  }
   if (
     connected &&
     epoch === comEpoch &&
     serial === $("device-detail").textContent
   ) {
-    currentCom = value;
-    renderComTargets();
+    // nfcReady drives the 4th COM slot ("com-nfc", contract §4.3).
+    setCurrentCom(value);
     if (!keepStatus) renderComProgressDefault();
-    controls();
+    // Firmware still probing PN532, or ready while MI_09 is not listed yet.
+    if (!value?.nfcReady && caps.has("nfc")) {
+      const nfc = await api.call("action", "nfc-status").catch(() => null);
+      if (
+        connected &&
+        epoch === comEpoch &&
+        nfc?.supported &&
+        (nfc.module === "probing" || nfc.module === "ready")
+      )
+        retry();
+    }
   }
 }
 function showComStatus(state) {
@@ -3423,6 +3609,7 @@ function showComStatus(state) {
       ["触摸", plan.touch],
       ["灯光", plan.lighting],
       ["管理", plan.management],
+      ["读卡器", plan.nfc],
     ].filter(([, port]) => port).map(([label, port]) => `${label} ${port}`);
     const lines = [`${plan.role}P：${ports.join(" / ")}`];
     for (const change of plan.changes)
@@ -3644,9 +3831,17 @@ function renderLightChoices() {
   text("light-color-text", $("light-color").value.toUpperCase());
 }
 let pickerHsv = { h: 210, s: 0.66, v: 1 },
-  colorPointer = null;
+  colorPointer = null,
+  // The one #color-picker dialog serves the main lighting card ("light") and
+  // the card reader lighting card ("reader").
+  pickerTarget = "light";
+// Last hue per lighting zone: white/grey has no hue of its own, so opening
+// the picker must fall back to *this* zone's previous hue, never the other's.
+const pickerHueByTarget = { light: 210, reader: 163 };
 function setPickerColor(color, preserveHsv = false) {
-  if (!preserveHsv) pickerHsv = C.fromHex(color, pickerHsv.h);
+  if (!preserveHsv)
+    pickerHsv = C.fromHex(color, pickerHueByTarget[pickerTarget] ?? pickerHsv.h);
+  pickerHueByTarget[pickerTarget] = pickerHsv.h;
   $("color-hex").value = color.toUpperCase();
   for (const [j, key] of ["r", "g", "b"].entries())
     $("color-" + key).value = parseInt(color.slice(1 + 2 * j, 3 + 2 * j), 16);
@@ -3668,6 +3863,10 @@ function setPickerColor(color, preserveHsv = false) {
       ),
     );
   text("color-error", "");
+  // Reader lighting previews live on GP6 while the dialog is open; cancelling
+  // reverts to the committed colour (see the dialog's close handler).
+  if (pickerTarget === "reader" && reader.pickerOrigin != null)
+    previewReaderColor(color);
 }
 function updatePickerHsv(values) {
   Object.assign(pickerHsv, values);
@@ -3729,11 +3928,17 @@ function usePickerColor(color) {
     text("color-error", "请输入 #RRGGBB 格式的颜色");
     return;
   }
-  $("light-color").value = color.toLowerCase();
-  renderLightChoices();
+  if (pickerTarget === "reader") {
+    reader.pickerOrigin = reader.pickerPreview = null;
+    editReaderLight({ color: color.toLowerCase() });
+  } else {
+    $("light-color").value = color.toLowerCase();
+    renderLightChoices();
+  }
   $("color-picker").close();
 }
 $("open-color").addEventListener("click", () => {
+  pickerTarget = "light";
   setPickerColor($("light-color").value);
   $("color-picker").querySelector("details").open = false;
   $("color-picker").showModal();
@@ -3783,6 +3988,14 @@ $("color-confirm").addEventListener("click", () =>
 $("color-cancel").addEventListener("click", () => $("color-picker").close());
 $("color-picker").addEventListener("close", () => {
   colorPointer = null;
+  // Closed without confirming: drop the live reader preview colour.
+  if (pickerTarget === "reader" && reader.pickerOrigin != null) {
+    reader.pickerOrigin = null;
+    if (reader.pickerPreview != null) {
+      reader.pickerPreview = null;
+      scheduleReaderLightApply();
+    }
+  }
 });
 $("color-picker").addEventListener("click", (e) => {
   if (e.target === $("color-picker")) {
@@ -4151,7 +4364,21 @@ bind("connect", async () => {
   if (!$("ports").value) throw Error("请先选择管理接口");
   await api.call("connect", $("ports").value);
 });
-bind("disconnect", () => api.call("disconnect"));
+bind("disconnect", async () => {
+  // Hand the reader back before the management port closes.
+  if (
+    reader.scanOn ||
+    reader.status?.studioScan === true ||
+    reader.scanReleasePending
+  ) {
+    reader.scanOn = false;
+    cancelReaderRelease();
+    await api
+      .call("action", "nfc-scan", { enabled: false })
+      .catch(() => {});
+  }
+  await api.call("disconnect");
+});
 $("ports").addEventListener("change", () => {
   // renderBindingChoices() never preselects one Prime Keys' touch board for
   // another (touch picks are kept per Keys serial).
@@ -4185,14 +4412,31 @@ bind("adapt-com", async () => {
     const preview = backend === "prime-touch-only"
       ? await api.call("com-preview", Number($("com-prime-role").value))
       : await api.call("com-preview");
-    currentCom = { role: preview.plan.role, current: preview.current };
-    renderComTargets();
+    // The preview's own reader port decides the 4th slot (plan.nfc is only
+    // planned when the module is ready and Windows lists a live MI_09).
+    setCurrentCom({
+      ...currentCom,
+      role: preview.plan.role,
+      current: preview.current,
+      plan: preview.plan,
+      nfcReady: preview.nfcReady,
+    });
     if (!(await confirmCom(preview))) {
       showComStatus({ message: "已取消，端口未修改。" });
       return;
     }
     const result = await api.call("com-apply", preview.token);
     showComStatus(result);
+    if (result?.ok && result.plan) {
+      const { touch, lighting, management, nfc } = result.plan;
+      setCurrentCom({
+        ...currentCom,
+        role: result.plan.role,
+        current: { touch, lighting, management, nfc: nfc ?? null },
+        plan: result.plan,
+        nfcReady: result.nfcReady,
+      });
+    }
     toast(
       result.ok ? result.message : result.error || result.message,
       !result.ok,
@@ -4215,13 +4459,14 @@ function confirmCom(preview) {
     ["touch", "触摸"],
     ["lighting", "灯光"],
     ["management", "管理"],
+    ["nfc", "读卡器"],
   ]) {
     if (!preview.plan[kind]) continue;
     const row = document.createElement("div");
     row.className = "com-change-row";
     for (const value of [
       label,
-      preview.current[kind],
+      preview.current?.[kind] || "—",
       "→",
       preview.plan[kind],
     ]) {
@@ -5188,6 +5433,919 @@ bind("meter-apply", async () => {
   stopLatencyMeter(true);
 });
 
+// ---------- Card reader page (NFC_READER_CONTRACT.md §4) ----------
+// All state lives in `reader` (page memory). Recent taps are never written to
+// preferences or localStorage; resetReader() drops them on every connection
+// change, so disconnecting or closing the app clears them. (renderReader runs
+// from controls() during start-up, so its constants live next to `reader`.)
+function readerKey(card) {
+  return card.type + "\u0000" + card.id;
+}
+function readerLinked() {
+  return connected && caps.has("nfc");
+}
+function readerWanted() {
+  return readerLinked() && page === "reader";
+}
+function readerModuleReady() {
+  return reader.status?.supported === true && reader.status.module === "ready";
+}
+function normalizeReaderStatus(st) {
+  if (!st || st.supported !== true) return { ...READER_SAFE_STATUS };
+  const c = st.card,
+    validCard =
+      c && READER_CARD_META[c.type] && typeof c.id === "string" && c.id !== "",
+    hasBalance =
+      !!validCard && c.hasBalance === true && Number.isInteger(c.balance);
+  return {
+    supported: true,
+    module: ["absent", "probing", "ready", "error"].includes(st.module)
+      ? st.module
+      : "error",
+    mode: st.mode === "passthrough" ? "passthrough" : "aime",
+    pollPref: ["auto", "felica", "typea"].includes(st.pollPref)
+      ? st.pollPref
+      : "auto",
+    studioScan: st.studioScan === true,
+    eventSeq: Number.isInteger(st.eventSeq) ? st.eventSeq : 0,
+    cardPresent: st.cardPresent === true,
+    gameActive: st.gameActive === true,
+    card: validCard
+      ? {
+          type: c.type,
+          id: c.id,
+          hasBalance,
+          balance: hasBalance ? c.balance : null,
+          currency: hasBalance ? c.currency : null,
+        }
+      : null,
+  };
+}
+// Card meta with the id-dependent bits (unknown FeliCa IDm, Aime access code).
+function readerCardMeta(card) {
+  const meta = READER_CARD_META[card.type] || READER_CARD_META.unknown;
+  if (card.type === "unknown" && /^[0-9A-F]{16}$/.test(card.id))
+    return { ...meta, protocol: "FeliCa", idLabel: "IDm" };
+  if (card.type === "aime_mifare" && /^\d{20}$/.test(card.id))
+    return { ...meta, idLabel: "Access Code" };
+  return meta;
+}
+function readerTime(at) {
+  return new Date(at).toLocaleTimeString("zh-CN", { hour12: false });
+}
+function groupCardId(id) {
+  return id.replace(/(.{4})(?=.)/g, "$1 ");
+}
+// The card shown on the stage: a recalled recent entry wins, then the live
+// tap (kept READER_HOLD_MS after it leaves the reader). Only with a ready
+// module in Aime mode.
+function readerShownCard() {
+  if (!readerModuleReady() || reader.status.mode !== "aime") return null;
+  if (reader.recall) return { card: reader.recall, recall: true };
+  if (!reader.live) return null;
+  if (reader.liveLeftAt && Date.now() - reader.liveLeftAt > READER_HOLD_MS) {
+    reader.live = null;
+    reader.liveLeftAt = 0;
+    return null;
+  }
+  return { card: reader.live, recall: false };
+}
+function readerView() {
+  const s = reader.status;
+  if (!connected)
+    return {
+      state: "offline",
+      badge: "未连接",
+      title: "未连接设备",
+      hint: "连接手台后即可使用读卡器",
+      pill: ["off", "未连接设备"],
+    };
+  if (!caps.has("nfc"))
+    return {
+      state: "offline",
+      badge: "无接口",
+      title: "未连接 RP2040 手台",
+      hint: "请连接 RP2040 手台使用读卡器",
+      pill: ["off", "无读卡器接口"],
+    };
+  if (!s)
+    return {
+      state: "probing",
+      badge: "读取中",
+      title: "正在读取读卡器…",
+      hint: "正在获取读卡器状态",
+      pill: ["busy", "读取中"],
+    };
+  if (!s.supported)
+    return {
+      state: "absent",
+      badge: "需升级",
+      title: "当前固件不支持读卡器",
+      hint: "请到「固件与更新」升级手台固件",
+      pill: ["warn", "需升级固件"],
+    };
+  if (s.module === "absent")
+    return {
+      state: "absent",
+      badge: "未连接",
+      title: "未检测到读卡器模块",
+      hint: "请检查接线与拨码后重新检测",
+      pill: ["warn", "未检测到读卡器模块"],
+    };
+  if (s.module === "probing")
+    return {
+      state: "probing",
+      badge: "检测中",
+      title: "正在检测读卡器模块…",
+      hint: "检测完成后自动刷新状态",
+      pill: ["busy", "正在检测"],
+    };
+  if (s.module === "error")
+    return {
+      state: "error",
+      badge: "异常",
+      title: "读卡器模块通信异常",
+      hint: "请检查接线与拨码后重新检测",
+      pill: ["error", "通信异常"],
+    };
+  if (s.mode === "passthrough") {
+    const port = caps.has("com-nfc") ? currentCom?.current?.nfc : null;
+    return {
+      state: "passthrough",
+      badge: port || "直通中",
+      title: "PN532 串口直通已开启",
+      hint: "115200 8N1 · 外部写卡可用",
+      pill: ["ok", "模块就绪"],
+    };
+  }
+  return {
+    state: "idle",
+    badge: s.gameActive ? "游戏中" : "感应就绪",
+    title: s.gameActive ? "游戏正在使用读卡器" : "请将卡片轻贴至读卡区",
+    hint: s.gameActive
+      ? "游戏结束后自动恢复刷卡检测"
+      : "Aime · Amusement IC · Suica · 交通联合卡",
+    pill: ["ok", "模块就绪"],
+  };
+}
+function readerScanPill() {
+  const s = reader.status;
+  if (!readerLinked() || !s?.supported || s.module !== "ready")
+    return ["off", "未开始"];
+  if (s.mode === "passthrough") return ["off", "直通中"];
+  if (s.gameActive) return ["warn", "游戏使用中"];
+  if (s.cardPresent && reader.live) return ["ok", "已识别"];
+  if (s.studioScan) return ["ok", "检测中"];
+  if (reader.scanBusy) return ["busy", "正在开启"];
+  return ["off", "未开始"];
+}
+function setReaderPill(id, [tone, label]) {
+  $(id).dataset.tone = tone;
+  text(id, label);
+}
+function renderReader() {
+  const view = readerView(),
+    s = reader.status,
+    linked = readerLinked(),
+    ready = readerModuleReady(),
+    shown = readerShownCard(),
+    card = shown?.card || null;
+  // Header + stage state.
+  setReaderPill("reader-module-pill", view.pill);
+  setReaderPill("reader-scan-pill", readerScanPill());
+  $("reader-probe").disabled =
+    !linked || !s?.supported || busy || reader.probing || s.module === "probing";
+  $("reader-poll-pref").disabled =
+    !ready || s.mode === "passthrough" || reader.prefBusy || busy;
+  if (s?.supported && !reader.prefBusy) $("reader-poll-pref").value = s.pollPref;
+  const stage = $("reader-stage");
+  stage.dataset.state = view.state;
+  $("reader-seal-path").setAttribute("d", READER_SEAL_PATHS[view.state]);
+  text("reader-pad-badge", view.badge || "");
+  text("reader-pad-title", view.title);
+  text("reader-pad-hint", view.hint);
+  // Card face: physical artwork for the 4 known cards, generic otherwise.
+  const img = $("reader-face-img"),
+    generic = $("reader-face-generic"),
+    meta = card ? readerCardMeta(card) : null,
+    face = meta?.face && img.dataset.broken !== meta.face ? meta.face : null;
+  if (face && img.getAttribute("src") !== face) img.setAttribute("src", face);
+  img.alt = face ? meta.name + " 卡面" : "";
+  const faceKey = card ? (shown.recall ? "r:" : "l:") + reader.faceSeq : "";
+  if (stage.dataset.faceKey !== faceKey) {
+    stage.dataset.faceKey = faceKey;
+    // Re-run the face-in animation for every new tap / recall.
+    img.hidden = generic.hidden = true;
+    void stage.offsetWidth;
+  }
+  img.hidden = !face;
+  generic.hidden = !card || !!face;
+  // Details: protocol + id, balance only for transit cards that report one.
+  const balance =
+    card && meta.transit && card.hasBalance === true
+      ? M.formatCardBalance(card.balance, card.currency)
+      : null;
+  text("reader-card-title", card ? meta.name : s?.gameActive && ready ? "游戏刷卡中" : "等待刷卡");
+  text(
+    "reader-card-sub",
+    !card
+      ? "识别到卡片后在这里显示详情"
+      : shown.recall
+        ? "回看 · " + readerTime(card.at) + " 刷卡"
+        : s.cardPresent && !reader.liveLeftAt
+          ? "卡片在感应区"
+          : "卡片已移开 · " + readerTime(reader.liveAt),
+  );
+  text("reader-protocol", card ? meta.protocol : "—");
+  text("reader-id-label", card ? meta.idLabel : "卡号");
+  text("reader-id", card ? groupCardId(card.id) : "—");
+  $("reader-id").title = card ? card.id : "";
+  $("reader-balance-field").hidden = balance === null;
+  text("reader-balance", balance ?? "—");
+  const note = $("reader-view-note");
+  note.hidden = !shown?.recall;
+  if (shown?.recall)
+    note.textContent =
+      `正在回看 ${readerTime(card.at)} 的刷卡记录` +
+      (balance !== null ? "，余额为当时读取的数值" : "") +
+      "。再次点击该记录返回实时检测。";
+  // Never the native `disabled`: the click must still explain why.
+  $("reader-copy").setAttribute("aria-disabled", String(!(ready && card)));
+  renderReaderRecent();
+  renderReaderMode();
+  renderReaderLight();
+  /* DEV_PREVIEW_START */
+  const simBar = $("reader-sim-bar");
+  if (simBar) {
+    simBar.hidden = !(api.kind === "mock" && linked);
+    simBar.querySelectorAll("button").forEach((b) => (b.disabled = busy));
+  }
+  /* DEV_PREVIEW_END */
+}
+function renderReaderRecent() {
+  const list = $("reader-recent-list"),
+    key = reader.recent.map((c) => readerKey(c) + "@" + c.at).join("|");
+  if (key !== reader.recentKey) {
+    reader.recentKey = key;
+    list.replaceChildren(
+      ...reader.recent.map((entry) => {
+        const item = document.createElement("div"),
+          b = document.createElement("button"),
+          meta = readerCardMeta(entry),
+          name = document.createElement("b"),
+          id = document.createElement("code"),
+          at = document.createElement("small");
+        item.setAttribute("role", "listitem");
+        b.type = "button";
+        b.dataset.type = entry.type;
+        b.dataset.key = readerKey(entry);
+        name.textContent = meta.name;
+        id.className = "reader-recent-id";
+        id.textContent = M.maskCardId(entry.id);
+        at.textContent = readerTime(entry.at);
+        b.setAttribute(
+          "aria-label",
+          `${meta.name} ${id.textContent}，${at.textContent} 刷卡，点击回看`,
+        );
+        b.append(name, id, at);
+        b.addEventListener("click", () => recallReaderCard(b.dataset.key));
+        item.append(b);
+        return item;
+      }),
+    );
+  }
+  const active = reader.recall ? readerKey(reader.recall) : null;
+  list.querySelectorAll("button").forEach((b) => {
+    const on = b.dataset.key === active;
+    b.setAttribute("aria-pressed", String(on));
+    b.classList.toggle("is-active", on);
+  });
+  $("reader-recent-empty").hidden = reader.recent.length > 0;
+  $("reader-recent-clear").disabled = !reader.recent.length;
+}
+function renderReaderMode() {
+  const s = reader.status,
+    linked = readerLinked(),
+    comPort = caps.has("com-nfc") ? currentCom?.current?.nfc : null;
+  $("reader-com-pill").hidden = !comPort;
+  if (comPort) text("reader-com-pill", comPort);
+  document.querySelectorAll("[data-reader-mode]").forEach((b) => {
+    const mode = b.dataset.readerMode;
+    b.setAttribute("aria-pressed", String(!!s?.supported && s.mode === mode));
+    // Leaving passthrough is always allowed; entering it needs a module.
+    b.disabled =
+      !linked ||
+      !s?.supported ||
+      busy ||
+      reader.modeBusy ||
+      (mode === "passthrough" && s.module !== "ready");
+  });
+  text(
+    "reader-mode-note",
+    !connected
+      ? "连接手台后可切换模式。"
+      : !caps.has("nfc")
+        ? "当前设备没有读卡器接口。"
+        : !s
+          ? "正在读取读卡器状态…"
+          : !s.supported
+            ? "当前固件不支持读卡器，请升级手台固件。"
+            : reader.modeBusy
+              ? "正在切换模式…"
+              : s.mode === "passthrough"
+                ? `串口直通中：写卡工具可直接打开读卡器端口${comPort ? " " + comPort : ""}；重启手台后自动回到 Aime 模式。`
+                : s.module !== "ready"
+                  ? "未检测到读卡器模块，接好模块后可切换到串口直通。"
+                  : `Aime 模式：游戏通过读卡器端口${comPort ? " " + comPort : ""}刷卡，本页可同时检测卡片。`,
+  );
+}
+function renderReaderLight() {
+  const d = reader.lightDraft,
+    l = reader.light,
+    // GP6 lighting works without a reader module (contract §4.3).
+    usable = readerLinked() && l?.supported === true && !reader.lightSaving && !busy,
+    keep = d.idleMode !== "sleep";
+  for (const id of [
+    "reader-open-color",
+    "reader-light-brightness",
+    "reader-flash-on-tap",
+    "reader-keep-on",
+  ])
+    $(id).disabled = !usable;
+  $("reader-sleep-minutes").disabled = !usable || keep;
+  $("reader-sleep-setting").classList.toggle("is-disabled", keep);
+  document.querySelectorAll("[data-reader-effect]").forEach((b) => {
+    b.disabled = !usable;
+    b.setAttribute(
+      "aria-pressed",
+      String(keep && b.dataset.readerEffect === reader.lightEffect),
+    );
+  });
+  $("reader-light-color").value = d.color;
+  $("reader-light-swatch").style.setProperty("--light-color", d.color);
+  text("reader-light-color-text", d.color.toUpperCase());
+  if (Number($("reader-light-brightness").value) !== d.brightness)
+    $("reader-light-brightness").value = d.brightness;
+  text("reader-brightness-value", d.brightness + "%");
+  $("reader-flash-on-tap").checked = d.flashOnTap;
+  $("reader-keep-on").checked = keep;
+  $("reader-sleep-minutes").value = String(d.sleepMinutes);
+  $("reader-light-save").disabled = !usable;
+  const unsaved = reader.lightPending || !!reader.lightFlight || l?.dirty === true;
+  text(
+    "reader-light-pill",
+    !readerLinked()
+      ? "未连接"
+      : !l
+        ? reader.lightLoading
+          ? "读取中"
+          : "未读取"
+        : !l.supported
+          ? "需升级固件"
+          : unsaved
+            ? "未保存"
+            : "已保存",
+  );
+  text(
+    "reader-light-note",
+    !connected
+      ? "连接手台后读取读卡器灯光。"
+      : !caps.has("nfc")
+        ? "当前设备没有读卡区灯光。"
+        : !l
+          ? reader.lightLoading
+            ? "正在读取读卡器灯光…"
+            : reader.lightApplyError || "未读取到读卡器灯光。"
+          : !l.supported
+            ? "当前固件不支持读卡器灯光，请升级手台固件。"
+            : reader.lightSaving
+              ? "正在保存到设备…"
+              : reader.lightApplyError
+                ? reader.lightApplyError
+                : unsaved
+                  ? "已实时应用到读卡区；点「保存灯光设置」后断电保留。"
+                  : "灯光设置已保存在设备上；未接读卡器模块时同样生效。",
+  );
+}
+// Connection changed: drop every reader state of the previous device.
+function resetReader() {
+  const hadScan =
+    reader.scanOn ||
+    reader.status?.studioScan === true ||
+    reader.scanReleasePending;
+  clearInterval(reader.timer);
+  clearTimeout(reader.lightTimer);
+  clearTimeout(reader.releaseTimer);
+  reader.epoch++;
+  Object.assign(reader, readerInitialState());
+  reader.pickerPreview = null;
+  // Privacy: never leave the previous device's recent-tap buttons (their
+  // data-key holds the full card number) in the DOM.
+  $("reader-recent-list").replaceChildren();
+  // Best effort: a fresh connection to the same board must not inherit a
+  // Studio scan session (the firmware also times it out after 5 s).
+  if (hadScan && connected)
+    api.call("action", "nfc-scan", { enabled: false }).catch(() => {});
+  text("reader-announce", "");
+  renderReader();
+}
+// 4 Hz nfc-status polling only while a reader-capable RP2040 is connected and
+// the reader page is open; leaving it releases the Studio scan at once.
+function updateReaderPolling() {
+  const want = readerWanted();
+  if (want && !reader.timer) {
+    // Back on the page: the scan is wanted again, stop releasing it.
+    cancelReaderRelease();
+    // lastSeq survives page switches (reset only on connection change);
+    // the first snapshot after returning is a silent re-sync.
+    if (reader.lastSeq !== null) reader.syncAfterReturn = true;
+    reader.timer = setInterval(pollReader, READER_POLL_MS);
+    pollReader();
+    if (!reader.light && !reader.lightLoading) loadReaderLight();
+  } else if (!want) {
+    if (reader.timer) {
+      clearInterval(reader.timer);
+      reader.timer = 0;
+    }
+    releaseReaderScan();
+  }
+}
+const READER_RELEASE_BACKOFF_MS = [600, 1200, 2000];
+function releaseReaderScan() {
+  if (
+    !reader.scanOn &&
+    reader.status?.studioScan !== true &&
+    !reader.scanReleasePending
+  )
+    return;
+  reader.scanOn = false;
+  if (reader.status) reader.status.studioScan = false;
+  if (reader.scanReleasePending) return; // a release is already in progress
+  reader.scanReleasePending = true;
+  reader.releaseTries = 0;
+  sendReaderRelease();
+}
+function cancelReaderRelease() {
+  clearTimeout(reader.releaseTimer);
+  reader.releaseTimer = 0;
+  reader.releaseTries = 0;
+  reader.scanReleasePending = false;
+}
+// Keeps asking the firmware to drop studioScan until it reads back false,
+// at most 3 retries (600 / 1200 / 2000 ms) on the same connection epoch.
+async function sendReaderRelease() {
+  reader.releaseTimer = 0;
+  if (!reader.scanReleasePending) return;
+  if (!connected) return cancelReaderRelease();
+  const epoch = reader.epoch;
+  let released = false;
+  try {
+    const status = await api.call("action", "nfc-scan", { enabled: false });
+    released = status?.studioScan !== true;
+  } catch {
+    released = false;
+  }
+  if (epoch !== reader.epoch || !reader.scanReleasePending) return;
+  if (released || !connected) return cancelReaderRelease();
+  if (reader.releaseTries >= READER_RELEASE_BACKOFF_MS.length)
+    return cancelReaderRelease(); // give up; the firmware times out on disconnect
+  reader.releaseTimer = setTimeout(
+    sendReaderRelease,
+    READER_RELEASE_BACKOFF_MS[reader.releaseTries++],
+  );
+}
+async function pollReader() {
+  if (reader.inFlight || !readerWanted() || Date.now() < reader.backoffUntil)
+    return;
+  const epoch = reader.epoch;
+  reader.inFlight = true;
+  try {
+    const status = await api.call("action", "nfc-status");
+    if (epoch !== reader.epoch) return;
+    reader.failures = 0;
+    applyReaderStatus(status);
+    if (!reader.light && !reader.lightLoading && Date.now() >= (reader.lightBackoffUntil || 0))
+      loadReaderLight();
+  } catch (e) {
+    if (epoch !== reader.epoch) return;
+    // Back off after repeated failures instead of hammering the port at 4 Hz.
+    if (++reader.failures >= 3) {
+      reader.backoffUntil = Date.now() + 2000;
+      if (reader.failures === 3) toast(e.message, true);
+    }
+  } finally {
+    if (epoch === reader.epoch) reader.inFlight = false;
+  }
+}
+function applyReaderStatus(raw) {
+  const s = normalizeReaderStatus(raw);
+  reader.status = s;
+  if (s.supported) {
+    const resync = reader.syncAfterReturn;
+    reader.syncAfterReturn = false;
+    if (s.eventSeq !== reader.lastSeq) {
+      // The first snapshot after connecting / returning to the page only
+      // counts while the card is still on the reader; an event that happened
+      // while the page was away (card already gone) is history, not a tap.
+      if (s.card && ((reader.lastSeq !== null && !resync) || s.cardPresent))
+        onReaderTap(s.card, s.cardPresent);
+      reader.lastSeq = s.eventSeq;
+    } else if (reader.live) {
+      if (!s.cardPresent && !reader.liveLeftAt) reader.liveLeftAt = Date.now();
+      else if (s.cardPresent) reader.liveLeftAt = 0;
+    }
+    if (s.module !== "ready") reader.live = null;
+  }
+  if (!s.studioScan) reader.scanOn = false;
+  const ready = s.supported && s.module === "ready";
+  // MI_09 only joins the COM plan with a ready module: refresh the 4th slot.
+  if (reader.prevReady !== null && ready !== reader.prevReady && comTracked())
+    refreshCurrentCom({ keepStatus: true }).catch(() => {});
+  reader.prevReady = ready;
+  if (reader.probeWatch && s.module !== "probing") {
+    reader.probeWatch = false;
+    if (!s.supported) toast("当前固件不支持读卡器，请升级手台固件。", true);
+    else if (s.module === "ready") toast("读卡器模块已就绪");
+    else if (s.module === "absent") toast("未检测到读卡器模块", true);
+    else toast("读卡器模块通信异常，请检查连线后重试。", true);
+  }
+  ensureReaderScan();
+  renderReader();
+}
+function onReaderTap(card, present) {
+  const at = Date.now();
+  reader.live = { ...card, at };
+  reader.liveAt = at;
+  reader.liveLeftAt = present ? 0 : at;
+  reader.recall = null;
+  reader.faceSeq = (reader.faceSeq || 0) + 1;
+  reader.recent = M.pushRecentCard(reader.recent, card, at);
+  const meta = readerCardMeta(card),
+    balance =
+      meta.transit && card.hasBalance
+        ? M.formatCardBalance(card.balance, card.currency)
+        : null;
+  text(
+    "reader-announce",
+    `识别到${meta.name}，${meta.idLabel} ${M.maskCardId(card.id)}` +
+      (balance ? `，余额 ${balance}` : ""),
+  );
+}
+// Auto-enable the Studio scan on the reader page with a ready module in Aime
+// mode and no game holding the reader.
+async function ensureReaderScan() {
+  const s = reader.status;
+  if (
+    !readerWanted() ||
+    !s?.supported ||
+    s.module !== "ready" ||
+    s.mode !== "aime" ||
+    s.gameActive ||
+    s.studioScan ||
+    reader.scanBusy ||
+    reader.modeBusy ||
+    Date.now() < reader.scanRetryAt
+  )
+    return;
+  const epoch = reader.epoch;
+  reader.scanBusy = true;
+  try {
+    const status = await api.call("action", "nfc-scan", { enabled: true });
+    if (epoch !== reader.epoch) return;
+    reader.scanOn = status?.studioScan === true;
+    if (!readerWanted()) {
+      // Left the page while the request was in flight.
+      releaseReaderScan();
+      return;
+    }
+    // Firmware declined without an error: do not re-ask on the next tick.
+    if (!reader.scanOn) reader.scanRetryAt = Date.now() + 3000;
+    reader.scanBusy = false;
+    applyReaderStatus(status);
+    if (!reader.light && !reader.lightLoading && Date.now() >= (reader.lightBackoffUntil || 0))
+      loadReaderLight();
+  } catch {
+    // Busy (game) / not ready: retry later, quietly — polling shows why.
+    if (epoch === reader.epoch) reader.scanRetryAt = Date.now() + 3000;
+  } finally {
+    if (epoch === reader.epoch) {
+      reader.scanBusy = false;
+      renderReader();
+    }
+  }
+}
+// Runs a reader control action (probe / mode / poll pref) and applies the
+// NfcStatusDto it returns.
+async function readerControl(flag, op, arg, onDone) {
+  if (reader[flag] || !readerLinked()) return;
+  const epoch = reader.epoch;
+  reader[flag] = true;
+  renderReader();
+  try {
+    const status = await api.call("action", op, arg);
+    if (epoch !== reader.epoch) return;
+    reader[flag] = false;
+    applyReaderStatus(status);
+    if (!reader.light && !reader.lightLoading && Date.now() >= (reader.lightBackoffUntil || 0))
+      loadReaderLight();
+    if (status?.supported === false)
+      toast("当前固件不支持读卡器，请升级手台固件。", true);
+    else onDone?.(reader.status);
+  } catch (e) {
+    if (epoch === reader.epoch) toast(e.message, true);
+  } finally {
+    if (epoch === reader.epoch) {
+      reader[flag] = false;
+      renderReader();
+    }
+  }
+}
+function recallReaderCard(key) {
+  const entry = reader.recent.find((c) => readerKey(c) === key);
+  reader.recall =
+    !entry || (reader.recall && readerKey(reader.recall) === key) ? null : entry;
+  reader.faceSeq = (reader.faceSeq || 0) + 1;
+  renderReader();
+}
+async function copyText(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    return;
+  } catch {
+    // Fall back for hosts without async clipboard permission.
+  }
+  const area = document.createElement("textarea");
+  area.value = value;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.append(area);
+  area.select();
+  const ok = document.execCommand("copy");
+  area.remove();
+  if (!ok) throw Error("复制失败，请手动选中卡号复制");
+}
+// ---- light (cmd 23/24/25): live-throttled apply, explicit save ----
+function readerLightFromDto(dto) {
+  return {
+    color: String(dto.color || "#7ce3c6").toLowerCase(),
+    brightness: dto.brightness,
+    flashOnTap: dto.flashOnTap === true,
+    idleMode: dto.idleMode,
+    sleepMinutes: dto.sleepMinutes,
+  };
+}
+async function loadReaderLight() {
+  if (!readerLinked() || reader.lightLoading) return;
+  const epoch = reader.epoch;
+  reader.lightLoading = true;
+  renderReader();
+  try {
+    const dto = await api.call("action", "nfc-light-get");
+    if (epoch !== reader.epoch) return;
+    reader.light = dto;
+    reader.lightApplyError = "";
+    if (dto?.supported) {
+      try {
+        reader.lightDraft = M.validateNfcLight(readerLightFromDto(dto));
+      } catch {
+        reader.lightDraft = M.nfcLightDefaults();
+      }
+      if (reader.lightDraft.idleMode !== "sleep")
+        reader.lightEffect = reader.lightDraft.idleMode;
+      reader.lightSent = JSON.stringify(reader.lightDraft);
+    }
+  } catch (e) {
+    if (epoch === reader.epoch) {
+      reader.lightApplyError = e.message;
+      reader.lightBackoffUntil = Date.now() + 2500;
+    }
+  } finally {
+    if (epoch === reader.epoch) {
+      reader.lightLoading = false;
+      renderReader();
+    }
+  }
+}
+function editReaderLight(patch) {
+  reader.lightDraft = { ...reader.lightDraft, ...patch };
+  scheduleReaderLightApply();
+  renderReader();
+}
+function previewReaderColor(color) {
+  reader.pickerPreview = color.toLowerCase();
+  scheduleReaderLightApply();
+}
+function readerLightRequest() {
+  return M.validateNfcLight({
+    ...reader.lightDraft,
+    color: reader.pickerPreview ?? reader.lightDraft.color,
+  });
+}
+function scheduleReaderLightApply() {
+  reader.lightPending = true;
+  if (reader.lightTimer || reader.lightFlight) return;
+  reader.lightTimer = setTimeout(flushReaderLight, READER_LIGHT_THROTTLE_MS);
+}
+// At most one nfc-light-apply in flight; edits made meanwhile are sent as one
+// trailing request READER_LIGHT_THROTTLE_MS later.
+async function flushReaderLight() {
+  reader.lightTimer = 0;
+  if (!reader.lightPending || reader.lightFlight) return;
+  reader.lightPending = false;
+  if (!readerLinked() || reader.light?.supported !== true) return;
+  let request;
+  try {
+    request = readerLightRequest();
+  } catch (e) {
+    reader.lightApplyError = e.message;
+    renderReader();
+    return;
+  }
+  const json = JSON.stringify(request);
+  if (json === reader.lightSent) {
+    renderReader();
+    return;
+  }
+  const epoch = reader.epoch,
+    flight = api.call("action", "nfc-light-apply", request);
+  reader.lightFlight = flight;
+  try {
+    const dto = await flight;
+    if (epoch !== reader.epoch) return;
+    reader.light = dto;
+    reader.lightSent = json;
+    reader.lightApplyError = "";
+  } catch (e) {
+    if (epoch === reader.epoch) {
+      reader.lightSent = "";
+      reader.lightApplyError = e.message;
+    }
+  } finally {
+    if (epoch === reader.epoch) {
+      reader.lightFlight = null;
+      if (reader.lightPending && !reader.lightTimer)
+        reader.lightTimer = setTimeout(
+          flushReaderLight,
+          READER_LIGHT_THROTTLE_MS,
+        );
+      renderReader();
+    }
+  }
+}
+async function saveReaderLight() {
+  if (reader.lightSaving || !readerLinked() || !reader.light?.supported) return;
+  const epoch = reader.epoch;
+  reader.lightSaving = true;
+  renderReader();
+  try {
+    // Push the latest edits to RAM before persisting them.
+    clearTimeout(reader.lightTimer);
+    reader.lightTimer = 0;
+    while (reader.lightFlight) await reader.lightFlight.catch(() => {});
+    clearTimeout(reader.lightTimer);
+    reader.lightTimer = 0;
+    if (JSON.stringify(readerLightRequest()) !== reader.lightSent) {
+      reader.lightPending = true;
+      reader.lightApplyError = "";
+    }
+    if (reader.lightPending) await flushReaderLight();
+    if (epoch !== reader.epoch) return;
+    if (reader.lightApplyError) throw Error(reader.lightApplyError);
+    const dto = await api.call("action", "nfc-light-save");
+    if (epoch !== reader.epoch) return;
+    reader.light = dto;
+    if (dto?.supported === false)
+      toast("当前固件不支持读卡器灯光，请升级手台固件。", true);
+    else if (dto?.saved === false)
+      toast("灯光已应用；手台正忙（游戏或按键占用中），请稍后再保存。", true);
+    else toast("读卡器灯光已保存到设备");
+  } catch (e) {
+    if (epoch === reader.epoch) toast(e.message, true);
+  } finally {
+    if (epoch === reader.epoch) {
+      reader.lightSaving = false;
+      renderReader();
+    }
+  }
+}
+// ---- reader bindings ----
+$("reader-probe").addEventListener("click", () =>
+  readerControl("probing", "nfc-probe", {}, (s) => {
+    // The probe runs asynchronously in firmware: toast once it settles.
+    reader.probeWatch = true;
+    if (s.module !== "probing") applyReaderStatus(s);
+  }),
+);
+$("reader-poll-pref").addEventListener("change", (e) => {
+  const pollPref = e.target.value;
+  readerControl("prefBusy", "nfc-poll-pref", { pollPref }).then(() => {
+    if (reader.status?.supported) $("reader-poll-pref").value = reader.status.pollPref;
+  });
+});
+document.querySelectorAll("[data-reader-mode]").forEach((b) =>
+  b.addEventListener("click", () => {
+    const mode = b.dataset.readerMode;
+    if (reader.status?.mode === mode) return;
+    // Entering passthrough drops studioScan in firmware.
+    if (mode === "passthrough") reader.scanOn = false;
+    readerControl("modeBusy", "nfc-mode", { mode }, (s) => {
+      const port = caps.has("com-nfc") ? currentCom?.current?.nfc : null;
+      toast(
+        s.mode === "passthrough"
+          ? `已切换到串口直通${port ? "，写卡工具请打开 " + port : ""}`
+          : "已切回 Aime 读卡器模式",
+      );
+    });
+  }),
+);
+$("reader-copy").addEventListener("click", async () => {
+  const shown = readerShownCard();
+  if (!readerModuleReady()) return toast("未检测到读卡器模块", true);
+  if (!shown) return toast("当前未识别到卡片", true);
+  try {
+    await copyText(shown.card.id);
+    toast(`已复制${readerCardMeta(shown.card).idLabel}：${shown.card.id}`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+$("reader-recent-clear").addEventListener("click", () => {
+  reader.recent = [];
+  reader.recall = reader.live = null;
+  reader.liveLeftAt = 0;
+  text("reader-announce", "已清空最近刷卡");
+  renderReader();
+});
+$("reader-open-color").addEventListener("click", () => {
+  pickerTarget = "reader";
+  reader.pickerOrigin = null;
+  reader.pickerPreview = null;
+  setPickerColor(reader.lightDraft.color);
+  reader.pickerOrigin = reader.lightDraft.color;
+  $("color-picker").querySelector("details").open = false;
+  $("color-picker").showModal();
+});
+$("reader-light-brightness").addEventListener("input", (e) => {
+  text("reader-brightness-value", e.target.value + "%");
+  editReaderLight({ brightness: Number(e.target.value) });
+});
+$("reader-flash-on-tap").addEventListener("change", (e) =>
+  editReaderLight({ flashOnTap: e.target.checked }),
+);
+$("reader-keep-on").addEventListener("change", (e) =>
+  editReaderLight({ idleMode: e.target.checked ? reader.lightEffect : "sleep" }),
+);
+document.querySelectorAll("[data-reader-effect]").forEach((b) =>
+  b.addEventListener("click", () => {
+    reader.lightEffect = b.dataset.readerEffect;
+    editReaderLight({ idleMode: reader.lightEffect });
+  }),
+);
+$("reader-sleep-minutes").addEventListener("change", (e) =>
+  editReaderLight({ sleepMinutes: Number(e.target.value) }),
+);
+$("reader-light-save").addEventListener("click", saveReaderLight);
+/* DEV_PREVIEW_START */
+// Mock host only (contract §4.4.5): hint("nfc-tap") / hint("nfc-module").
+const READER_SIM_CARDS = Object.freeze({
+  aime_mifare: { type: "aime_mifare", id: "04A2B9C1D23F80" },
+  aic: { type: "aic", id: "012E4CD8B1A3F097" },
+  tunion: {
+    type: "tunion",
+    id: "3104400012345678901",
+    hasBalance: true,
+    balance: 1250,
+    currency: "CNY",
+  },
+  suica: {
+    type: "suica",
+    id: "01010312A4B5C6D7",
+    hasBalance: true,
+    balance: 2480,
+    currency: "JPY",
+  },
+  unknown: { type: "unknown", id: "5A3C91E7" },
+});
+document.querySelectorAll("#reader-sim-bar button").forEach((b) =>
+  b.addEventListener("click", () => {
+    if (b.dataset.simCard)
+      simulate("nfc-tap", READER_SIM_CARDS[b.dataset.simCard]);
+    if (b.dataset.simModule) simulate("nfc-module", b.dataset.simModule);
+    pollReader();
+  }),
+);
+/* DEV_PREVIEW_END */
+$("reader-face-img").addEventListener("error", (e) => {
+  // Missing artwork: fall back to the generic face for this file.
+  e.target.dataset.broken = e.target.getAttribute("src") || "";
+  renderReader();
+});
+// Keep the "card left" hold timer moving even between polls.
+setInterval(() => {
+  if (page === "reader" && reader.live && reader.liveLeftAt) renderReader();
+}, 1000);
+
 // ---- multi-controller guidance ----
 bind("open-role-wizard", async () => openRoleWizard());
 $("role-wizard-close").addEventListener("click", () =>
@@ -5283,7 +6441,7 @@ run(async () => {
   // Host capabilities (desktop vs. future Web tuning page) decide which
   // desktop-only cards exist even before a device is connected.
   await api.ready;
-  caps = Caps.capabilities(backend, api.capabilities);
+  recomputeCaps();
   controls();
   comAvailable = !!(await api.call("com-capabilities"))?.available;
   // Hosts may return null (nothing stored yet) or a stale/invalid file; the

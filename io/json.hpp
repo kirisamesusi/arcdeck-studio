@@ -16,12 +16,13 @@ struct Json {
   std::variant<std::nullptr_t, bool, double, std::string, Array, Object> value{};
 
   Json() = default;
+  Json(std::nullptr_t) : value(nullptr) {}
   Json(bool v) : value(v) {}
   Json(double v) : value(v) {}
   Json(int v) : value(double(v)) {}
   Json(unsigned v) : value(double(v)) {}
   Json(size_t v) : value(double(v)) {}
-  Json(const char *v) : value(std::string(v)) {}
+  Json(const char *v) : value(v ? std::variant<std::nullptr_t, bool, double, std::string, Array, Object>(std::string(v)) : std::variant<std::nullptr_t, bool, double, std::string, Array, Object>(nullptr)) {}
   Json(std::string v) : value(std::move(v)) {}
   Json(Array v) : value(std::move(v)) {}
   Json(Object v) : value(std::move(v)) {}

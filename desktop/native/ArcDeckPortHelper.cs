@@ -27,6 +27,7 @@ public class Inventory {
 public class Request {
     public int schema = 1, role;
     public string serial, managementPort, primeId, primePort;
+    public bool includeNfc;
     public Inventory inventory;
 }
 public class Change {
@@ -34,7 +35,7 @@ public class Change {
 }
 public class Plan {
     public int role;
-    public string serial, managementId, touch, lighting, management;
+    public string serial, managementId, touch, lighting, management, nfc;
     public List<Change> changes = new List<Change>();
     public List<int> stale = new List<int>(), claims = new List<int>();
     public bool needsAdmin;
@@ -72,7 +73,7 @@ public static class Planner {
         foreach(var p in inv.ports) Number(p.port);
         if(inv.reserved.Concat(inv.live).Any(n=>n<1 || n>4096)) throw new Exception("系统端口记录无效");
         var plan=new Plan {role=r.role,touch=r.role==1?"COM3":"COM4"};
-        var taken=new HashSet<int>(inv.reserved.Concat(inv.live).Concat(inv.ports.Select(p=>Number(p.port))).Concat(new[]{3,4,21,22}));
+        var taken=new HashSet<int>(inv.reserved.Concat(inv.live).Concat(inv.ports.Select(p=>Number(p.port))).Concat(new[]{1,2,3,4,21,22}));
         Func<string> allocate=()=> {for(int n=30;n<=4096;n++) if(taken.Add(n)) return "COM"+n; throw new Exception("COM30 以上没有可用编号");};
         var devices=SelectPorts(r,plan);
         var own=new HashSet<string>(devices.Select(p=>p.Item1.id),StringComparer.OrdinalIgnoreCase);
@@ -89,6 +90,16 @@ public static class Planner {
             if(pair.Item1.port!=destination || pair.Item1.friendly!=friendly)
                 plan.changes.Add(new Change {id=pair.Item1.id,from=pair.Item1.port,to=destination,label=pair.Item1.label,kind=pair.Item3,friendly=friendly});
         }
+        if(!r.includeNfc) {
+            // COM1/COM2 belong to the card readers (or the motherboard). Without an
+            // explicit NFC opt-in we never rewrite or release them, not even when
+            // one of our own interfaces currently sits there.
+            var guarded=plan.changes.FirstOrDefault(c=>{int a=Number(c.from),b=Number(c.to);return a==1||a==2||b==1||b==2;});
+            if(guarded!=null) {
+                var at=Number(guarded.from)<=2?guarded.from:guarded.to;
+                throw new Exception(at+" 当前被「"+(guarded.label??guarded.id)+"」占用；未纳管读卡器时不会改写或释放 COM1/COM2，请先在设备管理器中将该接口改到其他编号，或开启读卡器纳管后重试");
+            }
+        }
         foreach(int n in TargetNumbers(plan)) {
             var owners=inv.ports.Where(p=>Number(p.port)==n).ToList();
             if(inv.live.Contains(n) && !owners.Any(p=>p.present && !p.disabled)) throw new Exception("COM"+n+" 正被无法识别的驱动使用，未修改任何端口");
@@ -99,7 +110,7 @@ public static class Planner {
         return plan;
     }
     public static IEnumerable<int> TargetNumbers(Plan plan) {
-        return new[]{plan.touch,plan.lighting,plan.management}.Where(p=>p!=null).Select(Number);
+        return new[]{plan.touch,plan.lighting,plan.management,plan.nfc}.Where(p=>p!=null).Select(Number);
     }
     static Tuple<Port,string,string,string>[] SelectPorts(Request r,Plan plan) {
         var inv=r.inventory;
@@ -114,7 +125,10 @@ public static class Planner {
                 throw new Exception("未识别到指定的 PRIME Touch 虚拟串口");
             primeTouch=port;
             list.Add(Tuple.Create(port,plan.touch,"touch","PRIME Touch "+r.role+"P"));
-            if(r.serial==null) return list.ToArray();
+            if(r.serial==null) {
+                if(r.includeNfc) throw new Exception("设备身份无效");
+                return list.ToArray();
+            }
         }
         if(r.serial==null || !Regex.IsMatch(r.serial,"^[0-9A-Fa-f]{16}$")) throw new Exception("设备身份无效");
         Number(r.managementPort);
@@ -122,14 +136,14 @@ public static class Planner {
         var siblings=inv.ports.Where(p=>String.Equals(p.parent,parent,StringComparison.OrdinalIgnoreCase) && p.present).ToList();
         Func<string,Port> find=mi=> {
             var found=siblings.Where(p=>Regex.IsMatch(p.id,"^USB\\\\VID_AFF1&PID_"+(r.role==1?"52A5":"52A6")+"&MI_"+mi+"\\\\",RegexOptions.IgnoreCase)).ToList();
-            if(found.Count!=1) throw new Exception("没有完整识别同一块板的三个接口，请重新插拔设备后重试");
+            if(found.Count!=1) throw new Exception("没有完整识别同一块板的接口，请重新插拔设备后重试");
             return found[0];
         };
         var manager=find("02"); var light=find("04");
         if(!String.Equals(manager.port,r.managementPort,StringComparison.OrdinalIgnoreCase)) throw new Exception("管理接口身份不一致，请重新连接");
         if(primeTouch==null) {
             var game=find("00");
-            if(siblings.Count!=3 || siblings.Any(p=>p.disabled)) throw new Exception("设备接口不完整或已禁用");
+            if(game.disabled || manager.disabled || light.disabled) throw new Exception("设备接口不完整或已禁用");
             list.Add(Tuple.Create(game,plan.touch,"touch","ArcDeck "+r.role+"P 触摸"));
         } else if(manager.disabled || light.disabled) {
             throw new Exception("设备接口不完整或已禁用");
@@ -140,6 +154,12 @@ public static class Planner {
         plan.management=Number(manager.port)>=30 && inv.ports.Count(p=>p.port==manager.port)==1 ? manager.port : null;
         list.Add(Tuple.Create(manager,plan.management,"management","ArcDeck "+r.role+"P 管理"));
         list.Add(Tuple.Create(light,plan.lighting,"lighting","ArcDeck "+r.role+"P 灯光"));
+        if(r.includeNfc) {
+            var nfc=find("09");
+            if(nfc.disabled) throw new Exception("读卡器接口已禁用");
+            plan.nfc=r.role==1?"COM1":"COM2";
+            list.Add(Tuple.Create(nfc,plan.nfc,"nfc","ArcDeck "+r.role+"P 读卡器"));
+        }
         return list.ToArray();
     }
     public static string Fingerprint(Inventory i) {
@@ -310,11 +330,16 @@ public static class Program {
         var dir=new DirectoryInfo(Path.GetDirectoryName(input));while(dir!=null){if((dir.Attributes&FileAttributes.ReparsePoint)!=0)throw new Exception("任务目录不能是链接");dir=dir.Parent;}
         if((File.GetAttributes(input)&FileAttributes.ReparsePoint)!=0 || new FileInfo(input).Length>4*1024*1024)throw new Exception("任务文件无效");
     }
+    // The host always writes UTF-8 JSON; Console.In would decode with the ANSI
+    // code page and mangle Chinese friendly names (breaking idempotence).
+    public static Request ReadRequest(Stream input) {
+        using(var reader=new StreamReader(input,new UTF8Encoding(false),true)) return json.Deserialize<Request>(reader.ReadToEnd());
+    }
     public static int Main(string[] args) {
         Console.OutputEncoding=new UTF8Encoding(false);
         try {
             if(args.Length==1 && args[0]=="--inventory") {using(var sys=new WindowsPorts())Console.Write(json.Serialize(sys.Scan()));return 0;}
-            if(args.Length==1 && args[0]=="--plan") {Console.Write(json.Serialize(Planner.Build(json.Deserialize<Request>(Console.In.ReadToEnd()))));return 0;}
+            if(args.Length==1 && args[0]=="--plan") {Console.Write(json.Serialize(Planner.Build(ReadRequest(Console.OpenStandardInput()))));return 0;}
             if(args.Length==1 && args[0]=="--self-test") {HelperTests.Run();Console.Write("SELF TEST PASS");return 0;}
             if(args.Length!=4 || (args[0]!="--apply" && args[0]!="--elevate")) throw new Exception("不支持的操作");
             ValidatePaths(args[1],args[2]);

@@ -2,6 +2,7 @@
 #include "studio_config.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <shellapi.h>
 
 namespace arcdeck {
@@ -114,6 +115,21 @@ Json current_ports(const Json &scan, const Board &board, bool require_touch = tr
   if (current.object().size() != expected || current.get("management").string() != utf8(board.management))
     throw std::runtime_error(require_touch ? "未完整识别当前板卡的三个 COM 接口" : "未完整识别当前板卡的灯光与管理 COM 接口");
   return current;
+}
+
+std::optional<std::string> find_mi09(const Json &scan, const Board &board) {
+  const auto parent = std::wstring(L"USB\\VID_AFF1&PID_") + (board.role == 1 ? L"52A5\\" : L"52A6\\") + board.serial;
+  std::optional<std::string> found;
+  for (const auto &port : scan.get("ports").array()) {
+    if (!port.get("present").boolean() || upper(wide(port.get("parent").string())) != parent) continue;
+    const auto id = upper(wide(port.get("id").string()));
+    if (id.find(L"&MI_09\\") == std::wstring::npos) continue;
+    if (found || port.get("disabled").boolean()) return std::nullopt;
+    const auto &name = port.get("port").string();
+    if (name.empty()) return std::nullopt;
+    found = name;
+  }
+  return found;
 }
 
 void save_text(const Path &file, const std::string &text) {
@@ -349,6 +365,59 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
     actual = decode_delay(channel_.request(18));
     actual["saved"] = !actual.get("dirty").boolean();
     return actual;
+  }
+  if (name == "nfc-status" || name == "nfc-probe" || name == "nfc-mode" ||
+      name == "nfc-poll-pref" || name == "nfc-scan") {
+    const auto &nfc_cap = info_.get("nfc");
+    if (!std::holds_alternative<double>(nfc_cap.value) || nfc_cap.number() != 1)
+      return unsupported_nfc_status();
+    try {
+      if (name != "nfc-status") {
+        Bytes ctrl;
+        if (name == "nfc-probe") ctrl = encode_nfc_control("probe", arg);
+        else if (name == "nfc-mode") ctrl = encode_nfc_control("mode", arg.get("mode"));
+        else if (name == "nfc-poll-pref") ctrl = encode_nfc_control("pollPref", arg.get("pollPref"));
+        else ctrl = encode_nfc_control("studioScan", arg.get("enabled"));
+        channel_.request(22, ctrl);
+      }
+      return decode_nfc_status(channel_.request(21));
+    } catch (const DeviceStatus &e) {
+      if (e.status == 1) return unsupported_nfc_status();
+      throw;
+    }
+  }
+  if (name == "nfc-light-get" || name == "nfc-light-apply" || name == "nfc-light-save") {
+    const auto &nfc_cap = info_.get("nfc");
+    if (!std::holds_alternative<double>(nfc_cap.value) || nfc_cap.number() != 1)
+      return Object{{"supported", false}};
+    try {
+      if (name == "nfc-light-get") return decode_nfc_light(channel_.request(23));
+      if (name == "nfc-light-apply") {
+        const auto payload = encode_nfc_light(arg);
+        channel_.request(24, payload);
+        auto actual = decode_nfc_light(channel_.request(23));
+        if (encode_nfc_light(actual) != payload) throw std::runtime_error("读卡器灯光配置读回不一致");
+        return actual;
+      }
+      bool busy = false;
+      try {
+        const Maintenance maintenance(channel_);
+        channel_.request(25, {}, 2000);
+      } catch (const DeviceStatus &e) {
+        if (e.status == 1) return Object{{"supported", false}};
+        if (e.status == 3) busy = true;
+        else throw;
+      }
+      auto actual = decode_nfc_light(channel_.request(23));
+      if (busy) {
+        actual["saved"] = false;
+        actual["dirty"] = true;
+      }
+      return actual;
+    } catch (const DeviceStatus &e) {
+      if (e.status == 1) return Object{{"supported", false}};
+      throw;
+    }
   }
   if (name == "calibrate" || name.starts_with("psoc-link-")) {
     if (backend_ != "curva" || info_.get("psocLink").null() || info_.get("psocLink").integer() != 1) {
@@ -638,24 +707,42 @@ Json StudioBackend::com(std::string_view op, const Json &arg) {
     ? &prime_->device() : nullptr;
   const bool has_rp = channel_.connected() && !board_.serial.empty();
   const bool combo = touch && has_rp;
-  const auto read_current = [&](const Json &scan) -> Json {
+  const auto fw_nfc_ready = [&]() -> bool {
+    if (!has_rp) return false;
+    try {
+      const auto nfc = action("nfc-status", {});
+      return !nfc.get("supported").null() && nfc.get("supported").boolean() &&
+             nfc.get("module").string() == "ready";
+    } catch (const std::exception &) {
+      return false;
+    }
+  };
+  const auto read_current = [&](const Json &scan, bool nfc_ready) -> Json {
     if (combo) {
       auto rp = current_ports(scan, board_, false);
-      return Object{{"touch", utf8(touch->port)}, {"lighting", rp.get("lighting")}, {"management", rp.get("management")}};
+      const auto mi09 = nfc_ready ? find_mi09(scan, board_) : std::nullopt;
+      return Object{{"touch", utf8(touch->port)}, {"lighting", rp.get("lighting")},
+                    {"management", rp.get("management")}, {"nfc", mi09 ? Json(*mi09) : Json(nullptr)}};
     }
-    if (touch) return Object{{"touch", utf8(touch->port)}};
-    return current_ports(scan, board_, true);
+    if (touch) return Object{{"touch", utf8(touch->port)}, {"nfc", nullptr}};
+    auto rp = current_ports(scan, board_, true);
+    const auto mi09 = nfc_ready ? find_mi09(scan, board_) : std::nullopt;
+    rp["nfc"] = mi09 ? Json(*mi09) : Json(nullptr);
+    return rp;
   };
   if (op == "com-current") {
     if (!available) return {};
-    if (combo) {
-      return Object{{"current", read_current(port_helper(helper_, {L"--inventory"}))},
-        {"serial", serial()}, {"role", board_.role}};
+    if (combo || (curva && has_rp)) {
+      const auto scan = port_helper(helper_, {L"--inventory"});
+      auto current = read_current(scan, fw_nfc_ready());
+      const bool nfc_ready = !current.get("nfc").null();
+      return Object{{"current", std::move(current)}, {"serial", serial()}, {"role", board_.role},
+                    {"nfcReady", nfc_ready}};
     }
-    if (touch) return Object{{"current", Object{{"touch", utf8(touch->port)}}}, {"role", board_.role}};
-    if (!curva || !has_rp) return {};
-    return Object{{"current", current_ports(port_helper(helper_, {L"--inventory"}), board_)},
-      {"serial", serial()}, {"role", board_.role}};
+    if (touch)
+      return Object{{"current", Object{{"touch", utf8(touch->port)}, {"nfc", nullptr}}},
+                    {"role", board_.role}, {"nfcReady", false}};
+    return {};
   }
   if (!available || (!curva && !touch)) throw std::runtime_error("COM 适配需要端口助手和可用的游戏串口");
   if (game() || (touch && prime_game_active(*touch))) throw std::runtime_error("请关闭游戏后再适配 COM 口");
@@ -663,9 +750,10 @@ Json StudioBackend::com(std::string_view op, const Json &arg) {
     throw std::runtime_error("请先保存角色并重启手台，再适配 COM 口");
   if (op == "com-preview") {
     auto scan = port_helper(helper_, {L"--inventory"});
-    const auto current = read_current(scan);
+    const auto current = read_current(scan, fw_nfc_ready());
+    const bool include_nfc = !current.get("nfc").null();
     const auto role = touch && !board_.role ? arg.integer(1, 2) : unsigned(board_.role);
-    Json request = Object{{"schema", 1}, {"role", role}, {"inventory", std::move(scan)}};
+    Json request = Object{{"schema", 1}, {"role", role}, {"includeNfc", include_nfc}, {"inventory", std::move(scan)}};
     if (touch) {
       request["primeId"] = utf8(touch->port_instance);
       request["primePort"] = utf8(touch->port);
@@ -685,22 +773,33 @@ Json StudioBackend::com(std::string_view op, const Json &arg) {
     throw std::runtime_error("COM 适配方案已过期，请重新预览");
   const auto &request = review.get("request"), &plan = review.get("plan");
   const bool req_prime = !request.get("primeId").null(), req_rp = !request.get("serial").null();
+  const bool req_nfc = !request.get("includeNfc").null() && request.get("includeNfc").boolean();
   if (req_prime != bool(touch) || req_rp != (curva || combo) ||
       (req_prime && (request.get("primeId").string() != utf8(touch->port_instance) ||
                      request.get("primePort").string() != utf8(touch->port))) ||
       (req_rp && (request.get("serial").string() != serial() || request.get("managementPort").string() != path_ ||
-                  request.get("role").integer() != unsigned(board_.role))))
+                  request.get("role").integer() != unsigned(board_.role))) ||
+      (req_nfc && (!has_rp || !fw_nfc_ready())))
     throw std::runtime_error("COM 适配目标已变化");
+  // A plan that migrates COM1/COM2 for the reader is only valid while cmd 21
+  // still reports module == ready over the management port we are about to use.
+  const auto require_nfc_ready = [&] {
+    if (req_nfc && (!channel_.connected() || serial() != request.get("serial").string() || !fw_nfc_ready()))
+      throw std::runtime_error("读卡器模块已断开或未就绪，未修改任何端口，请重新预览");
+  };
   if (!plan.get("needsAdmin").boolean()) {
+    Json fast;
     try {
       Json live_request = request;
       const auto live_inv = port_helper(helper_, {L"--inventory"});
       live_request["inventory"] = live_inv;
       const auto live_plan = port_helper(helper_, {L"--plan"}, live_request);
-      if (live_plan.get("needsAdmin").boolean())
+      if (live_plan.get("needsAdmin").boolean() ||
+          live_plan.get("nfc").null() != plan.get("nfc").null() ||
+          (!plan.get("nfc").null() && live_plan.get("nfc").string() != plan.get("nfc").string()))
         throw std::runtime_error("COM 端口状态已变化，请重新预览");
       const auto &live_nums = live_inv.get("live").array();
-      for (const char *key : {"touch", "lighting", "management"}) {
+      for (const char *key : {"touch", "lighting", "management", "nfc"}) {
         const auto &val = live_plan.get(key);
         if (val.null()) continue;
         const auto s = val.string();
@@ -711,11 +810,16 @@ Json StudioBackend::com(std::string_view op, const Json &arg) {
           if (entry.integer() == num) { online = true; break; }
         if (!online) throw std::runtime_error("COM 端口状态已变化，请重新预览");
       }
-      return Object{{"ok", true}, {"plan", live_plan}, {"reconnected", true}, {"message", "端口已经适配"}};
+      fast = Object{{"ok", true}, {"plan", live_plan}, {"reconnected", true}, {"message", "端口已经适配"}};
     } catch (const std::exception &) {
       throw std::runtime_error("COM 端口状态已变化，请重新预览");
     }
+    require_nfc_ready();
+    return fast;
   }
+  // Last cmd 21 check over the still-open management port before it is closed
+  // for the elevation prompt (the helper itself cannot talk to the firmware).
+  require_nfc_ready();
   const auto board = board_;
   const auto original_path = path_;
   const auto original_touch = touch ? *touch : Prime{};

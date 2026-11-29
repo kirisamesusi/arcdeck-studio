@@ -18,6 +18,9 @@
 #define PIN_LED_STATUS 16
 #define PIN_PSOC_UART_RX 1
 #define PIN_PSOC_XRES 2
+#define PIN_NFC_UART_RX 4
+#define PIN_NFC_UART_TX 5
+#define PIN_NFC_LED_DIN 6
 #define PIN_GAME_UART_TX 20
 #define PIN_GAME_UART_RX 21
 
@@ -39,7 +42,8 @@
 #endif
 #define BOARD_USED_PINS(X)                                                     \
   BOARD_BUTTON_PINS(X) X(PIN_LED_WS2812) X(PIN_LED_STATUS)                      \
-  X(PIN_GAME_UART_TX) X(PIN_GAME_UART_RX) BOARD_PSOC_PINS(X)
+  X(PIN_GAME_UART_TX) X(PIN_GAME_UART_RX) BOARD_PSOC_PINS(X)                     \
+  X(PIN_NFC_UART_RX) X(PIN_NFC_UART_TX) X(PIN_NFC_LED_DIN)
 
 #define BOARD_GPIO_RANGE(pin)                                                   \
   _Static_assert((pin) >= 0 && (pin) < 30, #pin " must be a valid RP2040 GPIO");

@@ -11,6 +11,8 @@
 #include "hardware/watchdog.h"
 #include "io_compat.h"
 #include "lighting.h"
+#include "nfc_light.h"
+#include "nfc_reader.h"
 #include "pico/bootrom.h"
 #include "pico/stdlib.h"
 #include "pico/unique_id.h"
@@ -22,6 +24,7 @@
 #define LED_WS2812_SM 0
 #define STATUS_LED_SM 1
 #define CFG_OFFSET (PICO_FLASH_SIZE_BYTES - 8192)
+#define MGMT_TIMEOUT_MS 5000u
 Config config;
 uint8_t boot_role;
 static MgmtParser management;
@@ -85,6 +88,13 @@ static bool game_busy(uint32_t now) {
          (light_runtime.seen && !light_runtime.closed &&
           now - light_runtime.last < 1000);
 }
+/* Flash erase/program and reboot run with interrupts off and stall the PN532
+   link, so they are refused while a game is using the CDC3 card reader too.
+   Kept separate from game_busy(): NFC activity must not suppress HID keys or
+   switch the button lights to game mode. */
+static bool flash_busy(uint32_t now) {
+  return game_busy(now) || nfc_reader_game_active(now);
+}
 static void wr32(uint8_t *p, uint32_t v) {
   for (int i = 0; i < 4; i++)
     p[i] = v >> (8 * i);
@@ -138,12 +148,14 @@ static void load_config(void) {
   }
   persisted_config = config;
   lighting_defaults(&light_policy);
+  nfc_light_load_defaults();
   button_delay_ms = 0;
   touch_delay_ms = 0;
   if (va || vb) {
     const uint8_t *p =
         (const uint8_t *)(XIP_BASE + CFG_OFFSET + loaded_slot * 4096 + 140);
     lighting_record_decode(&light_policy, p);
+    nfc_light_record_decode(p + 52);
     const uint8_t *link = p + 20;
     uint32_t baud = rd32(link + 4);
     if (!memcmp(link, "CVU1", 4) && rd32(link + 8) == crc32(link, 8) &&
@@ -180,6 +192,7 @@ static bool save_record(const Config *record_config) {
   page[182] = touch_delay_ms;
   page[183] = touch_delay_ms >> 8;
   wr32(page + 184, crc32(page + 176, 8));
+  nfc_light_record_encode(page + 192);
   int slot = 1 - loaded_slot;
   /* Only core 0 is running. Interrupts are disabled while XIP is unavailable.
      The other sector remains valid if power fails during erase/program. */
@@ -189,17 +202,18 @@ static bool save_record(const Config *record_config) {
   restore_interrupts(ints);
   Config check;
   uint32_t seq;
-  if (!record_read(slot, &check, &seq))
-    return false;
-  const uint8_t *policy =
-      (const uint8_t *)(XIP_BASE + CFG_OFFSET + slot * 4096 + 140);
-  if (memcmp(policy, page + 140, 16) || memcmp(policy + 20, page + 160, 12) ||
-      memcmp(policy + 36, page + 176, 12))
+  /* Compare the whole programmed page, CVR1 (0..136) included: a failed
+     erase/program can leave an older CRC-valid record that record_read()
+     would accept. Unused gaps are 0xff in both the page and erased flash. */
+  const uint8_t *written =
+      (const uint8_t *)(XIP_BASE + CFG_OFFSET + slot * 4096);
+  if (memcmp(written, page, sizeof page) || !record_read(slot, &check, &seq))
     return false;
   sequence = seq;
   loaded_slot = slot;
   persisted_config = check;
   light_dirty = false;
+  nfc_light_saved();
   delay_dirty = false;
 #if !ARCDECK_PRIME_KEYS
   link_dirty = false;
@@ -302,8 +316,7 @@ static void inputs_configure(void) {
 }
 static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
                    void *ctx) {
-  (void)ctx;
-  uint32_t now = to_ms_since_boot(get_absolute_time());
+  uint32_t now = *(const uint32_t *)ctx;
   mgmt_ms = now;
   // The management payload reserves one byte for status. snprintf also needs
   // one byte for a terminator, which is excluded from the transmitted JSON.
@@ -324,7 +337,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
 #else
                    "\"psocLink\":1,\"touchSupported\":1,\"touchModel\":161"
 #endif
-                   "}",
+                   ",\"nfc\":1}",
         arcdeck_fw_product, arcdeck_fw_meta.version, id, PICO_FLASH_SIZE_BYTES,
         boot_role);
     if (written < 0 || (size_t)written >= sizeof out)
@@ -375,7 +388,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     break;
 #endif
   case 6:
-    if (!maintenance)
+    if (!maintenance || flash_busy(now))
       status = 3;
     else if (!save_config())
       status = 5;
@@ -410,7 +423,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   case 10:
     if (n != 1 || p[0] > 1)
       status = 2;
-    else if (p[0] && (game_busy(now) || buttons))
+    else if (p[0] && (flash_busy(now) || buttons))
       status = 3;
     else {
       maintenance = p[0];
@@ -443,7 +456,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     break;
   }
   case 13:
-    if (!maintenance)
+    if (!maintenance || flash_busy(now))
       status = 3;
     else if (light_dirty && !save_record(&persisted_config))
       status = 5;
@@ -468,7 +481,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     }
     break;
   case 16:
-    if (!maintenance)
+    if (!maintenance || flash_busy(now))
       status = 3;
     else if (n)
       status = 2;
@@ -479,7 +492,8 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   case 17:
     if (n)
       status = 2;
-    else if (!maintenance || game_busy(now) || dirty || config.role == boot_role)
+    else if (!maintenance || flash_busy(now) || dirty ||
+             config.role == boot_role)
       status = 3;
     else {
       reply(cmd, seq, 0, NULL, 0);
@@ -523,11 +537,42 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     }
     break;
   case 20:
-    if (!maintenance)
+    if (!maintenance || flash_busy(now))
       status = 3;
     else if (n)
       status = 2;
     else if (delay_dirty && !save_record(&persisted_config))
+      status = 5;
+    break;
+  case 21:
+    if (n)
+      status = 2;
+    else {
+      nfc_reader_status(out, now);
+      len = NFC_STATUS_SIZE;
+    }
+    break;
+  case 22:
+    status = n == 2 ? nfc_reader_control(p[0], p[1], now) : 2;
+    break;
+  case 23:
+    if (n)
+      status = 2;
+    else {
+      nfc_light_status(out, now, nfc_reader_game_active(now));
+      len = NFC_LIGHT_STATUS_SIZE;
+    }
+    break;
+  case 24:
+    if (!nfc_light_apply(p, n, now))
+      status = 2;
+    break;
+  case 25:
+    if (n)
+      status = 2;
+    else if (!maintenance || flash_busy(now))
+      status = 3;
+    else if (nfc_light_dirty() && !save_record(&persisted_config))
       status = 5;
     break;
   default:
@@ -950,6 +995,8 @@ static void leds_init(void) {
   channel_config_set_dreq(&dc, pio_get_dreq(pio0, LED_WS2812_SM, true));
   dma_channel_configure(led_dma, &dc, &pio0->txf[LED_WS2812_SM], led_pixels, 0,
                         false);
+  pio_sm_claim(pio0, NFC_LIGHT_SM);
+  ws2812_init(NFC_LIGHT_SM, PIN_NFC_LED_DIN, off);
 }
 static void status_led_tick(uint32_t now) {
   if (now - status_led_last < 10 || pio_sm_is_tx_fifo_full(pio0, STATUS_LED_SM))
@@ -964,7 +1011,8 @@ static void leds_tick(uint32_t now) {
   if (!maintenance)
     io_fade_tick(&io_fade, rgb, now);
   uint8_t state = lighting_state(&light_policy, &light_runtime, now,
-                                 game_busy(now), live && now - mgmt_ms < 5000);
+                                 game_busy(now),
+                                 live && now - mgmt_ms < MGMT_TIMEOUT_MS);
   if (fade.active && !maintenance) {
     uint32_t elapsed = now - fade.at;
     if (elapsed > fade.ms)
@@ -1015,6 +1063,7 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
     gn = 0;
 #endif
   } else if (itf == 1) {
+    nfc_reader_stop_studio();
     light_runtime.detection_session = false;
     live = false;
     management.used = 0;
@@ -1026,9 +1075,13 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
     if (!hid_game)
       lighting_closed(&light_runtime, now);
     memset(&lp[0], 0, sizeof lp[0]);
+  } else if (itf == NFC_CDC_PORT) {
+    nfc_reader_disconnected();
   }
 }
 void tud_umount_cb(void) {
+  nfc_reader_stop_studio();
+  nfc_reader_disconnected();
   memset(&light_runtime, 0, sizeof light_runtime);
   maintenance = live = false;
 #if !ARCDECK_PRIME_KEYS
@@ -1128,9 +1181,11 @@ int main(void) {
   gpio_set_function(PIN_GAME_UART_RX, GPIO_FUNC_UART);
   gpio_pull_up(PIN_GAME_UART_RX);
   leds_init();
+  uint32_t tick = to_ms_since_boot(get_absolute_time()), stream = 0;
+  nfc_light_init(tick);
+  nfc_reader_init(tick);
   tusb_init();
   watchdog_enable(2000, true);
-  uint32_t tick = to_ms_since_boot(get_absolute_time()), stream = 0;
 #if !ARCDECK_PRIME_KEYS
   uint32_t game_tick = 0;
 #endif
@@ -1140,6 +1195,14 @@ int main(void) {
     watchdog_update();
     tud_task();
     uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (now - mgmt_ms > MGMT_TIMEOUT_MS) {
+      nfc_reader_stop_studio();
+      live = false;
+      if (maintenance) {
+        maintenance = false;
+        stop_lights();
+      }
+    }
 #if !ARCDECK_PRIME_KEYS
     static uint32_t dropped, errors;
     if (dropped != uart_dropped || errors != uart_errors) {
@@ -1170,7 +1233,7 @@ int main(void) {
         uint32_t n = tud_cdc_n_read(port, b, sizeof b);
         for (uint32_t i = 0; i < n; i++) {
           if (port == 1)
-            mgmt_feed(&management, b[i], now, manage, NULL);
+            mgmt_feed(&management, b[i], now, manage, &now);
           else if (port == 2)
             light_feed(0, b[i], now);
 #if !ARCDECK_PRIME_KEYS
@@ -1186,13 +1249,6 @@ int main(void) {
       light_tx_tail = (light_tx_tail + 1) & 511;
     }
     io_tick(now);
-    if (now - mgmt_ms > 5000) {
-      live = false;
-      if (maintenance) {
-        maintenance = false;
-        stop_lights();
-      }
-    }
     if (now != tick) {
       uint32_t elapsed = now - tick;
       tick = now;
@@ -1285,6 +1341,8 @@ int main(void) {
     }
     leds_tick(now);
     status_led_tick(now);
+    nfc_reader_task(now);
+    nfc_light_task(now, nfc_reader_game_active(now));
     if (restart_at && (int32_t)(now - restart_at) >= 0)
       watchdog_reboot(0, 0, 1);
     if (boot_at && (int32_t)(now - boot_at) >= 0)

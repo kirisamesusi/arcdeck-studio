@@ -163,5 +163,115 @@ public static class HelperTests {
             Check(!fake.events.Contains("write") && !fake.events.Contains("release") && !fake.events.Contains("claim"),"post-disable live occupant does zero writes");
             Check(fake.data.ports.All(p=>!p.disabled) && Planner.Fingerprint(fake.Scan())==Planner.Fingerprint(r.inventory),"post-disable live occupant re-enabled all ports");
         }
+        foreach(int role in new[]{1,2}) {
+            // 4-CDC firmware enumerates MI_09; when includeNfc=false it is untouched even if disabled or on COM1/COM2.
+            var r=Fixture(role);
+            string parent="USB\\VID_AFF1&PID_"+(role==1?"52A5":"52A6")+"\\"+r.serial;
+            var nfcPort=new Port {
+                id=parent.Substring(0,parent.LastIndexOf('\\'))+"&MI_09\\7&TEST&0&09",
+                parent=parent,
+                port="COM37",
+                present=true,
+                disabled=true,
+                label="USB Serial Device (COM37)"
+            };
+            r.inventory.ports.Add(nfcPort);
+            r.inventory.reserved=r.inventory.reserved.Concat(new[]{37}).ToArray();
+            r.inventory.live=r.inventory.live.Concat(new[]{37}).ToArray();
+            var noNfcPlan=Planner.Build(r);
+            Check(noNfcPlan.nfc==null,"includeNfc=false leaves plan.nfc null");
+            Check(!noNfcPlan.changes.Any(c=>c.id==nfcPort.id),"includeNfc=false does not touch MI_09");
+            Check(Planner.Build(r).changes.All(c=>c.kind!="nfc"),"no nfc change when includeNfc=false");
+
+            // Enabling includeNfc refuses a disabled MI_09, and succeeds once MI_09 is enabled.
+            r.includeNfc=true;
+            bool refused=false;try{Planner.Build(r);}catch{refused=true;}
+            Check(refused,"includeNfc=true refuses disabled MI_09");
+            nfcPort.disabled=false;
+
+            // Occupied COM1/COM2 (e.g. motherboard ACPI\PNP0501) migrates to COM30+ while MI_09 claims COM1/COM2.
+            string targetNfc=role==1?"COM1":"COM2";
+            r.inventory.ports.Add(new Port {id=@"ACPI\PNP0501\0",parent="ROOT",port=targetNfc,label="Communications Port ("+targetNfc+")",present=true});
+            r.inventory.reserved=r.inventory.reserved.Concat(new[]{role}).ToArray();
+            r.inventory.live=r.inventory.live.Concat(new[]{role}).ToArray();
+            var withNfc=Planner.Build(r);
+            Check(withNfc.nfc==targetNfc,"includeNfc=true targets COM1/COM2");
+            Check(withNfc.changes.Any(c=>c.id==nfcPort.id && c.kind=="nfc" && c.to==targetNfc && c.friendly=="ArcDeck "+role+"P 读卡器 ("+targetNfc+")"),"nfc change friendly name and kind");
+            Check(withNfc.changes.Any(c=>c.id==@"ACPI\PNP0501\0" && c.kind=="conflict" && Planner.Number(c.to)>=30),"motherboard COM1/COM2 conflict evicted to COM30+");
+            Check(Planner.TargetNumbers(withNfc).Contains(role),"TargetNumbers includes nfc port");
+            var fake=new Fake(r.inventory);
+            Check(Transaction.Run(r,fake,v=>{}).ok,"4-CDC NFC transaction success");
+            Check(fake.data.ports.Single(p=>p.id==nfcPort.id).port==targetNfc,"MI_09 moved to COM1/COM2");
+            var repeat=Copy(r);repeat.inventory=fake.Scan();repeat.managementPort=withNfc.management;
+            Check(!Planner.Build(repeat).needsAdmin,"4-CDC NFC idempotence");
+        }
+        {
+            // Conflict eviction skips protected COM1/COM2 even when includeNfc=false.
+            var r=Fixture(1);
+            r.inventory.ports.Add(new Port {id="OLD3",parent="ROOT",port="COM3",label="Other (COM3)",present=true});
+            r.inventory.reserved=new[]{34,35,36,3};
+            r.inventory.live=r.inventory.reserved;
+            var plan=Planner.Build(r);
+            var conflict=plan.changes.Single(c=>c.id=="OLD3");
+            Check(Planner.Number(conflict.to)>=30 && Planner.Number(conflict.to)!=1 && Planner.Number(conflict.to)!=2,"conflict avoids COM1/COM2");
+
+            // PRIME combo also supports includeNfc=true on the paired RP2040 MI_09.
+            var touch=new Port {id=@"USB\VID_0416&PID_1100&MI_01\7&COMBO_NFC&0&0001",
+                parent=@"USB\VID_0416&PID_1100\6&COMBO_NFC&0&1",port="COM43",present=true,label="PRIME Touch"};
+            var rCombo=Fixture(1);
+            string parent="USB\\VID_AFF1&PID_52A5\\"+rCombo.serial;
+            var nfc=new Port {id=parent.Substring(0,parent.LastIndexOf('\\'))+"&MI_09\\7&TEST&0&09",
+                parent=parent,port="COM37",present=true,label="USB Serial Device (COM37)"};
+            rCombo.inventory.ports.Add(touch);
+            rCombo.inventory.ports.Add(nfc);
+            rCombo.inventory.reserved=new[]{34,35,36,37,43};
+            rCombo.inventory.live=rCombo.inventory.reserved;
+            rCombo.primeId=touch.id;rCombo.primePort=touch.port;rCombo.includeNfc=true;
+            var comboPlan=Planner.Build(rCombo);
+            Check(comboPlan.touch=="COM3" && comboPlan.lighting=="COM21" && comboPlan.nfc=="COM1","PRIME combo with NFC targets");
+            Check(Transaction.Run(rCombo,new Fake(rCombo.inventory),v=>{}).ok,"PRIME combo with NFC transaction");
+        }
+        foreach(int low in new[]{1,2}) foreach(int which in new[]{0,1,2}) {
+            // includeNfc=false never rewrites/releases COM1/COM2, even for our own touch/management/lighting.
+            var r=Fixture(1);
+            r.inventory.ports[which].port="COM"+low;
+            if(which==1) r.managementPort="COM"+low;
+            r.inventory.reserved=r.inventory.reserved.Where(n=>n!=34+which).Concat(new[]{low}).ToArray();
+            r.inventory.live=r.inventory.reserved;
+            bool refused=false;string message=null;
+            try{Planner.Build(r);}catch(Exception e){refused=true;message=e.Message;}
+            Check(refused && message.Contains("COM"+low) && message.Contains(r.inventory.ports[which].label),"includeNfc=false refuses COM1/COM2 change and names occupant");
+            var fake=new Fake(r.inventory);refused=false;
+            try{Transaction.Run(r,fake,v=>{});}catch{refused=true;}
+            Check(refused && fake.events.Count==0,"includeNfc=false COM1/COM2 guard does zero mutations after elevation");
+        }
+        {
+            // includeNfc=false leaves a motherboard COM1 alone; opting in still migrates it explicitly.
+            var r=Fixture(1);
+            string parent="USB\\VID_AFF1&PID_52A5\\"+r.serial;
+            r.inventory.ports.Add(new Port {id=parent.Substring(0,parent.LastIndexOf('\\'))+"&MI_09\\7&TEST&0&09",parent=parent,port="COM37",present=true,label="USB Serial Device (COM37)"});
+            r.inventory.ports.Add(new Port {id=@"ACPI\PNP0501\0",parent="ROOT",port="COM1",label="Communications Port (COM1)",present=true});
+            r.inventory.reserved=new[]{1,34,35,36,37};r.inventory.live=r.inventory.reserved;
+            var plain=Planner.Build(r);
+            Check(plain.changes.All(c=>Planner.Number(c.from)>2 && Planner.Number(c.to)>2),"includeNfc=false keeps motherboard COM1");
+            var fake=new Fake(r.inventory);
+            Check(Transaction.Run(r,fake,v=>{}).ok && fake.events.Count(e=>e=="release")>0 && fake.data.reserved.Contains(1) && fake.data.ports.Single(p=>p.id==@"ACPI\PNP0501\0").port=="COM1","includeNfc=false transaction never releases COM1");
+            r.includeNfc=true;
+            Check(Planner.Build(r).changes.Any(c=>c.id==@"ACPI\PNP0501\0" && c.from=="COM1"),"includeNfc=true migrates COM1 explicitly");
+        }
+        {
+            // --plan stdin is UTF-8: a Chinese friendly name round-trips and the repeat plan is idempotent.
+            var r=Fixture(1);r.includeNfc=true;
+            string parent="USB\\VID_AFF1&PID_52A5\\"+r.serial;
+            r.inventory.ports.Add(new Port {id=parent.Substring(0,parent.LastIndexOf('\\'))+"&MI_09\\7&TEST&0&09",parent=parent,port="COM37",present=true,label="USB Serial Device (COM37)"});
+            r.inventory.reserved=new[]{34,35,36,37};r.inventory.live=r.inventory.reserved;
+            var fake=new Fake(r.inventory);
+            Check(Transaction.Run(r,fake,v=>{}).ok,"UTF-8 fixture applied");
+            var repeat=Copy(r);repeat.inventory=fake.Scan();repeat.managementPort=Planner.Build(r).management;
+            var bytes=new System.Text.UTF8Encoding(false).GetBytes(new JavaScriptSerializer{MaxJsonLength=4*1024*1024}.Serialize(repeat).Replace("\\u8bfb\\u5361\\u5668","读卡器"));
+            var parsed=Program.ReadRequest(new System.IO.MemoryStream(bytes));
+            Check(parsed.inventory.ports.Any(p=>p.friendly=="ArcDeck 1P 读卡器 (COM1)"),"UTF-8 stdin keeps Chinese friendly name");
+            Check(!Planner.Build(parsed).needsAdmin,"UTF-8 stdin repeat plan is idempotent");
+        }
     }
 }
