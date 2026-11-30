@@ -341,6 +341,10 @@ bool prime_game_active(const Prime &prime) {
 }
 
 std::wstring rp2040_boot_location(const std::wstring &drive_root) {
+  return rp2040_boot_device(drive_root).location;
+}
+
+BootDevice rp2040_boot_device(const std::wstring &drive_root) {
   if (drive_root.size() != 3 || drive_root.substr(1) != L":\\" ||
       !((drive_root[0] >= L'A' && drive_root[0] <= L'Z') ||
         (drive_root[0] >= L'a' && drive_root[0] <= L'z'))) return {};
@@ -351,7 +355,7 @@ std::wstring rp2040_boot_location(const std::wstring &drive_root) {
   DWORD bytes{};
   if (!volume.valid() || !DeviceIoControl(volume, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0,
                                           &target, sizeof target, &bytes, nullptr)) return {};
-  std::wstring result;
+  BootDevice result;
   scan_interfaces(disk_interface, [&](HDEVINFO, SP_DEVINFO_DATA &device, const wchar_t *path) {
     Handle disk(CreateFileW(path, 0, share, nullptr, OPEN_EXISTING, 0, nullptr));
     STORAGE_DEVICE_NUMBER number{};
@@ -362,7 +366,7 @@ std::wstring rp2040_boot_location(const std::wstring &drive_root) {
     DEVINST node = device.DevInst;
     for (int depth = 0; depth < 8; ++depth) {
       if (instance(node).starts_with(L"USB\\VID_2E8A&PID_0003\\")) {
-        result = location(node);
+        result = {location(node), last_arrival(node)};
         return;
       }
       DEVINST parent{};

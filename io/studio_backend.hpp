@@ -9,7 +9,10 @@ namespace arcdeck {
 
 class StudioBackend {
   struct Image { Bytes bytes; Json info; std::string ticket; };
-  struct Update { std::wstring location, serial; unsigned kind{}; std::string version; bool copied{}; };
+  // `entered`: FILETIME of the BOOT command (see bootsel_record_valid).
+  struct Update {
+    std::wstring location, serial; unsigned kind{}; std::string version; bool copied{}; uint64_t entered{};
+  };
 
   HWND window_;
   Path helper_;

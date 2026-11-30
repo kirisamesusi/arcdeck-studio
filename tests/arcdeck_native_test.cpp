@@ -55,6 +55,13 @@ int main() {
   const auto unicode = Json::parse(R"({"a":"测试\u0020\uD83D\uDE00","b":[true,null,1.25]})");
   assert(Json::parse(unicode.dump()).dump() == unicode.dump());
   assert(rejected([] { Json::parse(R"({"x":1,"x":2})"); }));
+  // Raw (unescaped) string bytes must be well-formed UTF-8.
+  assert(Json::parse("\"\xe6\xb5\x8b\xf0\x9f\x98\x80\"").string() == "\xe6\xb5\x8b\xf0\x9f\x98\x80");
+  for (const char *bad : {"\"\x80\"", "\"\xc0\xaf\"", "\"\xc1\xbf\"", "\"\xe0\x80\xaf\"", "\"\xed\xa0\x80\"",
+                          "\"\xf0\x80\x80\xaf\"", "\"\xf4\x90\x80\x80\"", "\"\xf5\x80\x80\x80\"", "\"\xff\"",
+                          "\"\xe6\xb5\"", "\"\xe6\x41\x8b\"", "{\"\xe6\":1}"})
+    assert(rejected([&] { Json::parse(bad); }, "JSON"));
+  assert(rejected([] { Json::parse(R"("\uDC00")"); }));
 
   for (const unsigned kind : {1, 2}) {
     auto image = fake_uf2(kind);
@@ -125,7 +132,38 @@ int main() {
   assert(bootsel_gate(2, 2, 0) == FlashGate::write);
   assert(bootsel_gate(2, 2, 2) == FlashGate::write);
   assert(bootsel_gate(1, 0, 0) == FlashGate::ask);
+  // The BOOTSEL record only covers one continuous re-enumeration of the board
+  // Studio itself rebooted (FILETIME ticks, 1 s = 10'000'000).
+  {
+    constexpr uint64_t second = 10000000, entered = 133000000000000000ull;
+    assert(bootsel_record_fresh(entered, entered + 59 * second));
+    assert(!bootsel_record_fresh(entered, entered + 61 * second));
+    assert(!bootsel_record_fresh(0, 5 * second));
+    assert(!bootsel_record_fresh(entered, entered - second));
+    assert(bootsel_record_valid(entered, entered + 5 * second, entered + 2 * second, false));
+    // Original board still online: the drive behind this port is another board.
+    assert(!bootsel_record_valid(entered, entered + 5 * second, entered + 2 * second, true));
+    // ROM device that was already attached before BOOT, or of unknown arrival.
+    assert(!bootsel_record_valid(entered, entered + 5 * second, entered - second, false));
+    assert(!bootsel_record_valid(entered, entered + 5 * second, 0, false));
+    // Record expired before the drive was chosen.
+    assert(!bootsel_record_valid(entered, entered + 61 * second, entered + 2 * second, false));
+    const auto now = filetime_now();
+    assert(bootsel_record_valid(now, now, now, false));
+  }
+  // PRIME post-flash: the read-back application version must equal internalVer.
+  {
+    const Json release = prime_manifest().get("releases").at(0);
+    assert(check_prime_internal_version(release, "4.28"));
+    assert(rejected([&] { check_prime_internal_version(release, "4.27"); }, "4.27"));
+    assert(rejected([&] { check_prime_internal_version(release, ""); }));
+    assert(!check_prime_internal_version(Object{{"version", "9.99"}}, "1.0"));
+    assert(!check_prime_internal_version(Object{{"internalVer", ""}}, "1.0"));
+    assert(!check_prime_internal_version(Object{{"internalVer", 4.28}}, "1.0"));
+    assert(!check_prime_internal_version({}, "1.0"));
+  }
   const Bytes unauthorised{0, 1, 2, 3};
+  assert(prime_release(unauthorised).null());
   assert(rejected([&] { verify_prime_image(unauthorised, prime_image_info(unauthorised)); }));
   bool confirmation = false;
   PrimeChannel no_device(Prime{});
@@ -145,6 +183,8 @@ int main() {
     };
     const auto md5 = info.get("md5").string(), sha = info.get("sha256").string();
     verify_prime_image(image, info, online(md5, sha));
+    assert(prime_release(image, online(md5, sha)).get("version").string() == "9.99");
+    assert(prime_release(image, online(md5, std::string(64, '0'))).null());
     assert(rejected([&] { verify_prime_image(image, info); }));
     assert(rejected([&] { verify_prime_image(image, info, online(std::string(32, '0'), sha)); }));
     assert(rejected([&] { verify_prime_image(image, info, online(md5, std::string(64, '0'))); }));
@@ -179,6 +219,23 @@ int main() {
     const auto text = serialize_config(config, {}, format, "curva");
     assert(parse_config(text, config, "curva").get("config").dump() == config.dump());
     assert(rejected([&] { parse_config(text, config, "prime-keys-only"); }));
+  }
+  {
+    // Imports return only the normalised known fields, never extra file text.
+    auto padded = config;
+    padded["comment"] = "\xe6\xb5\x8b";
+    const auto text = Json(Object{{"schema", 1}, {"product", "arcdeck-curva-v1"}, {"config", padded},
+                                  {"extra", "x"}}).dump();
+    const auto imported = parse_config(text, config, "curva");
+    assert(imported.get("config").dump() == config.dump());
+    assert(imported.get("config").get("comment").null());
+    assert(rejected([&] { parse_config("{\"schema\":1,\"product\":\"arcdeck-curva-v1\",\"x\":\"\xc0\xaf\"}", config, "curva"); }));
+    auto keys_base = config;
+    keys_base["stray"] = "s";
+    const auto keys_text = Json(Object{{"schema", 1}, {"product", "arcdeck-prime-keys-v1"},
+      {"keys", Object{{"key", Array(14, 59)}, {"role", 1}, {"activeHigh", 0}, {"debounceMs", 3}, {"junk", "j"}}}}).dump();
+    const auto keys = parse_config(keys_text, keys_base, "prime-keys-only").get("config");
+    assert(keys.get("stray").null() && keys.get("junk").null() && keys.get("debounceMs").integer() == 3);
   }
 
   assert(!unsupported_nfc_status().get("supported").boolean());
@@ -268,6 +325,6 @@ int main() {
                               {"idleMode", "breathe"}, {"sleepMinutes", 7}});
     }));
   }
-  std::puts("PASS: native JSON and configuration, UF2 identity and protected sectors, BOOTSEL cross-flash gate, "
-            "PRIME whitelist and 0x5B");
+  std::puts("PASS: native JSON (UTF-8) and configuration, UF2 identity and protected sectors, BOOTSEL cross-flash "
+            "gate and record window, PRIME whitelist, internalVer and 0x5B");
 }

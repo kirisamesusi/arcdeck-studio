@@ -184,7 +184,21 @@ class StudioHost {
     }
     if (!view_) return;
     for (auto &msg : messages) {
-      if (FAILED(view_->PostWebMessageAsJson(wide(msg.message.dump()).c_str()))) continue;
+      // flush() runs on the UI thread: a conversion failure (e.g. invalid UTF-8
+      // that slipped into a result) must become an ordinary error response for
+      // that request, never an exception escaping the window procedure.
+      std::wstring text;
+      try {
+        text = wide(msg.message.dump());
+      } catch (const std::exception &) {
+        try {
+          const auto &id = msg.message.get("id");
+          if (msg.message.get("t").null() || msg.message.get("t").string() != "res" || id.null()) continue;
+          text = wide(Json(Object{{"v", 1}, {"t", "res"}, {"id", id}, {"ok", false},
+                                  {"error", Object{{"message", "返回数据包含无效文本，已拒绝"}}}}).dump());
+        } catch (const std::exception &) { continue; }
+      }
+      if (FAILED(view_->PostWebMessageAsJson(text.c_str()))) continue;
       if (msg.checked_op == "hello") hello_ = true;
       if (msg.checked_op == "inventory") inventory_ = true;
     }

@@ -25,6 +25,13 @@
 #define STATUS_LED_SM 1
 #define CFG_OFFSET (PICO_FLASH_SIZE_BYTES - 8192)
 #define MGMT_TIMEOUT_MS 5000u
+/* The game DLLs send a 0x11 heartbeat every 250 ms. A game is treated as gone
+   only after HEARTBEAT_TIMEOUT_MS of silence (three consecutive missed beats),
+   so ordinary host scheduling jitter never re-enables keyboard HID output. */
+#define HEARTBEAT_TIMEOUT_MS 1000u
+/* Delay between acknowledging cmd 8/17 and actually rebooting. */
+#define REBOOT_DELAY_MS 150u
+enum { REBOOT_NONE, REBOOT_RESTART, REBOOT_BOOTSEL };
 Config config;
 uint8_t boot_role;
 static MgmtParser management;
@@ -45,7 +52,21 @@ static uint8_t io_command_head, io_command_tail, io_reply_head, io_reply_tail;
 static bool live, maintenance, dirty;
 static LightPolicy light_policy;
 static LightRuntime light_runtime;
+/* Last values known to be in flash, per independently saved section. A
+   section save commits only its own runtime value; every other section is
+   rewritten from its persisted copy so unsaved trial edits never leak. */
 static Config persisted_config;
+static LightPolicy persisted_light_policy;
+static uint32_t persisted_psoc_baud = 230400;
+static uint16_t persisted_button_delay_ms, persisted_touch_delay_ms;
+static uint8_t persisted_nfc_light[NFC_LIGHT_RECORD_SIZE];
+enum {
+  SAVE_CONFIG = 1u << 0,
+  SAVE_LIGHT = 1u << 1,
+  SAVE_LINK = 1u << 2,
+  SAVE_DELAY = 1u << 3,
+  SAVE_NFC_LIGHT = 1u << 4,
+};
 static bool light_dirty;
 #define INPUT_DELAY_MAX_MS 1000u
 #define DELAY_RING_MASK 1023u
@@ -62,7 +83,8 @@ static uint8_t rgb[24];
 static int led_dma;
 static uint32_t led_last;
 static uint32_t status_led_last;
-static uint32_t boot_at, restart_at;
+static uint8_t reboot_kind = REBOOT_NONE;
+static uint32_t reboot_at;
 static void stop_lights(void);
 static void stop_legacy_fade(void);
 #if !ARCDECK_PRIME_KEYS
@@ -82,9 +104,9 @@ static bool game_busy(uint32_t now) {
   return
 #if !ARCDECK_PRIME_KEYS
          scan ||
-         (heartbeat_seen && now - heartbeat_ms < 250) ||
+         (heartbeat_seen && now - heartbeat_ms < HEARTBEAT_TIMEOUT_MS) ||
 #endif
-         (io_seen && now - io_last_ms < 250) ||
+         (io_seen && now - io_last_ms < HEARTBEAT_TIMEOUT_MS) ||
          (light_runtime.seen && !light_runtime.closed &&
           now - light_runtime.last < 1000);
 }
@@ -173,26 +195,46 @@ static void load_config(void) {
       }
     }
   }
+  persisted_light_policy = light_policy;
+  persisted_psoc_baud = psoc_baud;
+  persisted_button_delay_ms = button_delay_ms;
+  persisted_touch_delay_ms = touch_delay_ms;
+  nfc_light_record_encode(persisted_nfc_light);
 }
-static bool save_record(const Config *record_config) {
+/* Writes one full record. Sections named in `sections` take their current
+   runtime value; all others are copied from their persisted_* snapshot. Only
+   the named sections' snapshots and dirty flags change, and only after the
+   programmed page has been read back intact. */
+static bool save_record(unsigned sections) {
   uint8_t page[256];
   memset(page, 0xff, sizeof page);
   memcpy(page, "CVR1", 4);
   wr32(page + 4, 1);
   wr32(page + 8, sequence + 1);
-  config_encode(record_config, page + 12);
+  config_encode((sections & SAVE_CONFIG) ? &config : &persisted_config,
+                page + 12);
   wr32(page + 133, crc32(page, 133));
-  lighting_record_encode(&light_policy, page + 140);
+  lighting_record_encode((sections & SAVE_LIGHT) ? &light_policy
+                                                 : &persisted_light_policy,
+                         page + 140);
+  uint32_t baud = (sections & SAVE_LINK) ? psoc_baud : persisted_psoc_baud;
+  uint16_t bd = (sections & SAVE_DELAY) ? button_delay_ms
+                                        : persisted_button_delay_ms;
+  uint16_t td = (sections & SAVE_DELAY) ? touch_delay_ms
+                                        : persisted_touch_delay_ms;
   memcpy(page + 160, "CVU1", 4);
-  wr32(page + 164, psoc_baud);
+  wr32(page + 164, baud);
   wr32(page + 168, crc32(page + 160, 8));
   memcpy(page + 176, "CVD1", 4);
-  page[180] = button_delay_ms;
-  page[181] = button_delay_ms >> 8;
-  page[182] = touch_delay_ms;
-  page[183] = touch_delay_ms >> 8;
+  page[180] = bd;
+  page[181] = bd >> 8;
+  page[182] = td;
+  page[183] = td >> 8;
   wr32(page + 184, crc32(page + 176, 8));
-  nfc_light_record_encode(page + 192);
+  if (sections & SAVE_NFC_LIGHT)
+    nfc_light_record_encode(page + 192);
+  else
+    memcpy(page + 192, persisted_nfc_light, NFC_LIGHT_RECORD_SIZE);
   int slot = 1 - loaded_slot;
   /* Only core 0 is running. Interrupts are disabled while XIP is unavailable.
      The other sector remains valid if power fails during erase/program. */
@@ -212,18 +254,27 @@ static bool save_record(const Config *record_config) {
   sequence = seq;
   loaded_slot = slot;
   persisted_config = check;
-  light_dirty = false;
-  nfc_light_saved();
-  delay_dirty = false;
+  if (sections & SAVE_CONFIG)
+    dirty = false;
+  if (sections & SAVE_LIGHT) {
+    persisted_light_policy = light_policy;
+    light_dirty = false;
+  }
+  if (sections & SAVE_LINK) {
+    persisted_psoc_baud = baud;
 #if !ARCDECK_PRIME_KEYS
-  link_dirty = false;
+    link_dirty = false;
 #endif
-  return true;
-}
-static bool save_config(void) {
-  if (!save_record(&config))
-    return false;
-  dirty = false;
+  }
+  if (sections & SAVE_DELAY) {
+    persisted_button_delay_ms = bd;
+    persisted_touch_delay_ms = td;
+    delay_dirty = false;
+  }
+  if (sections & SAVE_NFC_LIGHT) {
+    memcpy(persisted_nfc_light, page + 192, NFC_LIGHT_RECORD_SIZE);
+    nfc_light_saved();
+  }
   return true;
 }
 static void send_cdc(uint8_t port, const uint8_t *p, size_t n) {
@@ -323,6 +374,12 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   uint8_t out[MGMT_MAX];
   uint16_t len = 0;
   uint8_t status = 0;
+  /* A restart/BOOTSEL request is already acknowledged: refuse everything else
+     (including a second cmd 8/17) until it runs or is abandoned. */
+  if (reboot_kind != REBOOT_NONE) {
+    reply(cmd, seq, 3, NULL, 0);
+    return;
+  }
   switch (cmd) {
   case 1: {
     char id[2 * PICO_UNIQUE_BOARD_ID_SIZE_BYTES + 1];
@@ -390,7 +447,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   case 6:
     if (!maintenance || flash_busy(now))
       status = 3;
-    else if (!save_config())
+    else if (!save_record(SAVE_CONFIG))
       status = 5;
     break;
   case 7:
@@ -402,13 +459,14 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       memcpy(rgb, p, 24);
     break;
   case 8:
-    if (!maintenance)
+    if (!maintenance || flash_busy(now))
       status = 3;
     else if (n != 4 || memcmp(p, "BOOT", 4))
       status = 2;
     else {
       reply(cmd, seq, 0, NULL, 0);
-      boot_at = now + 150;
+      reboot_kind = REBOOT_BOOTSEL;
+      reboot_at = now + REBOOT_DELAY_MS;
       return;
     }
     break;
@@ -458,7 +516,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   case 13:
     if (!maintenance || flash_busy(now))
       status = 3;
-    else if (light_dirty && !save_record(&persisted_config))
+    else if (light_dirty && !save_record(SAVE_LIGHT))
       status = 5;
     break;
 #if !ARCDECK_PRIME_KEYS
@@ -485,7 +543,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 3;
     else if (n)
       status = 2;
-    else if (link_dirty && !save_record(&persisted_config))
+    else if (link_dirty && !save_record(SAVE_LINK))
       status = 5;
     break;
 #endif
@@ -497,7 +555,8 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 3;
     else {
       reply(cmd, seq, 0, NULL, 0);
-      restart_at = now + 150;
+      reboot_kind = REBOOT_RESTART;
+      reboot_at = now + REBOOT_DELAY_MS;
       return;
     }
     break;
@@ -541,7 +600,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 3;
     else if (n)
       status = 2;
-    else if (delay_dirty && !save_record(&persisted_config))
+    else if (delay_dirty && !save_record(SAVE_DELAY))
       status = 5;
     break;
   case 21:
@@ -572,7 +631,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 2;
     else if (!maintenance || flash_busy(now))
       status = 3;
-    else if (nfc_light_dirty() && !save_record(&persisted_config))
+    else if (nfc_light_dirty() && !save_record(SAVE_NFC_LIGHT))
       status = 5;
     break;
   default:
@@ -1054,7 +1113,7 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
   tud_cdc_n_read_flush(itf);
   tud_cdc_n_write_clear(itf);
   uint32_t now = to_ms_since_boot(get_absolute_time());
-  bool hid_game = io_seen && now - io_last_ms < 250;
+  bool hid_game = io_seen && now - io_last_ms < HEARTBEAT_TIMEOUT_MS;
   if (itf == 0) {
 #if !ARCDECK_PRIME_KEYS
     if (!hid_game)
@@ -1309,7 +1368,7 @@ int main(void) {
     if (now - game_tick >= 1 && !maintenance) {
       game_tick = now;
       uint16_t out_buttons = delayed_buttons();
-      if (heartbeat_seen && now - heartbeat_ms < 250) {
+      if (heartbeat_seen && now - heartbeat_ms < HEARTBEAT_TIMEOUT_MS) {
         uint8_t out[14] = {0xff,
                            1,
                            10,
@@ -1343,9 +1402,19 @@ int main(void) {
     status_led_tick(now);
     nfc_reader_task(now);
     nfc_light_task(now, nfc_reader_game_active(now));
-    if (restart_at && (int32_t)(now - restart_at) >= 0)
-      watchdog_reboot(0, 0, 1);
-    if (boot_at && (int32_t)(now - boot_at) >= 0)
-      reset_usb_boot(0, 0);
+    if (reboot_kind != REBOOT_NONE) {
+      /* A game or CDC3 card session that started after cmd 8/17 was accepted
+         wins: abandon the reboot instead of yanking USB from under it. The
+         host sees no re-enumeration and reports the request as failed. */
+      if (flash_busy(now))
+        reboot_kind = REBOOT_NONE;
+      else if ((int32_t)(now - reboot_at) >= 0) {
+        if (reboot_kind == REBOOT_BOOTSEL)
+          reset_usb_boot(0, 0);
+        watchdog_reboot(0, 0, 1);
+        for (;;) // Committed: wait for the watchdog without feeding it.
+          tight_loop_contents();
+      }
+    }
   }
 }

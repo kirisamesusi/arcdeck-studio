@@ -41,7 +41,9 @@ public class Plan {
     public bool needsAdmin;
 }
 public class Result {
-    public bool ok, rebootRecommended, restartRequired, rollbackComplete;
+    // portsWritten: every new PortName/FriendlyName is in the registry, even when
+    // ok=false because an interface did not come back online afterwards.
+    public bool ok, rebootRecommended, restartRequired, rollbackComplete, portsWritten;
     public string error, message, backup;
     public Plan plan;
     public List<string> warnings = new List<string>();
@@ -168,20 +170,111 @@ public static class Planner {
         using(var sha=SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(text))).Replace("-","");
     }
 }
+// Read-only reader check over the RP2040 management port (CV frames, CRC16-CCITT,
+// same wire format as io/device_io.cpp Management::request): cmd 1 must report
+// the planned board serial and cmd 21 must report module == 2 (ready).
+// Returns null when ready, otherwise the reason to abort.
+public static class ReaderProbe {
+    const int Timeout=800;
+    public static ushort Crc16(byte[] b,int offset,int count) {
+        ushort crc=0xffff;
+        for(int i=offset;i<offset+count;i++) {
+            crc^=(ushort)(b[i]<<8);
+            for(int bit=0;bit<8;bit++) crc=(ushort)((crc&0x8000)!=0?(crc<<1)^0x1021:crc<<1);
+        }
+        return crc;
+    }
+    public static byte[] Frame(byte cmd,byte seq) {
+        var f=new byte[]{(byte)'C',(byte)'V',1,cmd,seq,0,0,0,0};
+        ushort crc=Crc16(f,2,5);f[7]=(byte)crc;f[8]=(byte)(crc>>8);
+        return f;
+    }
+    // Parses one reply out of `data`; returns the payload after the status byte,
+    // null while incomplete. Throws on a device error status.
+    public static byte[] Parse(List<byte> data,byte cmd,byte seq) {
+        for(;;) {
+            int start=-1;
+            for(int i=0;i+1<data.Count;i++) if(data[i]=='C' && data[i+1]=='V') {start=i;break;}
+            if(start<0) {if(data.Count>0 && data[data.Count-1]=='C') data.RemoveRange(0,data.Count-1); else data.Clear();return null;}
+            data.RemoveRange(0,start);
+            if(data.Count<7) return null;
+            int length=data[5]|(data[6]<<8);
+            if(data[2]!=1 || length==0 || length>256) {data.RemoveAt(0);continue;}
+            if(data.Count<length+9) return null;
+            var packet=data.GetRange(0,length+9).ToArray();
+            data.RemoveRange(0,length+9);
+            if(Crc16(packet,2,length+5)!=(packet[length+7]|(packet[length+8]<<8)) || packet[3]!=(cmd|0x80) || packet[4]!=seq) continue;
+            if(packet[7]!=0) throw new Exception("固件返回错误状态 "+packet[7]);
+            var payload=new byte[length-1];Array.Copy(packet,8,payload,0,length-1);
+            return payload;
+        }
+    }
+    static byte[] Ask(System.IO.Ports.SerialPort port,byte cmd,byte seq) {
+        var frame=Frame(cmd,seq);port.Write(frame,0,frame.Length);
+        var deadline=DateTime.UtcNow.AddMilliseconds(Timeout);var data=new List<byte>();var buffer=new byte[512];
+        for(;;) {
+            var left=(int)(deadline-DateTime.UtcNow).TotalMilliseconds;
+            if(left<=0) throw new Exception("管理接口应答超时");
+            port.ReadTimeout=left;
+            int n=port.Read(buffer,0,buffer.Length);
+            for(int i=0;i<n;i++) data.Add(buffer[i]);
+            var reply=Parse(data,cmd,seq);
+            if(reply!=null) return reply;
+        }
+    }
+    public static string Evaluate(string serial,byte[] info,byte[] status) {
+        Dictionary<string,object> doc=null;
+        try {doc=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(info));} catch {}
+        object found=null;
+        if(doc==null || !doc.TryGetValue("serial",out found) || !String.Equals(found as string,serial,StringComparison.OrdinalIgnoreCase))
+            return "管理接口上已不是同一块板，未修改任何端口，请重新预览";
+        if(status==null || status.Length!=36) return "读卡器状态数据无效，未修改任何端口，请重新预览";
+        if(status[0]!=2) return "读卡器模块已断开或未就绪，未修改 COM1/COM2 或任何端口，请重新预览";
+        return null;
+    }
+    public static string Check(string managementPort,string serial) {
+        try {
+            using(var port=new System.IO.Ports.SerialPort(managementPort,115200,System.IO.Ports.Parity.None,8,System.IO.Ports.StopBits.One)) {
+                port.Handshake=System.IO.Ports.Handshake.None;port.DtrEnable=true;port.RtsEnable=false;
+                port.ReadTimeout=Timeout;port.WriteTimeout=Timeout;
+                port.Open();port.DiscardInBuffer();
+                var info=Ask(port,1,1);
+                var status=Ask(port,21,2);
+                return Evaluate(serial,info,status);
+            }
+        } catch(Exception e) {
+            return "提权后无法复核读卡器（"+managementPort+"）："+e.Message+"；未修改任何端口，请重新预览";
+        }
+    }
+}
 public static class Transaction {
+    // Injectable for the in-memory self-test; the real probe opens the port.
+    public static Func<string,string,string> ReaderCheck=ReaderProbe.Check;
     public static Result Run(Request request, IPortSystem system, Action<object> journal) {
+        return Run(request,system,journal,ReaderCheck);
+    }
+    public static Result Run(Request request, IPortSystem system, Action<object> journal, Func<string,string,string> readerCheck) {
         var current=system.Scan();
         if(Planner.Fingerprint(current)!=Planner.Fingerprint(request.inventory)) throw new Exception("端口状态在检查后发生变化，未修改任何端口，请重新应用");
         var plan=Planner.Build(request);
         var result=new Result {ok=false,plan=plan,rebootRecommended=true};
         if(!plan.needsAdmin) {result.ok=true;result.message="端口已经适配；如游戏仍无法连接，建议手动重启电脑。";return result;}
+        // The host's last cmd 21 ran before the UAC prompt: re-check the reader
+        // after elevation, before any interface is stopped or renamed, so a
+        // reader unplugged meanwhile never costs the motherboard its COM1/COM2.
+        if(request.includeNfc) {
+            string refused;
+            try {refused=readerCheck(request.managementPort,request.serial);}
+            catch(Exception e) {refused="提权后无法复核读卡器："+e.Message+"；未修改任何端口，请重新预览";}
+            if(refused!=null) throw new Exception(refused);
+        }
         var changed=plan.changes.Select(c=>current.ports.Single(p=>p.id==c.id)).ToList();
         foreach(var p in changed) if(p.present && !p.disabled) system.Probe(p);
         // A high destination must not be an unregistered live symbolic link.
         var touched=new HashSet<int>(plan.changes.SelectMany(c=>new[]{Planner.Number(c.from),Planner.Number(c.to)}).Concat(plan.claims).Concat(plan.stale));
         var before=new HashSet<int>(current.reserved);
         var claimed=new HashSet<int>(); var released=new HashSet<int>();
-        var disabled=new List<Port>(); var written=new List<Port>();
+        var disabled=new List<Port>(); var written=new List<Port>(); bool enableFailed=false;
         journal(new {schema=1,time=DateTime.UtcNow.ToString("o"),request=request,plan=plan});
         try {
             // Disable affected interfaces before reassigning, including swaps. This
@@ -204,7 +297,7 @@ public static class Transaction {
             var check=system.Scan();
             foreach(var c in plan.changes) if(!check.ports.Any(p=>p.id==c.id && p.port==c.to && p.friendly==c.friendly)) throw new Exception("端口写入后核对失败");
             foreach(int n in touched.Where(n=>final.Values.Contains(n))) if(!check.reserved.Contains(n)) throw new Exception("端口占用记录核对失败");
-            result.ok=true;
+            result.ok=result.portsWritten=true;
         } catch(Exception error) {
             result.error=error.Message;
             result.rollbackComplete=true;
@@ -217,14 +310,39 @@ public static class Transaction {
                 }catch(Exception e){result.rollbackComplete=false;result.warnings.Add("无法核对恢复状态："+e.Message);}
             }
         } finally {
-            foreach(var p in disabled) try {system.Enable(p);} catch(Exception e) {result.restartRequired=true;if(!result.ok)result.rollbackComplete=false;result.warnings.Add(p.port+" 设备恢复需重启："+e.Message);}
+            foreach(var p in disabled) try {system.Enable(p);} catch(Exception e) {enableFailed=true;result.restartRequired=true;if(!result.ok)result.rollbackComplete=false;result.warnings.Add(p.port+" 设备恢复需重启："+e.Message);}
         }
+        bool offline=enableFailed;
         if(result.ok) {
-            try {var after=system.Scan();
-                if(plan.changes.Any(c=>!after.ports.Any(p=>p.id==c.id && p.port==c.to)) || Planner.TargetNumbers(plan).Any(n=>!after.reserved.Contains(n))) throw new Exception("驱动恢复后端口记录未保持一致");
+            try {
+                // Registry numbers alone are not "done": every interface that was
+                // online before must be enabled again and live under its new name.
+                List<string> missing=null;
+                for(int attempt=0;;attempt++) {
+                    var after=system.Scan();
+                    if(plan.changes.Any(c=>!after.ports.Any(p=>p.id==c.id && p.port==c.to)) || Planner.TargetNumbers(plan).Any(n=>!after.reserved.Contains(n))) throw new Exception("驱动恢复后端口记录未保持一致");
+                    missing=new List<string>();
+                    foreach(var p in disabled) {
+                        var change=plan.changes.FirstOrDefault(c=>c.id==p.id);
+                        int expected=Planner.Number(change!=null?change.to:p.port);
+                        var now=after.ports.FirstOrDefault(q=>q.id==p.id);
+                        if(now==null || !now.present || now.disabled || !after.live.Contains(expected))
+                            missing.Add("COM"+expected+"（"+(p.label??p.id)+"）尚未恢复在线");
+                    }
+                    if(missing.Count==0 || attempt>=3) break;
+                    Thread.Sleep(400); // PnP restarts the driver asynchronously.
+                }
+                if(missing.Count>0) {offline=true;result.warnings.AddRange(missing);}
             }catch(Exception e){result.ok=false;result.rollbackComplete=false;result.restartRequired=true;result.error=e.Message+"，请重启电脑后重新应用。";}
+            if(result.ok && offline) {
+                // Numbers stay written (no rollback): a reboot brings the devices up on them.
+                result.ok=false;result.rollbackComplete=false;result.restartRequired=true;
+                result.error="端口号已写入，但设备未能立即恢复在线，请手动重启电脑";
+            }
         }
-        result.message=result.ok ? "COM 口适配完成，建议手动重启电脑后再打开游戏。" : result.rollbackComplete ? "改号失败，已恢复原编号。" : "改号失败，部分恢复未完成；请手动重启电脑并查看备份记录。";
+        result.message=result.ok ? "COM 口适配完成，建议手动重启电脑后再打开游戏。" :
+            offline && result.portsWritten ? "端口号已写入，但设备未能立即恢复在线，请手动重启电脑后再打开游戏。" :
+            result.rollbackComplete ? "改号失败，已恢复原编号。" : "改号失败，部分恢复未完成；请手动重启电脑并查看备份记录。";
         return result;
     }
 }

@@ -274,6 +274,7 @@ void PrimeChannel::poll(DWORD timeout) {
 void PrimeChannel::flash(std::span<const uint8_t> image, const Json &expected, const Json &online,
                          const std::function<bool()> &confirm) {
   verify_prime_image(image, expected, online);
+  const auto release = prime_release(image, online);
   if (!valid_location(device_.location)) throw std::runtime_error("无法确认 PRIME 的物理 USB 位置");
   if (prime_flash_active(device_)) throw std::runtime_error("PRIME 正在更新固件");
   if (prime_game_active(device_)) throw std::runtime_error("请先退出游戏再更新 PRIME 固件");
@@ -338,9 +339,19 @@ void PrimeChannel::flash(std::span<const uint8_t> image, const Json &expected, c
     hid_.reset();
     device_ = wait_mode(location, false, 30000);
     send(literal({0x81, 0x21}));
-    success(reply(800, 0x21));
+    const auto app = reply(800, 0x21);
+    success(app);
     hid_.reset();
-    progress("done", 100);
+    if (app.size() < 3) throw std::runtime_error("PRIME 烧录后未能读回应用版本");
+    // A reply only proves an application answers; the allow-list's internalVer
+    // proves it is the one just written (formatted like PrimeChannel::version()).
+    const auto running = std::to_string(app[1]) + "." + std::to_string(app[2]);
+    const bool compared = check_prime_internal_version(release, running);
+    if (event_)
+      event_("prime-flash-progress", Object{{"stage", "done"}, {"percent", 100}, {"runningVersion", running},
+        {"versionVerified", compared},
+        {"note", compared ? "写入与运行版本均已校验（内部版本 " + running + "）"
+                          : "写入已校验，但白名单未提供内部版本，运行版本 " + running + " 未比对"}});
   } catch (...) {
     hid_.reset();
     throw;

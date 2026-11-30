@@ -18,17 +18,82 @@ public static class HelperTests {
         r.inventory.reserved=new[]{34,35,36};r.inventory.live=new[]{34,35,36};return r;
     }
     sealed class Fake : IPortSystem {
-        public Inventory data;public List<string> events=new List<string>();public int failWrite,writeCount,keepLive;public bool busy,failEnable,failDisable,failClaim;
+        public Inventory data;public List<string> events=new List<string>();public int failWrite,writeCount,keepLive;public bool busy,failEnable,failDisable,failClaim,stayOffline;
         public Fake(Inventory i){data=Copy(i);}
         public Inventory Scan(){return Copy(data);}
         public void Probe(Port p){events.Add("probe");if(busy)throw new Exception("busy");}
         public void Disable(Port p){events.Add("disable");var row=data.ports.Single(x=>x.id==p.id);row.disabled=true;int n=Planner.Number(row.port);if(n!=keepLive)data.live=data.live.Where(x=>x!=n).ToArray();if(failDisable){failDisable=false;throw new Exception("partial disable failure");}}
-        public void Enable(Port p){events.Add("enable");var row=data.ports.Single(x=>x.id==p.id);row.disabled=false;int n=Planner.Number(row.port);if(!data.live.Contains(n))data.live=data.live.Concat(new[]{n}).ToArray();if(failEnable)throw new Exception("restart required");}
+        public void Enable(Port p){events.Add("enable");var row=data.ports.Single(x=>x.id==p.id);row.disabled=false;int n=Planner.Number(row.port);if(!stayOffline && !data.live.Contains(n))data.live=data.live.Concat(new[]{n}).ToArray();if(failEnable)throw new Exception("restart required");}
         public void Write(Port p,string number,string friendly){events.Add("write");var row=data.ports.Single(x=>x.id==p.id);row.port=number;row.friendly=friendly;if(++writeCount==failWrite)throw new Exception("partial write failure");}
         public void Claim(int n){events.Add("claim");if(failClaim){failClaim=false;throw new Exception("racing reservation");}if(data.reserved.Contains(n))throw new Exception("claimed");data.reserved=data.reserved.Concat(new[]{n}).ToArray();}
         public void Release(int n){events.Add("release");data.reserved=data.reserved.Where(x=>x!=n).ToArray();}
     }
+    static Request NfcFixture() {
+        var r=Fixture(1);r.includeNfc=true;
+        string parent="USB\\VID_AFF1&PID_52A5\\"+r.serial;
+        r.inventory.ports.Add(new Port {id=parent.Substring(0,parent.LastIndexOf('\\'))+"&MI_09\\7&TEST&0&09",parent=parent,port="COM37",present=true,label="USB Serial Device (COM37)"});
+        r.inventory.ports.Add(new Port {id=@"ACPI\PNP0501\0",parent="ROOT",port="COM1",label="Communications Port (COM1)",present=true});
+        r.inventory.reserved=new[]{1,34,35,36,37};r.inventory.live=r.inventory.reserved;
+        return r;
+    }
+    static byte[] Reply(byte cmd,byte seq,byte status,byte[] payload) {
+        var f=new List<byte>{(byte)'C',(byte)'V',1,(byte)(cmd|0x80),seq,(byte)(payload.Length+1),(byte)((payload.Length+1)>>8),status};
+        f.AddRange(payload);var a=f.ToArray();ushort crc=ReaderProbe.Crc16(a,2,a.Length-2);
+        f.Add((byte)crc);f.Add((byte)(crc>>8));return f.ToArray();
+    }
     public static void Run() {
+        // No serial hardware in the self-test: the elevated reader check is mocked
+        // as "ready" unless a test injects its own probe.
+        var realCheck=Transaction.ReaderCheck;
+        Transaction.ReaderCheck=(port,serial)=>null;
+        try {RunAll();} finally {Transaction.ReaderCheck=realCheck;}
+    }
+    static void RunAll() {
+        {
+            // Reader unplugged while the UAC prompt was open: abort before any
+            // interface is stopped or COM1/COM2 is touched.
+            var r=NfcFixture();var fake=new Fake(r.inventory);
+            string askedPort=null,askedSerial=null,message=null;
+            try{Transaction.Run(r,fake,v=>Check(false,"journal before reader check"),(port,serial)=>{askedPort=port;askedSerial=serial;return "读卡器模块已断开或未就绪";});}
+            catch(Exception e){message=e.Message;}
+            Check(message!=null && message.Contains("读卡器"),"unplugged reader aborts migration");
+            Check(askedPort=="COM35" && askedSerial==r.serial,"reader check uses the reviewed management port and serial");
+            Check(fake.events.Count==0 && Planner.Fingerprint(fake.Scan())==Planner.Fingerprint(r.inventory),"unplugged reader: zero mutations, COM1 kept");
+            fake=new Fake(r.inventory);message=null;
+            try{Transaction.Run(r,fake,v=>{},(port,serial)=>{throw new Exception("port gone");});}catch(Exception e){message=e.Message;}
+            Check(message!=null && fake.events.Count==0,"throwing reader probe aborts migration");
+            fake=new Fake(r.inventory);
+            Check(Transaction.Run(r,fake,v=>{},(port,serial)=>null).ok && fake.data.ports.Single(p=>p.id==@"ACPI\PNP0501\0").port!="COM1","ready reader migrates COM1");
+            var plain=Fixture(1);bool asked=false;
+            Check(Transaction.Run(plain,new Fake(plain.inventory),v=>{},(port,serial)=>{asked=true;return "x";}).ok && !asked,"includeNfc=false never probes the reader");
+        }
+        {
+            // Wire format of the elevated probe matches io/device_io.cpp.
+            var frame=ReaderProbe.Frame(21,2);
+            Check(frame.Length==9 && frame[0]=='C' && frame[1]=='V' && frame[3]==21 && frame[4]==2 && (frame[7]|(frame[8]<<8))==ReaderProbe.Crc16(frame,2,5),"request frame layout");
+            Check(ReaderProbe.Crc16(System.Text.Encoding.ASCII.GetBytes("123456789"),0,9)==0x29B1,"CRC16-CCITT FALSE check value");
+            var status=new byte[36];status[0]=2;
+            var data=new List<byte>{0x00,(byte)'C'};data.AddRange(Reply(21,1,0,status));data.AddRange(Reply(21,2,0,status));
+            var parsed=ReaderProbe.Parse(data,21,2);
+            Check(parsed!=null && parsed.Length==36 && parsed[0]==2,"reply parsed past noise and stale sequence");
+            Check(ReaderProbe.Parse(new List<byte>(Reply(21,2,0,status).Take(20)),21,2)==null,"incomplete reply waits");
+            var corrupt=Reply(21,2,0,status);corrupt[10]^=1;
+            Check(ReaderProbe.Parse(new List<byte>(corrupt),21,2)==null,"bad CRC rejected");
+            bool threw=false;try{ReaderProbe.Parse(new List<byte>(Reply(21,2,1,new byte[0])),21,2);}catch{threw=true;}
+            Check(threw,"device error status reported");
+            var info=System.Text.Encoding.UTF8.GetBytes("{\"serial\":\"E6614C311B774631\",\"product\":\"ArcDeck Curva Zero\"}");
+            Check(ReaderProbe.Evaluate("E6614C311B774631",info,status)==null,"ready reader accepted");
+            Check(ReaderProbe.Evaluate("E6614C311B774632",info,status)!=null,"other board refused");
+            foreach(byte module in new byte[]{0,1,3}) {status[0]=module;Check(ReaderProbe.Evaluate("E6614C311B774631",info,status)!=null,"non-ready module refused");}
+            Check(ReaderProbe.Evaluate("E6614C311B774631",info,new byte[35])!=null,"short status refused");
+        }
+        {
+            // Registry written but the device stays offline: not a success.
+            var r=Fixture(1);var fake=new Fake(r.inventory){stayOffline=true};var result=Transaction.Run(r,fake,v=>{});
+            Check(!result.ok && result.portsWritten && result.restartRequired && !result.rollbackComplete,"offline after enable is not reported as done");
+            Check(result.error.Contains("端口号已写入") && result.message.Contains("重启电脑"),"offline after enable explains reboot");
+            Check(fake.data.ports.Single(p=>p.id==r.inventory.ports[0].id).port=="COM3","offline after enable keeps the written numbers");
+        }
         foreach(int role in new[]{1,2}) {
             var r=Fixture(role);var p=Planner.Build(r);
             Check(p.touch=="COM"+(role==1?3:4) && p.lighting=="COM"+(role==1?21:22),"role destinations");
@@ -88,7 +153,7 @@ public static class HelperTests {
         }
         {
             var r=Fixture(1);var fake=new Fake(r.inventory){failEnable=true};var result=Transaction.Run(r,fake,v=>{});
-            Check(result.ok && result.restartRequired,"restart failure disclosed");
+            Check(!result.ok && result.portsWritten && result.restartRequired && result.error.Contains("端口号已写入"),"restart failure disclosed, not reported as done");
             r.serial="E6614C311B774632";bool refused=false;try{Planner.Build(r);}catch{refused=true;}Check(refused,"wrong board serial refused");
         }
         {

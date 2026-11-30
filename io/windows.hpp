@@ -24,5 +24,12 @@ bool prime_flash_active(const Prime &prime);
 std::wstring prime_monitor_name(const std::wstring &location);
 bool prime_monitor_active(const Prime &prime);
 std::wstring rp2040_boot_location(const std::wstring &drive_root);
+// RP2040 ROM BOOTSEL USB device behind a drive root: physical USB location and
+// PnP last-arrival time (FILETIME ticks, 0 if unknown); empty if not RP2040 ROM.
+struct BootDevice {
+  std::wstring location;
+  uint64_t arrival{};
+};
+BootDevice rp2040_boot_device(const std::wstring &drive_root);
 
 }

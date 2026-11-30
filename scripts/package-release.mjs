@@ -208,6 +208,71 @@ function subsetNoto(source, target) {
   }
 }
 
+// Firmware versions ("major.minor.patch[-pre][+build]") compare by numeric
+// segment, so 1.10.0 > 1.9.0; a release outranks its pre-releases, whose
+// dot-separated identifiers compare numerically when both are digits
+// (SemVer 2.0 §11). Build metadata is ignored.
+function compareVersions(a, b) {
+  const split = (v) => {
+    const [core, ...pre] = String(v).split("+")[0].split("-");
+    return { core: core.split("."), pre: pre.length ? pre.join("-").split(".") : [] };
+  };
+  const ident = (x, y) => {
+    const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
+    if (nx && ny) return Math.sign(Number(x) - Number(y));
+    if (nx !== ny) return nx ? -1 : 1;
+    return x < y ? -1 : x > y ? 1 : 0;
+  };
+  const va = split(a), vb = split(b);
+  for (let i = 0; i < Math.max(va.core.length, vb.core.length); i++) {
+    const c = ident(va.core[i] ?? "0", vb.core[i] ?? "0");
+    if (c) return c;
+  }
+  if (!va.pre.length || !vb.pre.length) return va.pre.length ? -1 : vb.pre.length ? 1 : 0;
+  for (let i = 0; i < Math.min(va.pre.length, vb.pre.length); i++) {
+    const c = ident(va.pre[i], vb.pre[i]);
+    if (c) return c;
+  }
+  return Math.sign(va.pre.length - vb.pre.length);
+}
+
+// The .uf2.json register the native flasher reads next to each UF2
+// (io/firmware_image.cpp inspect_uf2); byte-identical to the output of
+// scripts/release-firmware.py (same key order, UTF-8 without BOM).
+const sidecarText = (info) =>
+  JSON.stringify(
+    {
+      target: info.target,
+      target_kind: info.targetKind,
+      cap_flags: info.capFlags,
+      family: "0xe48bff56",
+      flashSize: 2097152,
+      schema: 1,
+      version: info.version,
+      sha256: info.sha256,
+    },
+    null,
+    2,
+  ) + "\n";
+
+// Problems with a packaged UF2 + .uf2.json pair (missing sidecar, SHA-256 or
+// identity disagreeing with the image next to it).
+function checkSidecar(dir, file) {
+  const uf2 = path.join(dir, file), json = uf2 + ".json";
+  if (!fs.existsSync(json)) return [`firmware/${file}.json: missing .uf2.json register`];
+  const raw = fs.readFileSync(json);
+  if (raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf) return [`firmware/${file}.json: has a UTF-8 BOM`];
+  let doc;
+  try {
+    doc = JSON.parse(raw.toString("utf8"));
+  } catch {
+    return [`firmware/${file}.json: unreadable`];
+  }
+  if (!fs.existsSync(uf2)) return [`firmware/${file}: missing next to its .uf2.json`];
+  if (doc.sha256 !== sha256(uf2)) return [`firmware/${file}.json: SHA-256 does not match ${file}`];
+  return [];
+}
+
 // Newest valid UF2 per target_kind (embedded ArcDeckFwMeta, sidecar agrees).
 function pickFirmware() {
   const { validateUF2 } = require(path.join(root, "desktop", "src", "uf2.cjs"));
@@ -227,8 +292,8 @@ function pickFirmware() {
           fs.existsSync(sidecar) ? JSON.parse(fs.readFileSync(sidecar, "utf8")) : null,
         );
         const prev = found.get(info.targetKind), modified = fs.statSync(file).mtimeMs;
-        if (!prev || prev.info.version < info.version ||
-            (prev.info.version === info.version && prev.modified < modified))
+        const order = prev ? compareVersions(prev.info.version, info.version) : -1;
+        if (order < 0 || (order === 0 && prev.modified < modified))
           found.set(info.targetKind, { file, info, modified });
       } catch (e) {
         log(`skip ${rel(file)}: ${e.message}`);
@@ -246,6 +311,7 @@ function pickFirmware() {
     }
     images.push({
       source: hit.file,
+      sidecar: sidecarText(hit.info),
       entry: {
         file: `${hit.info.target}-${hit.info.version}.uf2`,
         target_kind: kind,
@@ -280,9 +346,18 @@ function verify() {
   const noto = path.join(dest, "app", "fonts", "NotoSansSC.woff2");
   if (!fs.existsSync(noto)) stale.push("app/fonts/NotoSansSC.woff2: missing");
   const firmware = pickFirmware();
-  for (const { source, entry } of firmware.images)
+  for (const { source, sidecar, entry } of firmware.images) {
     if (!sameFile(source, path.join(dest, "firmware", entry.file)))
       stale.push(`firmware/${entry.file}: differs from ${rel(source)}`);
+    const json = path.join(dest, "firmware", entry.file + ".json");
+    if (fs.existsSync(json) && fs.readFileSync(json, "utf8") !== sidecar)
+      stale.push(`firmware/${entry.file}.json: does not register the current UF2`);
+  }
+  // Every packaged UF2 (current or not) needs its .uf2.json with a matching SHA-256.
+  const fwDir = path.join(dest, "firmware");
+  if (fs.existsSync(fwDir))
+    for (const name of fs.readdirSync(fwDir).filter((n) => n.endsWith(".uf2")))
+      stale.push(...checkSidecar(fwDir, name));
   const fwManifest = path.join(dest, "firmware", "firmware-manifest.json");
   if (!fs.existsSync(fwManifest) || fs.readFileSync(fwManifest, "utf8") !== firmware.manifest)
     stale.push("firmware/firmware-manifest.json: does not list the current UF2 images");
@@ -316,9 +391,20 @@ function verify() {
   return 0;
 }
 
+// A run killed between the two renames in publish() leaves only <dest>.old:
+// put it back before anything else so the last good package is never deleted.
+const backup = dest + ".old";
+function recoverInterruptedPublish() {
+  if (fs.existsSync(dest) || !fs.existsSync(backup)) return;
+  log(`restoring ${rel(dest)} from ${rel(backup)} (previous publish was interrupted)`);
+  fs.renameSync(backup, dest);
+}
+
 // Swap the verified staging folder in; the old package survives any failure.
 function publish() {
-  const old = dest + ".old";
+  const old = backup;
+  recoverInterruptedPublish();
+  // dest exists here (or never existed), so .old is only a stale leftover.
   fs.rmSync(old, { recursive: true, force: true });
   if (fs.existsSync(dest))
     try {
@@ -336,11 +422,19 @@ function publish() {
     if (!fs.existsSync(dest) && fs.existsSync(old)) fs.renameSync(old, dest);
     throw e;
   }
+  // Only drop the backup once the new package is confirmed in place.
+  if (!fs.existsSync(path.join(dest, "release-manifest.json")) || fs.existsSync(out))
+    throw Error(`${rel(out)} was not moved to ${rel(dest)}; previous package kept in ${rel(old)}`);
   fs.rmSync(old, { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------------------
-if (args.has("--verify")) process.exit(verify());
+if (args.has("--verify")) {
+  if (!fs.existsSync(dest) && fs.existsSync(backup))
+    console.error(`${rel(backup)} holds the last package from an interrupted publish; re-run packaging to restore it`);
+  process.exit(verify());
+}
+recoverInterruptedPublish();
 if (args.has("--build")) build();
 fs.rmSync(out, { recursive: true, force: true });
 fs.mkdirSync(out, { recursive: true });
@@ -353,8 +447,10 @@ copy(path.join(fontSrc, "NotoSansSC.woff2"), path.join(fontOut, "NotoSansSC.woff
 
 // Firmware (both RP2040 targets) and its manifest
 const firmware = pickFirmware();
-for (const { source, entry } of firmware.images) copy(source, path.join(out, "firmware", entry.file));
 fs.mkdirSync(path.join(out, "firmware"), { recursive: true });
+for (const { source, sidecar, entry } of firmware.images)
+  if (copy(source, path.join(out, "firmware", entry.file)))
+    fs.writeFileSync(path.join(out, "firmware", entry.file + ".json"), sidecar, "utf8");
 fs.writeFileSync(path.join(out, "firmware", "firmware-manifest.json"), firmware.manifest);
 
 // Optional NotoSansSC subset (only when asked or when the budget is tight)
@@ -366,6 +462,7 @@ if (args.has("--subset-noto") || sizeOf(out) > NOTO_SUBSET_AT) {
 
 // ---- gates ----
 problems.push(...staleNative());
+for (const { entry } of firmware.images) problems.push(...checkSidecar(path.join(out, "firmware"), entry.file));
 for (const [name, bytes] of Object.entries(CUTE_FONTS)) {
   const a = path.join(fontSrc, name),
     b = path.join(fontOut, name);

@@ -472,8 +472,9 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
     } else {
       if (!valid_location(board_.location)) throw std::runtime_error("无法确定当前板卡的物理 USB 位置");
       constexpr std::array<uint8_t, 4> boot{'B', 'O', 'O', 'T'};
+      const auto entered = filetime_now();
       channel_.request(8, boot);
-      update_ = {board_.location, board_.serial, kind(), uf2_.info.get("version").string(), false};
+      update_ = {board_.location, board_.serial, kind(), uf2_.info.get("version").string(), false, entered};
     }
     channel_.close();
     disconnect();
@@ -560,6 +561,9 @@ Json StudioBackend::migrate(const Json &request) {
 }
 
 Json StudioBackend::firmware(std::string_view op) {
+  // A BOOTSEL record older than its window no longer describes whatever is
+  // plugged in now; flashing falls back to the cold-boot model confirmation.
+  if (update_.kind && !update_.copied && !bootsel_record_fresh(update_.entered, filetime_now())) update_ = {};
   if (op == "choose-firmware") {
     uf2_ = {};
     const auto file = file_dialog(window_, L"选择 ArcDeck RP2040 UF2", L"*.uf2");
@@ -584,8 +588,24 @@ Json StudioBackend::firmware(std::string_view op) {
     throw std::runtime_error("目标 UF2 与进入 BOOTSEL 的硬件不符");
   const auto root = file_dialog(window_, L"选择 RP2040 BOOTSEL 启动盘根目录", L"*", nullptr, true);
   if (root.empty()) return false;
-  const auto place = rp2040_boot_location(root.wstring());
+  const auto boot_device = rp2040_boot_device(root.wstring());
+  const auto &place = boot_device.location;
   if (place.empty()) throw std::runtime_error("所选启动盘无法验证为 RP2040 ROM BOOTSEL 设备");
+  if (update_.kind && !update_.copied) {
+    // The record names a USB port, not a board: it only vouches for this drive
+    // when the original board actually left (its serial is gone from the
+    // system) and this ROM device enumerated after our BOOT command, inside the
+    // window. Anything else (board swapped before choosing the drive, stale
+    // record, pre-existing BOOTSEL board) is treated as a cold BOOTSEL board.
+    const auto devices = inventory();
+    const bool original_online = std::any_of(devices.boards.begin(), devices.boards.end(),
+      [&](const auto &board) { return board.serial == update_.serial; });
+    const auto now = filetime_now();
+    if (original_online || !bootsel_record_fresh(update_.entered, now)) update_ = {};
+    else if (place == update_.location &&
+             !bootsel_record_valid(update_.entered, now, boot_device.arrival, original_online))
+      update_ = {};
+  }
   // Pin an open read handle to INFO_UF2.TXT across the confirmation dialog:
   // unplugging and re-plugging another board into the same USB port dismounts
   // the volume and invalidates this handle even if drive letter & path match.

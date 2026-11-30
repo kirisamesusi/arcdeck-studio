@@ -28,10 +28,27 @@ unsigned installed_target_kind(const Path &drive);
 // drive. `ask` only when neither identifies the hardware (blank/unknown board).
 enum class FlashGate { write, ask, block };
 FlashGate bootsel_gate(unsigned target, unsigned recorded, unsigned installed);
+// Studio's BOOTSEL record only stands in for the board identity across one
+// continuous re-enumeration: times are FILETIME ticks (100 ns, UTC). It is
+// fresh for 60 s after `entered`; it is valid for a chosen drive only while
+// fresh, while the original board's own interfaces are gone, and when that
+// drive's RP2040 ROM device arrived after `entered` within the same window.
+constexpr uint64_t bootsel_record_window = 60ull * 10000000ull;
+bool bootsel_record_fresh(uint64_t entered, uint64_t now);
+bool bootsel_record_valid(uint64_t entered, uint64_t now, uint64_t boot_arrival, bool original_online);
+uint64_t filetime_now();
+// PRIME post-flash check: the application version read back must equal the
+// allow-list entry's non-empty internalVer. Returns false when the entry has
+// no internalVer (written image verified, running version not compared) and
+// throws on a mismatch.
+bool check_prime_internal_version(const Json &entry, const std::string &running);
 Json prime_manifest();
 Json fetch_prime_manifest();
 Json prime_image_info(std::span<const uint8_t> bytes);
 void verify_prime_image(std::span<const uint8_t> bytes, const Json &expected, const Json &online = {});
+// Allow-list entry (built-in first, then online) whose size/MD5/SHA-256 match
+// the image; null when none does.
+Json prime_release(std::span<const uint8_t> bytes, const Json &online = {});
 
 inline Bytes byte_array(const Json &value, size_t length) {
   if (value.array().size() != length) throw std::runtime_error("字节数组长度无效");

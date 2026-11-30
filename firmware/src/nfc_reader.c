@@ -160,11 +160,16 @@ void nfc_reader_disconnected(void) {
     nfc_uart_discard_input();
 }
 
+// Re-probe (op 0) and a mode switch (op 1) abort the PN532 transaction and
+// drop the pending SG frame, so they are refused while a game owns CDC3.
+// Status (cmd 21) stays readable; op 2/3 never touch a game transaction.
 uint8_t nfc_reader_control(uint8_t op, uint8_t arg, uint32_t now) {
   switch (op) {
   case 0:
     if (arg)
       return 2;
+    if (nfc_reader_game_active(now))
+      return 3;
     start_probe(true, now);
     return 0;
   case 1:
@@ -172,6 +177,8 @@ uint8_t nfc_reader_control(uint8_t op, uint8_t arg, uint32_t now) {
       return 2;
     if (arg == reader.mode)
       return 0;
+    if (nfc_reader_game_active(now))
+      return 3;
     if (arg == AIME) {
       start_probe(false, now);
     } else {

@@ -279,6 +279,32 @@ FlashGate bootsel_gate(unsigned target, unsigned recorded, unsigned installed) {
   return installed || recorded ? FlashGate::write : FlashGate::ask;
 }
 
+bool bootsel_record_fresh(uint64_t entered, uint64_t now) {
+  return entered && now >= entered && now - entered <= bootsel_record_window;
+}
+
+bool bootsel_record_valid(uint64_t entered, uint64_t now, uint64_t boot_arrival, bool original_online) {
+  // A ROM device that was already attached before Studio sent BOOT (or that
+  // appeared after the window) is not the board this connection rebooted.
+  return bootsel_record_fresh(entered, now) && !original_online && boot_arrival >= entered &&
+         boot_arrival - entered <= bootsel_record_window;
+}
+
+uint64_t filetime_now() {
+  FILETIME now{};
+  GetSystemTimeAsFileTime(&now);
+  return (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+}
+
+bool check_prime_internal_version(const Json &entry, const std::string &running) {
+  const auto &expected = entry.get("internalVer");
+  if (!std::holds_alternative<std::string>(expected.value) || expected.string().empty()) return false;
+  if (running != expected.string())
+    throw std::runtime_error("PRIME 写入已校验，但运行版本 " + (running.empty() ? std::string("（空）") : running) +
+                             " 与白名单内部版本 " + expected.string() + " 不一致，请重新烧录或联系售后");
+  return true;
+}
+
 Json prime_manifest() {
   return Object{{"schema", 1}, {"device", "prime-touch-stm32"},
     {"releases", Array{Object{{"version", "2.47"}, {"internalVer", "4.28"}, {"filename", "PrimeTouch2.47正式版.bin"},
@@ -341,6 +367,17 @@ void verify_prime_image(std::span<const uint8_t> bytes, const Json &expected, co
   };
   if (!same_hashes(actual, expected) || !(matches(prime_manifest()) || (!online.null() && matches(online))))
     throw std::runtime_error("固件 MD5 校验未通过，为防止变砖已禁止写入");
+}
+
+Json prime_release(std::span<const uint8_t> bytes, const Json &online) {
+  const auto actual = prime_image_info(bytes);
+  const auto builtin = prime_manifest();
+  for (const auto *doc : {&builtin, &online}) {
+    if (doc->null()) continue;
+    for (const auto &r : doc->get("releases").array())
+      if (same_hashes(actual, r)) return r;
+  }
+  return {};
 }
 
 }

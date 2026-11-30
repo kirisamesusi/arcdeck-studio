@@ -39,11 +39,34 @@ class Parser {
     pos_ += 4;
     return wchar_t(value);
   }
+  // Copies one well-formed UTF-8 sequence starting with `lead` (>= 0x80):
+  // stray continuation bytes, overlong forms, UTF-16 surrogates and code
+  // points above U+10FFFF are parse errors, so no invalid UTF-8 ever reaches
+  // a Json string (and from there the WebView2 UTF-16 conversion).
+  void utf8_sequence(std::string &result, unsigned char lead) {
+    unsigned extra{};
+    uint32_t point{};
+    if (lead >= 0xc2 && lead <= 0xdf) { extra = 1; point = lead & 0x1fu; }
+    else if (lead >= 0xe0 && lead <= 0xef) { extra = 2; point = lead & 0x0fu; }
+    else if (lead >= 0xf0 && lead <= 0xf4) { extra = 3; point = lead & 0x07u; }
+    else invalid();
+    result += char(lead);
+    for (unsigned i = 0; i < extra; ++i) {
+      const auto c = static_cast<unsigned char>(next());
+      if ((c & 0xc0) != 0x80) invalid();
+      point = (point << 6) | (c & 0x3fu);
+      result += char(c);
+    }
+    if ((extra == 2 && point < 0x800) || (extra == 3 && (point < 0x10000 || point > 0x10ffff)) ||
+        (point >= 0xd800 && point <= 0xdfff))
+      invalid();
+  }
   std::string string() {
     require('"');
     std::string result;
     for (char c; (c = next()) != '"';) {
       if (static_cast<unsigned char>(c) < 32) invalid();
+      if (static_cast<unsigned char>(c) >= 0x80) { utf8_sequence(result, static_cast<unsigned char>(c)); continue; }
       if (c != '\\') { result += c; continue; }
       c = next();
       switch (c) {

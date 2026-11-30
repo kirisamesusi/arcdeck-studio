@@ -276,6 +276,8 @@ DWORD WINAPI player_loop(void *context) {
     }
     previous_enabled = enable;
 
+    // 250 ms heartbeat; firmware HEARTBEAT_TIMEOUT_MS (1000 ms) tolerates three
+    // missed beats before it treats the game as gone and re-enables HID keys.
     if (output.handle.valid() && tick >= heartbeat) {
       if (!output.write(command(0x11, {}))) output.close();
       heartbeat = tick + 250;

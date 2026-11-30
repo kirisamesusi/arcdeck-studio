@@ -395,12 +395,12 @@ Json parse_config(std::string_view source, const Json &base, const std::string &
     if (backend == "prime-keys-only") {
       auto next = base;
       for (auto key : keys) next[key] = doc.get("keys").get(key);
-      static_cast<void>(encode_config(next));
-      return Object{{"config", std::move(next)}, {"format", "keys-json"}, {"note", "按键配置已载入"}};
+      // Round-trip through the device encoding: only the known, range-checked
+      // fields come back (no arbitrary extra strings from the file).
+      return Object{{"config", decode_config(encode_config(next))}, {"format", "keys-json"}, {"note", "按键配置已载入"}};
     }
-    const auto config = doc.get("config");
-    static_cast<void>(encode_config(config));
-    return Object{{"config", config}, {"metadata", Object{{"latency", latency(doc.get("legacy"))}}},
+    return Object{{"config", decode_config(encode_config(doc.get("config")))},
+                  {"metadata", Object{{"latency", latency(doc.get("legacy"))}}},
                   {"format", "json"}, {"note", "完整配置已载入"}};
   }
   if (backend != "curva") throw std::runtime_error("当前硬件只支持 ArcDeck JSON 配置");
@@ -440,7 +440,7 @@ Json parse_config(std::string_view source, const Json &base, const std::string &
     config["debounceMs"] = ini_number(ini, "device", "debounceMs", 0, 20);
     config["psocFormat"] = ini_number(ini, "device", "psocFormat", 0, 1);
   }
-  static_cast<void>(encode_config(config));
+  config = decode_config(encode_config(config));
   Json meta = Object{{"latency", ini.contains("latency")
     ? Json(Object{{"touch", ini_number(ini, "latency", "TouchLatency", 0, 9)},
                   {"button", ini_number(ini, "latency", "ButtonLatency", 0, 9)}})
