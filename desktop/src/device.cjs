@@ -40,6 +40,9 @@ class Device extends EventEmitter {
     super();
     this.pending = new Map();
     this.seq = 0;
+    // Bumped by every disconnect (and so by every connect): an in-flight
+    // connect that sees a newer epoch after an await has been superseded.
+    this.connectEpoch = 0;
     this.transport = null;
     this.info = null;
     this.sim = false;
@@ -106,6 +109,7 @@ class Device extends EventEmitter {
     this.emit("snapshot", { ...state, psocOnline: psocOnline(state, 0) });
   }
   async disconnect() {
+    this.connectEpoch++;
     clearInterval(this.keepalive);
     this.keepalive = null;
     for (const e of this.pending.values()) {
@@ -129,26 +133,59 @@ class Device extends EventEmitter {
   }
   async connect(path) {
     await this.disconnect();
-    this.parser = new Parser((p) => this.packet(p));
-    this.sim = path === "SIMULATOR";
+    const epoch = ++this.connectEpoch;
+    const superseded = () => Error("连接已被新的操作取代");
+    const live = () => {
+      if (epoch !== this.connectEpoch) throw superseded();
+    };
+    const sim = path === "SIMULATOR";
+    // Each link feeds its own parser, and only while it is still the link.
+    const parser = new Parser((p) => this.packet(p));
     let board;
-    if (this.sim) this.transport = new Simulator((b) => this.parser.push(b));
-    else {
+    if (sim) {
+      const simulator = new Simulator((b) => {
+        if (this.transport === simulator) parser.push(b);
+      });
+      this.parser = parser;
+      this.sim = true;
+      this.transport = simulator;
+    } else {
       board = (await this.ports()).find((p) => p.path === path);
+      live();
       if (!board) throw Error("请选择 RP2040 管理接口");
       const port = new SerialPort({ path, baudRate: 115200, autoOpen: false });
       await new Promise((resolve, reject) =>
         port.open((e) => (e ? reject(e) : resolve())),
       );
+      if (epoch !== this.connectEpoch) {
+        // A newer connect/disconnect ran while the port was opening: this
+        // handle never became the link, so nobody else will close it.
+        await new Promise((resolve) => {
+          try {
+            port.close(() => resolve());
+          } catch {
+            resolve();
+          }
+        });
+        throw superseded();
+      }
+      this.parser = parser;
+      this.sim = false;
       this.transport = port;
-      port.on("data", (b) => this.parser.push(b));
-      port.on("error", (e) => this.emit("fault", e.message));
+      port.on("data", (b) => {
+        if (this.transport === port) parser.push(b);
+      });
+      port.on("error", (e) => {
+        if (this.transport === port) this.emit("fault", e.message);
+      });
       port.on("close", () => {
         if (this.transport === port) this.disconnect().catch(() => {});
       });
     }
     try {
-      this.info = JSON.parse((await this.request(1)).toString());
+      const info = JSON.parse((await this.request(1)).toString());
+      live();
+      this.info = info;
       if (
         !PRODUCTS.has(this.info.product) ||
         this.info.protocol !== 1 ||
@@ -168,12 +205,20 @@ class Device extends EventEmitter {
           ? "prime-keys-only"
           : "curva";
       const config = decodeConfig(await this.request(3));
+      live();
       await this.request(9, [1]);
+      live();
+      const transport = this.transport;
       this.keepalive = setInterval(
         () =>
           this.request(2)
-            .then((b) => this.snapshot(b))
-            .catch((e) => this.emit("fault", e.message)),
+            .then((b) => {
+              if (this.transport === transport) this.snapshot(b);
+            })
+            .catch((e) => {
+              // A normal disconnect rejects the in-flight poll: not a fault.
+              if (this.transport === transport) this.emit("fault", e.message);
+            }),
         1000,
       );
       const state = {
@@ -187,29 +232,54 @@ class Device extends EventEmitter {
       this.emit("connection", state);
       return state;
     } catch (e) {
-      await this.disconnect();
+      // A superseded connect must not tear down the newer link; its own
+      // port was already closed by the disconnect that superseded it.
+      if (epoch === this.connectEpoch) await this.disconnect();
       throw e;
     }
   }
   request(cmd, data = []) {
-    if (!this.transport) return Promise.reject(Error("尚未连接设备"));
+    const transport = this.transport;
+    if (!transport) return Promise.reject(Error("尚未连接设备"));
     if (this.pending.size > 32)
       return Promise.reject(Error("命令队列已满，请稍后重试"));
-    this.seq = (this.seq + 1) % 255 || 1;
-    const seq = this.seq;
+    // seq runs 1..254; never reuse one that still has a reply outstanding.
+    let seq = this.seq,
+      free = false;
+    for (let tries = 0; tries < 254 && !free; tries++) {
+      seq = (seq % 254) + 1;
+      free = !this.pending.has(seq);
+    }
+    if (!free) return Promise.reject(Error("命令队列已满，请稍后重试"));
+    this.seq = seq;
+    let frame;
+    try {
+      frame = encode(cmd, seq, data);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(seq);
+      const entry = { cmd, resolve, reject, timer: null };
+      const settle = () => {
+        clearTimeout(entry.timer);
+        if (this.pending.get(seq) === entry) this.pending.delete(seq);
+      };
+      entry.timer = setTimeout(() => {
+        settle();
         reject(Error("设备应答超时"));
       }, 2000);
-      this.pending.set(seq, { cmd, resolve, reject, timer });
-      this.transport.write(encode(cmd, seq, data), (e) => {
-        if (e) {
-          clearTimeout(timer);
-          this.pending.delete(seq);
-          reject(e);
-        }
-      });
+      this.pending.set(seq, entry);
+      try {
+        transport.write(frame, (e) => {
+          if (e) {
+            settle();
+            reject(e);
+          }
+        });
+      } catch (error) {
+        settle();
+        reject(error);
+      }
     });
   }
   edit(operation) {
@@ -486,6 +556,10 @@ class Device extends EventEmitter {
         if (this.sim) throw Error("此连接不支持固件更新");
         return this.edit(async () => {
           await this.request(8, Buffer.from("BOOT"));
+          // The board is rebooting into the ROM bootloader: drop the link now
+          // so edit() does not send cmd 10 [0] into a vanishing port and
+          // report a bogus fault.
+          await this.disconnect();
           return true;
         });
       default:

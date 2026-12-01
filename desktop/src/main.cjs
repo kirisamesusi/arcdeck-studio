@@ -65,11 +65,11 @@ async function syncLighting(value) {
       : await device.action("lighting-read");
     if (device.info?.serial !== serial) return;
     pendingLighting = state.supported && state.saved === false ? value : null;
-    win?.webContents.send("lighting-status", state);
+    send("lighting-status", state);
   } catch (e) {
     if (device.info?.serial !== serial) return;
     pendingLighting = null;
-    win?.webContents.send("lighting-status", {
+    send("lighting-status", {
       supported: device.info?.lightingPolicy === 1,
       error: e.message,
     });
@@ -101,6 +101,27 @@ if (process.argv.includes("--smoke-test"))
 let win,
   image = null,
   expectedUpdate = null;
+// Same window as io/firmware_image.hpp bootsel_record_window: a BOOTSEL record
+// whose UF2 was never copied stops describing whatever is plugged in later.
+const BOOTSEL_RECORD_MS = 60000;
+function bootselRecord() {
+  if (
+    expectedUpdate &&
+    !expectedUpdate.copied &&
+    !(Date.now() - expectedUpdate.enteredAt <= BOOTSEL_RECORD_MS)
+  )
+    expectedUpdate = null;
+  return expectedUpdate;
+}
+// Fire-and-forget pushes to the renderer; the window may already be gone.
+function send(channel, ...args) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, ...args);
+}
+function resyncLighting() {
+  storedPreferences()
+    .then((value) => syncLighting(value))
+    .catch(() => {});
+}
 const page = path.join(__dirname, "index.html");
 function sender(event) {
   if (
@@ -122,23 +143,30 @@ function handle(name, fn) {
   });
 }
 for (const event of ["snapshot", "connection", "fault"])
-  device.on(event, (data) => {
-    if (win && !win.isDestroyed()) win.webContents.send(event, data);
-  });
+  device.on(event, (data) => send(event, data));
 device.on("connection", (state) => {
   pendingLighting = null;
-  if (state.connected) storedPreferences().then((value) => syncLighting(value));
+  if (state.connected) resyncLighting();
   if (state.connected && !state.sim && expectedUpdate) {
+    const update = expectedUpdate;
+    // A record whose UF2 was never copied (aborted flash) only described
+    // that BOOTSEL session: any real reconnect retires it without a verdict.
+    if (!update.copied) {
+      expectedUpdate = null;
+      return;
+    }
     const ok =
-      state.info.serial === expectedUpdate.serial &&
-      state.info.version === expectedUpdate.version;
-    win?.webContents.send("update-result", {
+      state.info?.serial === update.serial &&
+      state.info?.version === update.version;
+    send("update-result", {
       ok,
       message: ok
         ? "重新连接成功，设备序列号和固件版本已核对"
         : "连接设备与更新目标不一致；请核对序列号和版本",
     });
-    if (ok) expectedUpdate = null;
+    // The verdict is final once the flashed board itself is back; another
+    // board connecting first leaves the record waiting for the real target.
+    if (ok || state.info?.serial === update.serial) expectedUpdate = null;
   }
 });
 device.on("snapshot", (state) => {
@@ -150,7 +178,7 @@ device.on("snapshot", (state) => {
     Date.now() - lastLightingRetry > 1000
   ) {
     lastLightingRetry = Date.now();
-    syncLighting(pendingLighting);
+    syncLighting(pendingLighting).catch(() => {});
   }
 });
 handle("ports", () => device.ports());
@@ -185,7 +213,10 @@ handle("bind-board", async (port, target) => {
 });
 handle("migrate-binding", async (request) => {
   if (device.transport) throw Error("请先断开 Studio 的管理连接");
-  const { serial, from, to } = request || {};
+  const { serial, from, to, check } = request || {};
+  // check=true: the dual-1P wizard's read-only preflight
+  // (io/studio_backend.cpp migrate) — never touches p1.ini / p2.ini.
+  if (check === true) return discovery.checkMigration(serial, from, to);
   return discovery.migrateRole(serial, from, to);
 });
 handle("connect", (p) => {
@@ -257,12 +288,11 @@ handle("com-apply", async (token) => {
       device,
       backend,
       prepared: reviewed.prepared,
-      emit: (state) => win.webContents.send("com-status", state),
+      emit: (state) => send("com-status", state),
     });
   } finally {
     comAdapting = false;
-    if (device.transport)
-      storedPreferences().then((value) => syncLighting(value));
+    if (device.transport) resyncLighting();
   }
 });
 handle("load-preferences", async () => {
@@ -274,20 +304,31 @@ handle("save-preferences", async (value) => {
     Object.keys(preferences()).map((k) => [k, value[k]]),
   );
   clean.lightingConfigured = true;
-  const dir = app.getPath("userData");
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(
-    path.join(dir, "preferences.tmp"),
-    JSON.stringify(clean, null, 2),
-    "utf8",
-  );
-  await fs.rename(
-    path.join(dir, "preferences.tmp"),
-    path.join(dir, "preferences.json"),
-  );
+  await writePreferences(clean);
   await syncLighting(clean);
   return clean;
 });
+// Saves are serialized and each uses its own temp file, so two overlapping
+// saves can neither interleave bytes nor rename each other's half-written file.
+let preferenceWrites = Promise.resolve();
+function writePreferences(clean) {
+  const task = preferenceWrites.then(async () => {
+    const dir = app.getPath("userData");
+    await fs.mkdir(dir, { recursive: true });
+    const tmp = path.join(dir, `preferences.${randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(tmp, JSON.stringify(clean, null, 2), {
+        encoding: "utf8",
+        flag: "wx",
+      });
+      await fs.rename(tmp, path.join(dir, "preferences.json"));
+    } finally {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+    }
+  });
+  preferenceWrites = task.catch(() => {});
+  return task;
+}
 const EXPORT_NAMES = {
   ini: "arcdeck-curva.ini",
   "legacy-ini": "arcdeck-curva-legacy.ini",
@@ -383,16 +424,30 @@ handle("choose-firmware", async () => {
   return { ...details, name: path.basename(file) };
 });
 handle("install-firmware", async () => {
-  if (!image) throw Error("请先选择并校验 UF2 固件");
+  // The image may be re-chosen while our dialogs are open: everything below
+  // works on this snapshot and refuses if it was replaced mid-way.
+  const selected = image;
+  if (!selected) throw Error("请先选择并校验 UF2 固件");
   if (device.transport)
     throw Error("请进入 BOOTSEL 并等待设备断开后再选择启动盘");
-  if (expectedUpdate && expectedUpdate.kind !== image.details.targetKind)
-    throw Error("所选固件与进入 BOOTSEL 的硬件不符，禁止跨硬件刷写");
+  const crossHardware = () => {
+    const record = bootselRecord();
+    // Only a record whose UF2 is not copied yet gates this drive.
+    const pending = record && !record.copied ? record : null;
+    if (pending && pending.kind !== selected.details.targetKind)
+      throw Error("所选固件与进入 BOOTSEL 的硬件不符，禁止跨硬件刷写");
+    return pending;
+  };
+  crossHardware();
   const result = await dialog.showOpenDialog(win, {
     title: "选择 RP2040 BOOTSEL 启动盘根目录",
     properties: ["openDirectory"],
   });
   if (result.canceled) return false;
+  if (image !== selected) throw Error("所选固件已变化，请重新选择并校验 UF2");
+  if (device.transport)
+    throw Error("请进入 BOOTSEL 并等待设备断开后再选择启动盘");
+  const recorded = crossHardware();
   const root = path.resolve(result.filePaths[0]);
   if (!/^[A-Za-z]:\\$/.test(root)) throw Error("请选择启动盘根目录，例如 E:\\");
   const initialRootStat = await fs.stat(root).catch(() => null);
@@ -402,9 +457,9 @@ handle("install-firmware", async () => {
   const copied = await installToBootsel({
     fs,
     root,
-    bytes: image.bytes,
-    targetKind: image.details.targetKind,
-    recorded: expectedUpdate?.kind || 0,
+    bytes: selected.bytes,
+    targetKind: selected.details.targetKind,
+    recorded: recorded?.kind || 0,
     verifyDrive: async () => {
       if (!initialRootStat) return false;
       const nowStat = await fs.stat(root).catch(() => null);
@@ -431,13 +486,16 @@ handle("install-firmware", async () => {
           defaultId: 0,
           cancelId: 0,
           title: "确认更新",
-          message: `将 ${image.details.version}（${KIND_NAMES[image.details.targetKind]}）写入 ${root} 的 ${BOARD_NAMES[image.details.targetKind]}`,
+          message: `将 ${selected.details.version}（${KIND_NAMES[selected.details.targetKind]}）写入 ${root} 的 ${BOARD_NAMES[selected.details.targetKind]}`,
           detail:
             "启动盘本身不提供应用序列号。请仅连接要升级的这一块 RP2040-Zero；写入会替换它的现有固件。",
         })
       ).response === 1,
   });
   if (!copied) return false;
+  // Only now does the record describe a flash whose result the next
+  // reconnect should verify.
+  if (recorded && expectedUpdate === recorded) recorded.copied = true;
   return {
     copied: true,
     message:
@@ -445,16 +503,23 @@ handle("install-firmware", async () => {
   };
 });
 handle("enter-boot", async () => {
-  if (!image) throw Error("请先校验固件");
+  const selected = image;
+  if (!selected) throw Error("请先校验固件");
   if (device.sim || !device.info) throw Error("请连接真实设备");
-  if (UF2_KIND[device.backend] !== image.details.targetKind)
+  if (UF2_KIND[device.backend] !== selected.details.targetKind)
     throw Error("所选固件与当前硬件不符，禁止跨硬件刷写");
-  expectedUpdate = {
-    serial: device.info.serial,
-    version: image.details.version,
-    kind: image.details.targetKind,
-  };
+  const serial = device.info.serial;
+  // A new BOOTSEL session supersedes any older record; a failed BOOT command
+  // must leave none behind (the cold-boot model confirmation then applies).
+  expectedUpdate = null;
   await device.action("bootsel");
+  expectedUpdate = {
+    serial,
+    version: selected.details.version,
+    kind: selected.details.targetKind,
+    enteredAt: Date.now(),
+    copied: false,
+  };
   return true;
 });
 app.whenReady().then(() => {
@@ -482,7 +547,7 @@ app.whenReady().then(() => {
   win.on("close", (event) => {
     if (comAdapting) {
       event.preventDefault();
-      win.webContents.send("com-status", {
+      send("com-status", {
         message: "COM 口适配进行中，请等待完成后关闭窗口。",
       });
     }

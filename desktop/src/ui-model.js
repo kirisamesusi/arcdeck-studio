@@ -27,6 +27,12 @@
       ratio: 0.45,
     }),
   });
+  // Dictionary lookup restricted to own keys, so "toString" / "constructor"
+  // never resolve to Object.prototype members.
+  const own = (dict, key) =>
+    (typeof key === "string" || typeof key === "number") && Object.hasOwn(dict, key)
+      ? dict[key]
+      : undefined;
   function curvaPct(sorted, q) {
     return sorted[Math.min(Math.trunc(sorted.length * q), sorted.length - 1)];
   }
@@ -237,7 +243,7 @@
   }
   // Convert a measured Curva zone into a concrete threshold for a feel profile.
   function curvaSolveThreshold(measurement, profile = "standard") {
-    const p = CURVA_CAL_PROFILES[profile] || CURVA_CAL_PROFILES.standard;
+    const p = own(CURVA_CAL_PROFILES, profile) ?? CURVA_CAL_PROFILES.standard;
     const maxThresholdRaw = thresholdRaw(STEPS),
       lo = Math.min(maxThresholdRaw, measurement.minSafeRaw),
       hi = Math.min(
@@ -297,7 +303,7 @@
     if (code === "Digit0") return 39;
     if (/^F([1-9]|1[0-2])$/.test(code)) return Number(code.slice(1)) + 57;
     return (
-      {
+      own({
         Enter: 40,
         Escape: 41,
         Backspace: 42,
@@ -324,7 +330,7 @@
         ArrowLeft: 80,
         ArrowDown: 81,
         ArrowUp: 82,
-      }[code] ?? null
+      }, code) ?? null
     );
   }
   function keyName(usage) {
@@ -332,7 +338,7 @@
     if (usage >= 30 && usage <= 38) return String(usage - 29);
     if (usage >= 58 && usage <= 69) return "F" + (usage - 57);
     return (
-      {
+      own({
         0: "未绑定",
         39: "0",
         40: "Enter",
@@ -350,7 +356,7 @@
         80: "←",
         81: "↓",
         82: "↑",
-      }[usage] ?? "键码 " + usage
+      }, usage) ?? "键码 " + usage
     );
   }
   function presence(reported, observed, prefs) {

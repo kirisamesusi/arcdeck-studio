@@ -60,8 +60,10 @@
           }))
         : [];
     const d = P().ADVANCED_DEFAULTS;
-    // Same shape as docs/TRANSPORT.md "prime-advanced-read".
-    const prime = {
+    // Same shape as docs/TRANSPORT.md "prime-advanced-read". One per PRIME
+    // board (keyed by USB location, which survives COM renumbering), so the
+    // two touch panels of a DIY hub never share thresholds or dirty state.
+    const newPrime = () => ({
       fw: "4.28",
       thresholds: [...P().FACTORY.thresholds],
       gates: [...P().FACTORY.gates],
@@ -84,15 +86,19 @@
         zoneFilter: Array(34).fill(3),
       },
       dirty: false,
-    };
+    });
+    const primeBoards = new Map();
+    function primeState() {
+      const key = primeOf()?.location || "MOCKPRIME";
+      if (!primeBoards.has(key)) primeBoards.set(key, newPrime());
+      return primeBoards.get(key);
+    }
     // PRIME .bin picked by "prime-firmware-choose" and the flash stages the
     // simulated board went through (tests: refused images never reach erase).
     let chosen = null,
       picks = 0;
     const hidLog = [];
     let current = null,
-      config = defaults(),
-      delayState = { buttonDelayMs: 0, touchDelayMs: 0 },
       pressed = null,
       curvaCal = false,
       tapUntil = 0,
@@ -149,6 +155,24 @@
     const nfc = () => nfcDevice().status;
     const nfcLightOf = () => nfcDevice().light;
     const comOf = () => nfcDevice().com;
+    // Running/saved keys and thresholds, input delays, lighting policy and
+    // PSoC link speed are per board too: reconnecting keeps what that board
+    // holds, and nothing leaks from one simulated board into another.
+    const boardStates = new Map();
+    function boardState() {
+      const key = deviceKey();
+      if (!boardStates.has(key)) {
+        const initial = { ...defaults(), role: board()?.role || 1 };
+        boardStates.set(key, {
+          config: structuredClone(initial),
+          savedConfig: structuredClone(initial),
+          delay: { buttonDelayMs: 0, touchDelayMs: 0 },
+          lighting: { lightColor: "#579bff", lightBrightness: 50 },
+          psocBaud: 230400,
+        });
+      }
+      return boardStates.get(key);
+    }
     let reviewedCom = null,
       comTickets = 0;
     const flashTimers = new Set(),
@@ -210,6 +234,7 @@
             ? 1
             : 0;
       const curva = backend === "curva";
+      const config = curvaCal ? boardState().config : null;
       const pressPhys =
         curva && curvaCal && Number.isInteger(pressed) && pressed >= 0 && pressed < 34
           ? config.map[pressed]
@@ -257,13 +282,19 @@
         backend: touchOnly() ? "prime-touch-only" : backend,
         path: current,
         info: touchOnly() ? null : info(),
-        config: touchOnly() ? null : structuredClone(config),
+        config: touchOnly() ? null : structuredClone(boardState().config),
         prime: hasTouch()
-          ? { connected: true, fw: prime.fw, port: primeOf().port, location: primeOf().location }
+          ? {
+              connected: true,
+              fw: primeState().fw,
+              port: primeOf().port,
+              location: primeOf().location,
+            }
           : null,
       };
     }
     function levels() {
+      const prime = primeState();
       // Zone 9 (gate 10, gain 50) crosses its factory threshold when touched.
       const r = raw(touching() ? 9 : pressed);
       const lv = r.map((v, i) =>
@@ -280,7 +311,12 @@
       liveTimer = streamTimer = null;
       curvaCal = false;
       pressed = null;
-      nfc().studioScan = false;
+      // A picked PRIME image and a simulated tap belong to this session only.
+      chosen = null;
+      tapUntil = 0;
+      // Only a connected RP2040 has a reader session to end; when idle this
+      // must not touch whichever board deviceKey() would fall back to.
+      if (current && !touchOnly()) nfc().studioScan = false;
       clearBucket(flashTimers);
     }
     function dispose() {
@@ -293,34 +329,42 @@
       throw Error("模拟模式不支持此操作");
     };
     function action(name, arg) {
+      const st = boardState();
       switch (name) {
         case "read":
-          return structuredClone(config);
+          return structuredClone(st.config);
         case "apply":
           if (backend !== "curva") {
             const keep = ["threshold", "map", "psocFormat"];
-            if (keep.some((k) => JSON.stringify(arg[k]) !== JSON.stringify(config[k])))
+            if (keep.some((k) => JSON.stringify(arg[k]) !== JSON.stringify(st.config[k])))
               throw Error("Prime Keys 不支持修改触摸阈值、映射或数据格式");
           }
-          config = structuredClone(arg);
-          return structuredClone(config);
+          st.config = structuredClone(arg);
+          return structuredClone(st.config);
         case "save": {
           const b = board();
-          if (b && config.role !== b.role)
-            schedule(boardTimers, () => (b.role = config.role), 1500);
+          st.savedConfig = structuredClone(st.config);
+          // Capture now: by the time the simulated reboot fires the page may
+          // be connected to (and editing) a different board.
+          const nextRole = st.config.role;
+          if (b && nextRole !== b.role)
+            schedule(boardTimers, () => (b.role = nextRole), 1500);
           return true;
         }
         case "calibrate":
           if (backend !== "curva") throw Error("当前硬件不支持 PSoC 校准");
           return true;
         case "psoc-link-read":
-          return backend === "curva" ? { supported: true, baud: 230400 } : { supported: false };
+          return backend === "curva" ? { supported: true, baud: st.psocBaud } : { supported: false };
         case "psoc-link-apply":
-          if (backend !== "curva") throw Error("设备不支持此触摸速率");
+          if (backend !== "curva" || ![230400, 222222].includes(arg))
+            throw Error("设备不支持此触摸速率");
+          st.psocBaud = arg;
           return { supported: true, baud: arg };
         case "lighting-read":
-          return { supported: true, saved: true, lightColor: "#579bff", lightBrightness: 50 };
+          return { supported: true, saved: true, ...structuredClone(st.lighting) };
         case "lighting-apply":
+          st.lighting = structuredClone(arg);
           return { supported: true, saved: true, ...arg };
         case "delay-read":
           return {
@@ -328,8 +372,8 @@
             saved: true,
             dirty: false,
             maxDelayMs: 1000,
-            buttonDelayMs: delayState.buttonDelayMs,
-            touchDelayMs: backend === "curva" ? delayState.touchDelayMs : 0,
+            buttonDelayMs: st.delay.buttonDelayMs,
+            touchDelayMs: backend === "curva" ? st.delay.touchDelayMs : 0,
           };
         case "delay-apply": {
           const buttonDelayMs = arg?.buttonDelayMs ?? 0;
@@ -343,13 +387,13 @@
             touchDelayMs > 1000
           )
             throw Error("输入延迟参数无效（范围 0～1000 ms）");
-          delayState = { buttonDelayMs, touchDelayMs };
+          st.delay = { buttonDelayMs, touchDelayMs };
           return {
             supported: true,
             saved: true,
             dirty: false,
             maxDelayMs: 1000,
-            ...delayState,
+            ...st.delay,
           };
         }
         case "maintenance":
@@ -453,7 +497,6 @@
           stop();
           reviewedCom = null;
           current = path;
-          config = { ...defaults(), role: board()?.role || 1 };
           if (!touchOnly())
             liveTimer = timers.setInterval(() => emit("snapshot", snapshot()), 40);
           const s = state();
@@ -585,8 +628,9 @@
             throw Error(`${to}P 已有其他手台在线；双打最多两台，请先拔下多余的手台`);
           return { ok: true, migrate: false };
         }
-        case "prime-read":
+        case "prime-read": {
           if (!current || !hasTouch()) throw Error("未连接 PRIME 触摸板");
+          const prime = primeState();
           return {
             fw: prime.fw,
             thresholds: [...prime.thresholds],
@@ -594,7 +638,9 @@
             gains: [...prime.gains],
             dirty: prime.dirty,
           };
+        }
         case "prime-zone-apply": {
+          const prime = primeState();
           const { zones, save } = args[0] || {};
           P().validateZones(zones, prime.fw);
           for (const z of zones) {
@@ -608,10 +654,10 @@
           return handle("prime-read", []);
         }
         case "prime-save":
-          prime.dirty = false;
+          primeState().dirty = false;
           return true;
         case "prime-reload":
-          prime.dirty = false;
+          primeState().dirty = false;
           return handle("prime-read", []);
         case "prime-stream":
           timers.clearInterval(streamTimer);
@@ -621,9 +667,12 @@
           return !!args[0];
         case "prime-raw":
           return { raw: raw(), t: Date.now() };
-        case "prime-advanced-read":
+        case "prime-advanced-read": {
+          const prime = primeState();
           return { fw: prime.fw, ...structuredClone(prime.advanced) };
+        }
         case "prime-advanced-apply": {
+          const prime = primeState();
           const { key, value } = args[0] || {};
           P().validateAdvanced(key, value, prime.fw);
           // A-zone delays: null entries are not written (unknown stays unknown).

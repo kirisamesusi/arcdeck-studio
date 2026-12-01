@@ -225,24 +225,75 @@ class Discovery {
       target === "psoc" ? "" : target,
     );
   }
+  // A p<to>.ini that already exists may only be the very same pin (same
+  // serial and same PRIME location); anything else belongs to another board
+  // or touch panel and must never be overwritten silently.
+  static migrationConflict(source, target, serial, pinned) {
+    return !!(
+      target &&
+      (target.invalid ||
+        target.serial !== serial ||
+        (pinned && target.prime !== source.prime))
+    );
+  }
+  static validMigration(serial, from, to) {
+    return (
+      serialPattern.test(serial || "") &&
+      [1, 2].includes(from) &&
+      [1, 2].includes(to) &&
+      from !== to
+    );
+  }
+  // Dual-1P wizard preflight (io/studio_backend.cpp migrate, check=true): run
+  // before any role is written. Read-only — never touches p1.ini / p2.ini.
+  async checkMigration(serial, from, to) {
+    if (!Discovery.validMigration(serial, from, to))
+      throw Error("无效的角色迁移");
+    const inventory = await this.inventory();
+    const online = inventory.boards.filter((board) => !board.offline);
+    const same = online.filter((board) => board.serial === serial);
+    if (
+      same.length !== 1 ||
+      same[0].role !== from ||
+      !comPattern.test(same[0].path || "")
+    )
+      throw Error("所选手台已变化，请刷新后重试");
+    const slot = `${to}P`;
+    if (online.some((board) => board.role === to && board.serial !== serial))
+      throw Error(`${slot} 已有其他手台在线；双打最多两台，请先拔下多余的手台`);
+    if (
+      online.some(
+        (board) => (board.role === from || board.role === to) && board.live >= 0,
+      )
+    )
+      throw Error("请退出游戏后迁移绑定");
+    const bindings = await this.bindings();
+    const source = bindings[from - 1],
+      target = bindings[to - 1];
+    const pinned = !!source && !source.invalid && source.serial === serial;
+    if (Discovery.migrationConflict(source, target, serial, pinned))
+      throw Error(
+        `${slot} 已绑定其他手台或触摸板，请先在设置页恢复 ${slot} 自动识别`,
+      );
+    return { ok: true, migrate: pinned };
+  }
   // After the dual-1P wizard moved a board to another role, carry its pinned
   // binding (if any) from p<from>.ini to p<to>.ini. Never overwrites a
-  // different board already pinned to the target role.
+  // different board or PRIME already pinned to the target role; an identical
+  // pin on the target only drops the stale source file
+  // (io/studio_backend.cpp:554-558).
   async migrateRole(serial, from, to) {
-    if (
-      !serialPattern.test(serial || "") ||
-      ![1, 2].includes(from) ||
-      ![1, 2].includes(to) ||
-      from === to
-    )
+    if (!Discovery.validMigration(serial, from, to))
       throw Error("无效的角色迁移");
     const bindings = await this.bindings();
     const source = bindings[from - 1],
       target = bindings[to - 1];
     if (!source || source.invalid || source.serial !== serial) return false;
-    if (target && (target.invalid || target.serial !== serial))
-      throw Error(`${to}P 已绑定其他手台，请先在设置页恢复 ${to}P 自动识别`);
-    await this.writeBinding(to, serial, source.prime);
+    if (Discovery.migrationConflict(source, target, serial, true))
+      throw Error(
+        `${to}P 已绑定其他手台或触摸板，请先在设置页恢复 ${to}P 自动识别`,
+      );
+    if (!target) await this.writeBinding(to, serial, source.prime);
     await this.fs.rm(this.bindingPath(from), { force: true });
     return true;
   }

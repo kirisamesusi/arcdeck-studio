@@ -37,7 +37,11 @@ contextBridge.exposeInMainWorld("arcdeckHost", {
     if (!allowed.has(name)) return Promise.reject(Error("当前宿主不支持此操作"));
     return ipcRenderer.invoke(name, ...args);
   },
+  // Returns an unsubscribe callback (existing callers may ignore it).
   on: (name, fn) => {
-    if (events.has(name)) ipcRenderer.on(name, (_event, data) => fn(data));
+    if (!events.has(name) || typeof fn !== "function") return () => {};
+    const wrapper = (_event, data) => fn(data);
+    ipcRenderer.on(name, wrapper);
+    return () => ipcRenderer.removeListener(name, wrapper);
   },
 });

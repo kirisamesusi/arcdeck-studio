@@ -116,6 +116,8 @@ let rpDelay = null,
   primeTouchDelaySupported = false,
   primeTouchDelayUniform = true,
   primeTouchDelayDirty = false,
+  curvaTouchDelayDirty = false,
+  buttonDelayDirty = false,
   delaySyncEpoch = 0;
 const meter = {
   active: false,
@@ -264,11 +266,26 @@ function text(id, value) {
   $(id).textContent = value;
 }
 function toast(message, error = false) {
-  text("toast", message);
-  $("toast").classList.toggle("error", error);
-  $("toast").hidden = false;
+  const el = $("toast");
+  el.textContent = message;
+  el.classList.toggle("error", error);
+  el.hidden = false;
+  try {
+    if (typeof el.showPopover === "function") {
+      // Re-promote to the top of the Top Layer so toasts stay above any dialog
+      // opened after an earlier toast was already showing.
+      if (el.matches(":popover-open")) el.hidePopover();
+      el.showPopover();
+    }
+  } catch {}
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => ($("toast").hidden = true), 5000);
+  toastTimer = setTimeout(() => {
+    try {
+      if (typeof el.hidePopover === "function" && el.matches(":popover-open"))
+        el.hidePopover();
+    } catch {}
+    el.hidden = true;
+  }, 5000);
 }
 async function run(fn) {
   if (busy) return;
@@ -499,6 +516,10 @@ function updatePrimeStream() {
 }
 function choosePage(name) {
   if (name !== "overview" && presetDrag) cancelPresetDrag();
+  if (listening !== null) {
+    listening = null;
+    renderFunctionKeys();
+  }
   document.body.dataset.page = name;
   document.activeElement?.blur();
   page = name;
@@ -1769,7 +1790,7 @@ function presetLevel(p) {
 }
 const levelText = (level) => (level > 0 ? "+" + level : String(level));
 function curvaBaseKey() {
-  return "arcdeck.curvaBase." + (info?.serial || "default");
+  return "arcdeck.curvaBase." + (connInfo?.serial || "default");
 }
 function getCurvaBase() {
   try {
@@ -2941,13 +2962,18 @@ function intOf(id, label) {
 }
 // Validates every entry before writing any of them.
 async function applyAdvanced(entries) {
-  if (!primeAdvanced) throw Error("请先读取 PRIME 高级参数");
+  if (!primeAdvanced || !prime || !primeDraft)
+    throw Error("请先读取 PRIME 高级参数");
+  const epoch = editEpoch;
   for (const [key, value] of entries) P.validateAdvanced(key, value, prime.fw);
   for (const [key, value] of entries) {
-    primeAdvanced = await api.call("prime-advanced-apply", { key, value });
+    const next = await api.call("prime-advanced-apply", { key, value });
+    if (epoch !== editEpoch || !connected || !prime || !primeDraft) return;
+    primeAdvanced = next;
     prime.dirty = primeDraft.dirty = true;
     otherRamDirty = true;
   }
+  if (epoch !== editEpoch || !connected) return;
   renderAdvanced();
   renderPrime();
   toast("已写入触摸板 RAM；在“参数与映射”点“保存到设备”后断电保留。");
@@ -3391,6 +3417,8 @@ function onConnection(s) {
   primeTouchDelaySupported = false;
   primeTouchDelayUniform = true;
   primeTouchDelayDirty = false;
+  curvaTouchDelayDirty = false;
+  buttonDelayDirty = false;
   delaySyncEpoch++;
   for (let i = 0; i < 34; i++)
     $("strength-" + i).max = caps.has("touch-prime") ? 255 : 999;
@@ -3761,10 +3789,12 @@ function ensureInput(id) {
 }
 async function applyThresholds(indices, display) {
   if (!indices.length) throw Error("请先选择至少一个分区");
-  const raw = M.thresholdRaw(display),
+  const epoch = editEpoch,
+    raw = M.thresholdRaw(display),
     next = structuredClone(config);
   indices.forEach((i) => (next.threshold[i] = raw));
   const actual = await api.call("action", "apply", next);
+  if (epoch !== editEpoch || !connected || !draft) return;
   config = structuredClone(actual);
   otherRamDirty = true;
   indices.forEach((i) => (draft.threshold[i] = actual.threshold[i]));
@@ -3997,17 +4027,24 @@ $("color-picker").addEventListener("close", () => {
     }
   }
 });
+let pickerBackdropDown = false;
+function isColorPickerBackdrop(e) {
+  if (e.target !== $("color-picker")) return false;
+  const r = e.target.getBoundingClientRect();
+  return (
+    e.clientX < r.left ||
+    e.clientX > r.right ||
+    e.clientY < r.top ||
+    e.clientY > r.bottom
+  );
+}
+$("color-picker").addEventListener("pointerdown", (e) => {
+  pickerBackdropDown = isColorPickerBackdrop(e);
+});
 $("color-picker").addEventListener("click", (e) => {
-  if (e.target === $("color-picker")) {
-    const r = e.target.getBoundingClientRect();
-    if (
-      e.clientX < r.left ||
-      e.clientX > r.right ||
-      e.clientY < r.top ||
-      e.clientY > r.bottom
-    )
-      e.target.close();
-  }
+  const close = pickerBackdropDown && isColorPickerBackdrop(e);
+  pickerBackdropDown = false;
+  if (close) e.target.close();
 });
 $("light-keep-on").addEventListener("change", renderLightChoices);
 document.querySelectorAll("[data-effect]").forEach((b) =>
@@ -4036,14 +4073,18 @@ function draw() {
     low -= margin;
     high += margin;
   }
+  const dark = document.documentElement.dataset.theme === "dark",
+    cs = getComputedStyle(document.documentElement),
+    gridColor = cs.getPropertyValue("--line").trim() || (dark ? "#3b3456" : "#eadfcc"),
+    axisColor = cs.getPropertyValue("--muted").trim() || (dark ? "#b7add0" : "#6b6280");
   for (let i = 0; i <= 4; i++) {
     const y = 20 + (i * (h - 50)) / 4;
-    ctx.strokeStyle = "#eadfcc";
+    ctx.strokeStyle = gridColor;
     ctx.beginPath();
     ctx.moveTo(65, y);
     ctx.lineTo(w - 15, y);
     ctx.stroke();
-    ctx.fillStyle = "#6b6280";
+    ctx.fillStyle = axisColor;
     ctx.fillText(
       Math.round(high - ((high - low) * i) / 4).toString(),
       8,
@@ -4051,8 +4092,8 @@ function draw() {
     );
   }
   for (const [offset, color] of [
-    [35, "#218468"],
-    [1, "#497fca"],
+    [35, dark ? "#7ce3c6" : "#218468"],
+    [1, dark ? "#7cb4ff" : "#497fca"],
   ]) {
     ctx.strokeStyle = color;
     ctx.lineWidth = 1.8;
@@ -4065,7 +4106,7 @@ function draw() {
     });
     ctx.stroke();
   }
-  ctx.fillStyle = "#6b6280";
+  ctx.fillStyle = axisColor;
   ctx.fillText(
     points.length ? `${(points[0][0] / 1000).toFixed(1)} s` : "等待采样",
     65,
@@ -4441,8 +4482,8 @@ bind("adapt-com", async () => {
       result.ok ? result.message : result.error || result.message,
       !result.ok,
     );
-    await refresh();
-    await refreshCurrentCom({ keepStatus: true });
+    await refresh().catch(() => {});
+    await refreshCurrentCom({ keepStatus: true }).catch(() => {});
   } catch (e) {
     showComStatus({ ok: false, message: e.message });
     throw e;
@@ -4571,7 +4612,9 @@ bind("apply-config", async () => {
 bind("save-config", async () => {
   if (!caps.has("touch-prime")) return saveRp2040();
   if (primeChanges().length) throw Error("还有未应用的编辑，请先应用参数");
+  const epoch = editEpoch;
   await api.call("prime-save");
+  if (epoch !== editEpoch || !connected || !prime || !primeDraft) return;
   prime.dirty = primeDraft.dirty = false;
   otherRamDirty = false;
   inlineSavePending = false;
@@ -4589,10 +4632,12 @@ bind("export-config", async () => {
     toast("配置已导出");
 });
 bind("import-config", async () => {
+  const epoch = editEpoch;
   const imported = await api.call(
     "import-config",
     draft ? currentDraft() : null,
   );
+  if (epoch !== editEpoch || !connected) return;
   if (imported?.prime) {
     // Only PRIME presets (arcdeck-prime-v1) reach here; the host rejects
     // Curva INI/JSON for Prime hardware before parsing.
@@ -4645,6 +4690,10 @@ window.addEventListener(
     const index = listening,
       fromOverview = page === "overview" && index >= 8;
     listening = null;
+    if (busy || !connected || !config || !draft) {
+      renderFunctionKeys();
+      return;
+    }
     run(async () => {
       const epoch = editEpoch;
       const next = structuredClone(config);
@@ -4922,6 +4971,7 @@ function applyTheme(theme) {
   try {
     window.localStorage?.setItem("arcdeck.theme", dark ? "dark" : "light");
   } catch {}
+  if (typeof page !== "undefined" && page === "advanced") draw();
 }
 (function initTheme() {
   let saved = "light";
@@ -5050,6 +5100,8 @@ async function loadDelays() {
     }
   }
   if (epoch !== delaySyncEpoch || !connected) return;
+  curvaTouchDelayDirty = false;
+  buttonDelayDirty = false;
   setDelayInputs(touchMs, btnMs);
   renderDelayStatus();
   controls();
@@ -5060,6 +5112,7 @@ async function applyHardwareDelay(
   { touchChanged = true, buttonChanged = true } = {},
 ) {
   if (!connected) throw Error("请先连接设备");
+  const epoch = editEpoch;
   const t = clampDelayUi(touchMs),
     b = clampDelayUi(buttonMs);
   const curva = caps.has("touch-curva"),
@@ -5068,17 +5121,35 @@ async function applyHardwareDelay(
   const writeTouchPrime = touchPrime && (touchChanged || !rp);
   if (rp && buttonChanged && b > 0 && !rpDelay?.supported)
     throw Error("当前 RP2040 固件暂不支持主按键延迟，请先更新固件");
-  if (curva && t > 0 && !rpDelay?.supported)
+  if (curva && touchChanged && t > 0 && !rpDelay?.supported)
     throw Error("当前 Curva 固件暂不支持硬件触摸延迟，请先更新固件");
   if (writeTouchPrime && t > 0 && !primeTouchDelaySupported)
     throw Error("当前 PRIME 触摸板固件暂不支持 A 区延迟，请先更新 PRIME 固件");
   let anySaved = false;
-  if (rp && rpDelay?.supported && (buttonChanged || curva)) {
+  const writeRp =
+    rp &&
+    rpDelay?.supported &&
+    (buttonChanged ||
+      (curva && touchChanged) ||
+      rpDelay.saved === false ||
+      !writeTouchPrime);
+  if (writeRp) {
+    // Preserve untouched firmware values (e.g. >500ms) instead of overwriting
+    // them with the clamped UI value when the user only edited the other axis.
+    const nextBtn = buttonChanged ? b : rpDelay.buttonDelayMs;
+    const nextTouch = curva
+      ? touchChanged
+        ? t
+        : rpDelay.touchDelayMs
+      : 0;
     const res = await api.call("action", "delay-apply", {
-      buttonDelayMs: b,
-      touchDelayMs: curva ? t : 0,
+      buttonDelayMs: nextBtn,
+      touchDelayMs: nextTouch,
     });
+    if (epoch !== editEpoch || !connected) return;
     rpDelay = res;
+    if (buttonChanged) buttonDelayDirty = false;
+    if (curva && touchChanged) curvaTouchDelayDirty = false;
     anySaved = true;
   }
   let primeSaved = true;
@@ -5096,8 +5167,10 @@ async function applyHardwareDelay(
       );
     const arr = Array(8).fill(t);
     await api.call("prime-advanced-apply", { key: "aDelay", value: arr });
+    if (epoch !== editEpoch || !connected) return;
     if (primeSaved) {
       await api.call("prime-save");
+      if (epoch !== editEpoch || !connected) return;
       otherRamDirty = false;
       inlineSavePending = false;
       if (prime) prime.dirty = false;
@@ -5135,15 +5208,23 @@ for (const [rangeId, inputId, isTouch] of [
   ["delay-touch-range", "delay-touch-input", true],
   ["delay-button-range", "delay-button-input", false],
 ]) {
+  const markDirty = () => {
+    if (isTouch) {
+      primeTouchDelayDirty = true;
+      curvaTouchDelayDirty = true;
+    } else {
+      buttonDelayDirty = true;
+    }
+  };
   $(rangeId).addEventListener("input", () => {
     $(inputId).value = $(rangeId).value;
-    if (isTouch) primeTouchDelayDirty = true;
+    markDirty();
   });
   $(inputId).addEventListener("input", () => {
     if ($(inputId).value === "") return;
     const v = clampDelayUi($(inputId).value);
     $(rangeId).value = String(v);
-    if (isTouch) primeTouchDelayDirty = true;
+    markDirty();
   });
   $(inputId).addEventListener("blur", () => {
     const v = clampDelayUi($(inputId).value);
@@ -5155,7 +5236,12 @@ bind("delay-apply", () =>
   applyHardwareDelay(
     Number($("delay-touch-input").value),
     Number($("delay-button-input").value),
-    { touchChanged: primeTouchDelayDirty || !caps.has("rp2040"), buttonChanged: true },
+    {
+      touchChanged: caps.has("touch-curva")
+        ? curvaTouchDelayDirty
+        : primeTouchDelayDirty || !caps.has("rp2040"),
+      buttonChanged: buttonDelayDirty,
+    },
   ),
 );
 bind("delay-reset", () =>
@@ -5839,6 +5925,10 @@ function resetReader() {
   reader.epoch++;
   Object.assign(reader, readerInitialState());
   reader.pickerPreview = null;
+  if (pickerTarget === "reader") {
+    reader.pickerOrigin = null;
+    if ($("color-picker")?.open) $("color-picker").close();
+  }
   // Privacy: never leave the previous device's recent-tap buttons (their
   // data-key holds the full card number) in the DOM.
   $("reader-recent-list").replaceChildren();

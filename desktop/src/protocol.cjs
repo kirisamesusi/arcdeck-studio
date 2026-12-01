@@ -29,32 +29,50 @@ class Parser {
     this.onPacket = onPacket;
     this.errors = 0;
     this.at = 0;
+    // Bytes still ahead that belong to a frame already counted as corrupt:
+    // false headers inside it are resync noise, not additional errors.
+    this.quiet = 0;
+  }
+  skip(count) {
+    this.buf = this.buf.subarray(count);
+    this.quiet = Math.max(0, this.quiet - count);
+  }
+  fault() {
+    if (!this.quiet) this.errors++;
   }
   push(data, now = Date.now()) {
-    if (now - this.at > 200) this.buf = Buffer.alloc(0);
+    if (now - this.at > 200) {
+      this.buf = Buffer.alloc(0);
+      this.quiet = 0;
+    }
     this.at = now;
     this.buf = Buffer.concat([this.buf, Buffer.from(data)]);
     while (this.buf.length >= 2) {
       const start = this.buf.indexOf("CV");
       if (start < 0) {
-        this.buf = this.buf.at(-1) === 67 ? Buffer.from("C") : Buffer.alloc(0);
+        this.skip(this.buf.length - (this.buf.at(-1) === 67 ? 1 : 0));
         return;
       }
-      this.buf = this.buf.subarray(start);
+      this.skip(start);
       if (this.buf.length < 7) return;
       const n = this.buf.readUInt16LE(5);
       if (this.buf[2] !== 1 || n > MAX) {
-        this.errors++;
-        this.buf = this.buf.subarray(1);
+        this.fault();
+        this.skip(1);
         continue;
       }
       if (this.buf.length < n + 9) return;
       const b = this.buf.subarray(0, n + 9);
-      this.buf = this.buf.subarray(n + 9);
+      // Verify before consuming: a noise "CV\x01" header with a plausible
+      // length must not swallow the real frames that follow it.
       if (crc16(b.subarray(2, -2)) !== b.readUInt16LE(n + 7)) {
-        this.errors++;
+        this.fault();
+        this.quiet = Math.max(this.quiet, n + 9);
+        this.skip(1);
         continue;
       }
+      this.skip(n + 9);
+      this.quiet = 0;
       this.onPacket({
         cmd: b[3],
         seq: b[4],

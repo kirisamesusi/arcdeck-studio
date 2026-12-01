@@ -233,6 +233,8 @@ unsigned installed_target_kind(const Path &drive) {
   Bytes flash;
   std::array<uint8_t, 512> raw{};
   size_t next = 0;
+  uint32_t total_blocks = 0;
+  uint32_t blocks_read = 0;
   bool boot2_erased = false;
   unsigned found_kind = 0;
   while (flash.size() < installed_scan) {
@@ -249,9 +251,17 @@ unsigned installed_target_kind(const Path &drive) {
     if (!got) break;  // end of file: every block up to here was scanned
     if (got != raw.size()) throw std::runtime_error("CURRENT.UF2 读取不完整，不能确认板卡现有固件");
     const std::span<const uint8_t> block(raw);
+    const uint32_t block_no = le(block, 20, 4);
+    const uint32_t num_blocks = le(block, 24, 4);
+    if (!blocks_read) {
+      total_blocks = num_blocks;
+      if (!total_blocks) throw std::runtime_error("CURRENT.UF2 格式无效，不能确认板卡现有固件");
+    }
     if (le(block, 0, 4) != 0x0a324655 || le(block, 4, 4) != 0x9e5d5157 || le(block, 508, 4) != 0x0ab16f30 ||
-        le(block, 16, 4) != 256 || le(block, 12, 4) != flash_base + flash.size())
+        le(block, 16, 4) != 256 || le(block, 12, 4) != flash_base + flash.size() ||
+        block_no != blocks_read || num_blocks != total_blocks)
       throw std::runtime_error("CURRENT.UF2 格式无效，不能确认板卡现有固件");
+    ++blocks_read;
     flash.insert(flash.end(), block.begin() + 32, block.begin() + 32 + 256);
     // RP2040 always boots through the 256-byte boot2 stage at the start of
     // flash; keep validating all remaining blocks before returning.
@@ -271,6 +281,9 @@ unsigned installed_target_kind(const Path &drive) {
     }
   }
   if (flash.empty()) throw std::runtime_error("CURRENT.UF2 为空，不能确认板卡现有固件");
+  const uint32_t expected_blocks = std::min<uint32_t>(total_blocks, uint32_t(installed_scan / 256));
+  if (blocks_read < expected_blocks)
+    throw std::runtime_error("CURRENT.UF2 读取不完整，不能确认板卡现有固件");
   return boot2_erased ? 0 : found_kind;
 }
 

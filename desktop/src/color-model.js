@@ -10,7 +10,7 @@
     const high = Math.max(r, g, b),
       low = Math.min(r, g, b),
       delta = high - low;
-    let h = previousHue;
+    let h = Number.isFinite(previousHue) ? previousHue : 0;
     if (delta) {
       if (high === r) h = 60 * ((g - b) / delta);
       else if (high === g) h = 60 * ((b - r) / delta + 2);

@@ -9,6 +9,14 @@
 (function (root) {
   "use strict";
   const online = (board) => !board.offline && !!board.path;
+  // RP2040 serials are hex strings whose case differs between hosts; an empty
+  // or missing serial never identifies a board.
+  const sameSerial = (a, b) =>
+    typeof a === "string" &&
+    typeof b === "string" &&
+    !!a &&
+    !!b &&
+    a.toUpperCase() === b.toUpperCase();
   function roleConflicts(inventory) {
     const groups = [];
     for (const role of [1, 2]) {
@@ -24,14 +32,13 @@
   // inventory alone, so every host gets the check before anything is written.
   function roleSwitchBlocker(inventory, board, role) {
     const boards = inventory?.boards || [];
+    const other = (b) => b !== board && !sameSerial(b.serial, board.serial);
     const occupant = boards.find(
-      (b) => online(b) && b.role === role && b.serial !== board.serial,
+      (b) => online(b) && b.role === role && other(b),
     );
     if (occupant)
       return `${role}P 已有手台在线（${occupant.label || occupant.path}）；双打最多两台，改过去只会变成两台 ${role}P。请先拔下多余的手台。`;
-    const pinned = boards.find(
-      (b) => b.role === role && b.pinned && b.serial !== board.serial,
-    );
+    const pinned = boards.find((b) => b.role === role && b.pinned && other(b));
     if (pinned)
       return `${role}P 已绑定到另一台手台（序列号 ${pinned.serial}）；请先在设置页把 ${role}P 恢复自动识别，再切换。`;
     return "";
@@ -115,6 +122,9 @@
         });
         try {
           await open(candidate);
+          // Frames delivered while opening may be the previous candidate's
+          // tail; only what arrives from the opened candidate counts.
+          hit = false;
           for (let t = 0; t < listenMs && !hit; t += 100) {
             if (options.cancelled?.()) break;
             await sleep(timers, 100);
@@ -126,6 +136,7 @@
           off();
           await close();
         }
+        if (options.cancelled?.()) return null;
         if (hit) return candidate;
       }
     return null;
@@ -171,35 +182,44 @@
       state = options.onState || (() => {});
     if (![1, 2].includes(role) || role === board.role)
       throw Error("目标角色无效");
+    // The serial is the only identity that survives re-enumeration.
+    if (typeof board.serial !== "string" || !board.serial)
+      throw Error("所选手台没有序列号，无法确认切换后的身份");
+    // Closing the wizard before apply/save must never reach the flash.
+    const checkCancelled = () => {
+      if (options.cancelled?.()) throw Error("已取消角色切换");
+    };
+    checkCancelled();
     state({ step: "check", board });
     const fresh = await api.call("inventory");
+    checkCancelled();
     const now = (fresh?.boards || []).find(
-      (b) => online(b) && b.serial === board.serial,
+      (b) => online(b) && sameSerial(b.serial, board.serial),
     );
     if (!now || now.role !== board.role || now.path !== board.path)
       throw Error("所选手台已变化，请刷新后重试");
     const blocker = roleSwitchBlocker(fresh, board, role);
     if (blocker) throw Error(blocker);
     // Hosts that can see p1.ini / p2.ini and game sessions re-check natively.
-    if (api.capabilities?.rolePreflight)
+    if (api.capabilities?.rolePreflight) {
       await api.call("migrate-binding", {
         serial: board.serial,
         from: board.role,
         to: role,
         check: true,
       });
+      checkCancelled();
+    }
     state({ step: "write", board });
     const connection = await api.call("connect", board.path);
     let restarted = false;
     try {
+      checkCancelled();
       const info = connection?.info;
-      if (
-        board.serial &&
-        info?.serial &&
-        info.serial.toUpperCase() !== board.serial.toUpperCase()
-      )
+      if (!sameSerial(info?.serial, board.serial))
         throw Error("连接的手台与所选序列号不一致，请刷新后重试");
       const config = await api.call("action", "read");
+      checkCancelled();
       const actual = await api.call("action", "apply", { ...config, role });
       if (actual?.role !== role) throw Error("角色写入读回不一致");
       await api.call("action", "save");
@@ -224,7 +244,7 @@
       const inventory = await api.call("inventory").catch(() => null);
       found =
         inventory?.boards?.find(
-          (b) => online(b) && b.serial === board.serial && b.role === role,
+          (b) => online(b) && sameSerial(b.serial, board.serial) && b.role === role,
         ) || null;
     }
     if (!found)

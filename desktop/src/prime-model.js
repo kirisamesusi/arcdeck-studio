@@ -220,16 +220,22 @@
   // Extract the steady part of one held press: the first `windowMs` of samples
   // after the signal stayed above `onLevel` for `settleMs`, dropping spikes
   // shorter than the settle time.
+  // A sampling gap larger than `maxGapMs` (dropped frames) restarts the run,
+  // matching pressHoldProgress() and ui-model curvaPressWindow().
   function pressWindow(samples, onLevel, options = {}) {
     const windowMs = options.windowMs ?? OPT_PRESS_WINDOW_MS,
-      settleMs = options.settleMs ?? OPT_PRESS_SETTLE_MS;
-    let start = null;
+      settleMs = options.settleMs ?? OPT_PRESS_SETTLE_MS,
+      maxGapMs = options.maxGapMs ?? OPT_MAX_SAMPLE_GAP_MS;
+    let start = null,
+      prevT = null;
     for (const { t, v } of samples) {
-      if (v <= onLevel) {
-        start = null;
+      if (v <= onLevel || (prevT !== null && t - prevT > maxGapMs)) {
+        start = v > onLevel ? t : null;
+        prevT = v > onLevel ? t : null;
         continue;
       }
       if (start === null) start = t;
+      prevT = t;
       if (t - start >= settleMs + windowMs) {
         const from = start + settleMs;
         return samples
@@ -344,7 +350,10 @@
     );
   }
   function presetThresholds(level, base = FACTORY.thresholds) {
-    const factor = PRESET_FACTORS[level];
+    // Own keys only: "toString" / "constructor" are not sensitivity levels.
+    const factor = Object.hasOwn(PRESET_FACTORS, level)
+      ? PRESET_FACTORS[level]
+      : undefined;
     if (factor === undefined) throw Error("灵敏度档位应为 -5～+5");
     if (!Array.isArray(base) || base.length !== ZONES)
       throw Error("预设基准应为 34 路阈值");
@@ -359,6 +368,9 @@
       if (!isInt(z?.index, 0, ZONES - 1) || seen.has(z.index))
         throw Error("PRIME 分区序号无效或重复");
       seen.add(z.index);
+      // A zone that writes nothing is refused (io/studio_prime.cpp).
+      if (z.threshold === undefined && z.gate === undefined && z.gain === undefined)
+        throw Error("PRIME 分区未包含阈值、死区或增益");
       if (z.threshold !== undefined && !isInt(z.threshold, 0, LEVEL_MAX))
         throw Error("阈值应为 0～255 的整数");
       if (z.gate !== undefined && !isInt(z.gate, 0, limit))
@@ -405,6 +417,7 @@
           throw Error("ACC LUT 应为 34 对 lo ≤ hi 的 0～255 整数");
         return value;
       case "aDelay":
+        if (!f.aDelay) throw Error("当前 PRIME 固件不支持 A 区延迟（需 4.28+）");
         if (
           !Array.isArray(value) ||
           value.length !== 8 ||

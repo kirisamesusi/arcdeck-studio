@@ -33,6 +33,9 @@ function decodeLighting(bytes) {
     lightOnConnect: !!b[1],
     lightIdleMode: modes[b[2]],
     lightBrightness: b[3],
+    // The wire carries 0..100 %; never let 1..20 % pass for a legacy
+    // 1..20 step value when re-encoded (validatePreferences would ×5 it).
+    lightBrightnessScale: 100,
     lightIdleMinutes: b[4],
     lightColor: "#" + b.subarray(5, 8).toString("hex"),
     state: b[8],

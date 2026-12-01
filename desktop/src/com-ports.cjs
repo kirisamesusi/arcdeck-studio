@@ -29,13 +29,22 @@ class ComPorts {
             );
           if (!error && !stdout.trim() && args[0] === "--elevate")
             return resolve({});
+          let result;
           try {
-            const result = JSON.parse(stdout.replace(/^\uFEFF/, ""));
-            if (error && result.error) reject(Error(result.error));
-            else resolve(result);
+            result = JSON.parse(stdout.replace(/^\uFEFF/, ""));
           } catch (e) {
-            reject(e);
+            return reject(error || e);
           }
+          // A non-zero exit is a failure even when the JSON lacks `error`.
+          if (error)
+            reject(
+              Error(
+                (typeof result?.error === "string" && result.error) ||
+                  (typeof result?.message === "string" && result.message) ||
+                  error.message,
+              ),
+            );
+          else resolve(result);
         },
       );
       child.stdin.on("error", () => {});
@@ -77,6 +86,11 @@ async function prepareDevice({ device, backend, emit = () => {} }) {
   if (!device.transport || !device.info || device.sim)
     throw Error("请先连接真实 Curva 管理接口");
   const identity = { ...device.info };
+  // Snapshot the link: every await below may race a disconnect/reconnect.
+  const managementPort = device.transport.path;
+  const sameLink = () =>
+    device.transport?.path === managementPort &&
+    device.info?.serial === identity.serial;
   const config = await device.action("read");
   if (config.role !== identity.bootRole)
     throw Error(
@@ -93,7 +107,8 @@ async function prepareDevice({ device, backend, emit = () => {} }) {
   const fwNfcReady = Boolean(
     nfcStatus?.supported && nfcStatus.module === "ready",
   );
-  const current = currentPorts(inventory, identity, device.transport.path, {
+  if (!sameLink()) throw Error("检查期间连接的设备已变化，请重新连接后再适配");
+  const current = currentPorts(inventory, identity, managementPort, {
     fwNfcReady,
   });
   const includeNfc = Boolean(fwNfcReady && current.nfc);
@@ -101,11 +116,12 @@ async function prepareDevice({ device, backend, emit = () => {} }) {
     schema: 1,
     role: config.role,
     serial: identity.serial,
-    managementPort: device.transport.path,
+    managementPort,
     includeNfc,
     inventory,
   };
   const plan = await backend.plan(request);
+  if (!sameLink()) throw Error("检查期间连接的设备已变化，请重新连接后再适配");
   return { request, plan, identity, current, nfcReady: includeNfc };
 }
 function currentPorts(inventory, identity, managementPort, options = {}) {
@@ -233,13 +249,22 @@ async function adaptDevice({
     message: "正在重新识别管理接口…",
     plan: result.plan || plan,
   });
-  const target = result.ok ? plan.management : request.managementPort;
+  // An incomplete rollback may leave the management interface on either the
+  // original or the planned number: look for both.
+  const targets = result.ok
+    ? [plan.management]
+    : result.rollbackComplete
+      ? [request.managementPort]
+      : [request.managementPort, plan.management];
   let reconnected = false;
   for (let attempt = 0; attempt < 8; attempt++) {
     await sleep(attempt === 0 ? 400 : 700);
     try {
       const ports = await device.ports();
-      if (!ports.some((p) => p.path === target)) continue;
+      const target = targets.find(
+        (port) => port && ports.some((p) => p.path === port),
+      );
+      if (!target) continue;
       const state = await device.connect(target);
       if (
         state.info.serial !== identity.serial ||

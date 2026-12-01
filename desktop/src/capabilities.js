@@ -103,7 +103,11 @@
   // It adds the 4th COM slot ("com-nfc"); the reader tab itself never
   // depends on it. Only RP2040 backends ("nfc") can own an MI_09 port.
   function capabilities(backend, env = {}) {
-    const caps = new Set(MATRIX[backend] || MATRIX.none);
+    const caps = new Set(
+      typeof backend === "string" && Object.hasOwn(MATRIX, backend)
+        ? MATRIX[backend]
+        : MATRIX.none,
+    );
     if (env.desktop) caps.add("desktop");
     else caps.add("web");
     if (env.nfcComReady === true && caps.has("nfc")) caps.add("com-nfc");

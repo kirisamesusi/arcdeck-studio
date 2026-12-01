@@ -201,18 +201,23 @@ function installedTargetKind(bytes) {
   const b = Buffer.from(bytes).subarray(0, INSTALLED_READ);
   if (!b.length) throw Error("CURRENT.UF2 为空，不能确认板卡现有固件");
   if (b.length % 512) throw Error("CURRENT.UF2 读取不完整，不能确认板卡现有固件");
+  const count = b.length / 512,
+    totalBlocks = b.readUInt32LE(24);
   const flash = Buffer.alloc(b.length / 2);
   let next = 0;
   let boot2Erased = false;
   let foundKind = 0;
-  for (let i = 0; i < b.length / 512; i++) {
+  for (let i = 0; i < count; i++) {
     const p = b.subarray(i * 512, (i + 1) * 512);
     if (
       p.readUInt32LE(0) !== 0x0a324655 ||
       p.readUInt32LE(4) !== 0x9e5d5157 ||
       p.readUInt32LE(508) !== 0x0ab16f30 ||
       p.readUInt32LE(16) !== 256 ||
-      p.readUInt32LE(12) !== FLASH_BASE + i * 256
+      p.readUInt32LE(12) !== FLASH_BASE + i * 256 ||
+      !totalBlocks ||
+      p.readUInt32LE(20) !== i ||
+      p.readUInt32LE(24) !== totalBlocks
     )
       throw Error("CURRENT.UF2 格式无效，不能确认板卡现有固件");
     p.copy(flash, i * 256, 32, 32 + 256);
@@ -236,6 +241,10 @@ function installedTargetKind(bytes) {
       foundKind = checked.targetKind;
     }
   }
+  // A dump cut on a 512-byte boundary looks well-formed block by block, yet
+  // the meta may lie past the cut: "no header found" proves nothing then.
+  if (count < Math.min(totalBlocks, INSTALLED_READ / 512))
+    throw Error("CURRENT.UF2 读取不完整，不能确认板卡现有固件");
   return boot2Erased ? 0 : foundKind;
 }
 // Reads the start of CURRENT.UF2 with exact end-of-file detection, so an I/O

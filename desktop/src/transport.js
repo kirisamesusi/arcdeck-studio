@@ -189,14 +189,25 @@
       return new URLSearchParams();
     }
   }
+  // One in-flight load per page and script: concurrent callers share it, so
+  // the same <script> is never inserted twice. A failed load may be retried.
+  const scriptLoads = new WeakMap();
   function loadScript(env, src) {
-    return new Promise((resolve, reject) => {
+    let loads = scriptLoads.get(env);
+    if (!loads) scriptLoads.set(env, (loads = new Map()));
+    if (loads.has(src)) return loads.get(src);
+    const promise = new Promise((resolve, reject) => {
       const s = env.document.createElement("script");
       s.src = src;
       s.onload = resolve;
       s.onerror = () => reject(Error("无法加载 " + src));
       env.document.head.append(s);
+    }).catch((error) => {
+      loads.delete(src);
+      throw error;
     });
+    loads.set(src, promise);
+    return promise;
   }
   async function selectAdapter(env, emit, options) {
     const params = query(env),
@@ -286,38 +297,61 @@
       },
       /* DEV_PREVIEW_START */
       async setPreview(mode) {
+        // Validate before anything is torn down: a bad mode changes nothing.
+        if (
+          ![
+            "real",
+            "curva",
+            "prime-combo",
+            "prime-keys-only",
+            "prime-touch-only",
+          ].includes(mode)
+        )
+          throw Error("未知预览模式：" + mode);
         const epoch = ++previewEpoch;
         await facade.ready;
         if (epoch !== previewEpoch) return;
-        if (activeAdapter && activeAdapter !== realAdapter) {
-          await activeAdapter.call("disconnect", []).catch(() => {});
-          activeAdapter.dispose?.();
-        }
-        if (epoch !== previewEpoch) return;
-        if (mode === "real") {
+        const useReal = () => {
           activeAdapter = realAdapter;
           facade.kind = realKind;
           facade.capabilities = { ...realCaps };
+        };
+        // Detach the previous mock first (its late events are then dropped),
+        // and dispose exactly that instance — never whatever is active after
+        // the await, which may already be a newer adapter.
+        const prev = activeAdapter;
+        if (prev && prev !== realAdapter) {
+          useReal();
+          await prev.call("disconnect", []).catch(() => {});
+          prev.dispose?.();
+          if (epoch !== previewEpoch) return;
+        }
+        if (mode === "real") {
+          useReal();
           return;
         }
-        if (
-          !["curva", "prime-combo", "prime-keys-only", "prime-touch-only"].includes(
-            mode,
-          )
-        )
-          throw Error("未知预览模式：" + mode);
-        if (!env.ArcDeckMockHost) await loadScript(env, "mock-host.js");
-        if (epoch !== previewEpoch) return;
-        const mockCell = { adapter: null };
-        const host = env.ArcDeckMockHost.create({
-          backend: mode,
-          scenario: "",
-          emit: emitFor(mockCell),
-          timers: options.timers || env,
-        });
-        const adapter = handlerAdapter("mock", host);
-        mockCell.adapter = adapter;
-        activeAdapter = adapter;
+        let host;
+        try {
+          if (!env.ArcDeckMockHost) await loadScript(env, "mock-host.js");
+          if (epoch !== previewEpoch) return;
+          const mockCell = { adapter: null };
+          host = env.ArcDeckMockHost.create({
+            backend: mode,
+            scenario: "",
+            emit: emitFor(mockCell),
+            timers: options.timers || env,
+          });
+          const adapter = handlerAdapter("mock", host);
+          mockCell.adapter = adapter;
+          activeAdapter = adapter;
+        } catch (error) {
+          // Superseded: the newer call owns the routing. Otherwise fall back
+          // cleanly to the real host before reporting the failure.
+          if (epoch !== previewEpoch) return;
+          host?.dispose?.();
+          useReal();
+          throw error;
+        }
         facade.kind = "mock";
         facade.capabilities = {
           desktop: !!host.capabilities?.desktop,

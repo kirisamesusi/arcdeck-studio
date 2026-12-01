@@ -18,6 +18,12 @@ const {
 class Simulator {
   constructor(receive) {
     this.receive = receive;
+    this.closed = false;
+    // Pending 4 ms replies, cleared on close() so none fires after the link.
+    this.replies = new Set();
+    // Same policy cmd 11 reports before any cmd 12: cmd 13 may run first.
+    this.lightPolicy = Buffer.from([1, 1, 0, 50, 3, 0x57, 0x9b, 0xff]);
+    this.lightDirty = false;
     this.config = defaults();
     this.start = Date.now();
     this.maintenance = false;
@@ -40,15 +46,22 @@ class Simulator {
     this.savedNfcLight = structuredClone(this.nfcLight);
     this.parser = new Parser((p) => this.command(p));
     this.timer = setInterval(() => {
-      if (this.live) receive(encode(0x40, 0, this.snapshot()));
+      if (this.live && !this.closed) receive(encode(0x40, 0, this.snapshot()));
     }, 20);
   }
   write(b, cb) {
+    if (this.closed) {
+      cb?.(Error("Port is not open"));
+      return;
+    }
     this.parser.push(b);
     cb?.();
   }
   close(cb) {
+    this.closed = true;
     clearInterval(this.timer);
+    for (const id of this.replies) clearTimeout(id);
+    this.replies.clear();
     cb?.();
   }
   snapshot() {
@@ -141,14 +154,14 @@ class Simulator {
           break;
         case 11:
           result = Buffer.concat([
-            this.lightPolicy || Buffer.from([1, 1, 0, 50, 3, 0x57, 0x9b, 0xff]),
+            this.lightPolicy,
             Buffer.from([0, +!!this.lightDirty]),
           ]);
           break;
         case 12:
           if (data.length !== 8) status = 2;
           else {
-            if (!this.lightPolicy?.equals(data)) this.lightDirty = true;
+            if (!this.lightPolicy.equals(data)) this.lightDirty = true;
             this.lightPolicy = Buffer.from(data);
           }
           break;
@@ -304,17 +317,17 @@ class Simulator {
     } catch {
       status = 2;
     }
-    setTimeout(
-      () =>
-        this.receive(
-          encode(
-            cmd | 0x80,
-            seq,
-            Buffer.concat([Buffer.from([status]), result]),
-          ),
-        ),
-      4,
+    if (this.closed) return;
+    const reply = encode(
+      cmd | 0x80,
+      seq,
+      Buffer.concat([Buffer.from([status]), result]),
     );
+    const id = setTimeout(() => {
+      this.replies.delete(id);
+      if (!this.closed) this.receive(reply);
+    }, 4);
+    this.replies.add(id);
   }
 }
 module.exports = { Simulator };

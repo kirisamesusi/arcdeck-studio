@@ -190,12 +190,15 @@ function encodeCardId(id, cardTypeName, explicitFormat) {
     }
     bytes = Buffer.from(id, "hex");
   } else if (format === 1) {
-    bytes = Buffer.from(id, "ascii");
-    for (const byte of bytes) {
-      if (byte < 0x20 || byte > 0x7e) {
+    // Check the JS string itself: Buffer "ascii" keeps only the low byte of
+    // each UTF-16 unit, so "é" / "中" would silently become other characters.
+    for (let i = 0; i < id.length; i++) {
+      const code = id.charCodeAt(i);
+      if (code < 0x20 || code > 0x7e) {
         throw Error("ASCII 卡号包含不可打印字符");
       }
     }
+    bytes = Buffer.from(id, "ascii");
   } else {
     if (!/^[0-9]+$/.test(id) || id.length % 2 !== 0) {
       throw Error("BCD 卡号必须为偶数位十进制数字");
@@ -258,6 +261,10 @@ function encodeNfcStatus(dto, options = {}) {
       b[29] = 1;
       b.writeInt32LE(dto.card.balance, 30);
       b[34] = currencyIdx;
+    }
+    // Symmetric with decodeNfcStatus(): never emit a frame it would refuse.
+    if (!cardFieldsValid(cardType, idFormat, bytes.length, b[29], b[34])) {
+      throw Error("读卡器卡片类型与卡号编码、长度或货币不一致");
     }
   }
 

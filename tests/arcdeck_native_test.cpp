@@ -108,8 +108,13 @@ int main() {
   partial.resize(512 + 100);
   write_file(current, partial);
   assert(rejected([&] { installed_target_kind(drive); }));
-  // A dump that ends cleanly on a block boundary was scanned completely.
+  // A 512-byte-aligned truncation (header declares numBlocks=2, only 1 block read)
+  // must reject rather than passing for an unknown board; a genuine 1-block dump
+  // (numBlocks=1) with no ArcDeck header returns 0.
   partial.resize(512);
+  write_file(current, partial);
+  assert(rejected([&] { installed_target_kind(drive); }));
+  write_le(partial, 24, 1, 4);
   write_file(current, partial);
   assert(installed_target_kind(drive) == 0);
   // Trailing malformed block after a valid meta or erased boot2 must still reject (no early return).

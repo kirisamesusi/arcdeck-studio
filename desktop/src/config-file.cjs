@@ -74,6 +74,16 @@ function integer(section, key, min, max) {
   return Number(value);
 }
 const KEY_FIELDS = ["key", "role", "activeHigh", "debounceMs"];
+// Imported documents are untrusted: only validated, known fields are copied
+// into fresh plain objects (no extra keys, no own "__proto__").
+const CONFIG_FIELDS = ["threshold", "map", "key", "role", "activeHigh", "debounceMs", "psocFormat"];
+const PRIME_FIELDS = ["thresholds", "gates", "gains"];
+const project = (value, fields) =>
+  Object.fromEntries(
+    fields.map((k) => [k, Array.isArray(value[k]) ? [...value[k]] : value[k]]),
+  );
+const hasFormat = (backend) =>
+  typeof backend === "string" && Object.hasOwn(FORMATS, backend);
 function keysConfig(doc, base) {
   const config = structuredClone(validateConfig(base));
   if (!doc || typeof doc !== "object") throw Error("按键配置内容无效");
@@ -96,7 +106,7 @@ function parseJson(doc, base, backend) {
     );
   if (expected === PRIME_PRODUCT)
     return {
-      prime: validateParams(doc.prime),
+      prime: project(validateParams(doc.prime), PRIME_FIELDS),
       format: "prime-json",
       note: "PRIME 预设已载入，应用后写入触摸板。",
     };
@@ -107,7 +117,7 @@ function parseJson(doc, base, backend) {
       note: "按键配置已载入，应用参数后生效。",
     };
   return {
-    config: validateConfig(doc.config),
+    config: project(validateConfig(doc.config), CONFIG_FIELDS),
     metadata: metadata(doc.legacy),
     format: "json",
     note: "完整配置已载入，应用参数后生效。",
@@ -116,7 +126,7 @@ function parseJson(doc, base, backend) {
 function parseConfigFile(text, base, backend = "curva") {
   if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > 32768)
     throw Error("配置文件过大或内容无效");
-  if (!FORMATS[backend]) throw Error("未连接可导入配置的硬件");
+  if (!hasFormat(backend)) throw Error("未连接可导入配置的硬件");
   text = text.replace(/^\uFEFF/, "").trim();
   if (text.startsWith("{")) return parseJson(JSON.parse(text), base, backend);
   if (backend !== "curva")
@@ -197,7 +207,7 @@ function parseConfigFile(text, base, backend = "curva") {
   };
 }
 function serializeConfigFile(config, meta, format = "ini", backend = "curva") {
-  if (!FORMATS[backend]?.includes(format))
+  if (!hasFormat(backend) || !FORMATS[backend].includes(format))
     throw Error("当前硬件不支持此配置文件格式");
   if (format === "prime-json")
     return (

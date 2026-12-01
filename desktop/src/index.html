@@ -1453,16 +1453,19 @@
                 <span class="setting-tag device-setting-tag">BaseTune · AGC</span>
               </div>
               <div class="settings-grid prime-grid">
-                <label class="setting-check prime-baseline-check"
-                  ><input id="prime-baseline" class="prime-edit" type="checkbox" /><span
-                    ><strong>基线动态追踪</strong><small>步进 1～255</small></span
+                <div class="setting-check prime-baseline-check"
+                  ><label class="setting-check"
+                    ><input id="prime-baseline" class="prime-edit" type="checkbox" /><span
+                      ><strong>基线动态追踪</strong><small>步进 1～255</small></span
+                    ></label
                   ><input
                     id="prime-baseline-step"
                     class="prime-edit"
                     type="number"
                     min="1"
                     max="255"
-                /></label>
+                    aria-label="基线动态追踪步进"
+                /></div>
                 <label class="setting-field"
                   >空闲除数<input
                     id="prime-idle-div"
@@ -1605,7 +1608,7 @@
         ><span id="footer-message">等待连接</span>
       </footer>
     </main>
-    <div id="toast" role="status" hidden></div>
+    <div id="toast" role="status" popover="manual" hidden></div>
     <dialog
       id="latency-meter"
       class="studio-dialog latency-dialog"
