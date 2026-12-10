@@ -1,7 +1,471 @@
 #include "core.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+
+enum { RAW_BASE = 10000, Q8 = 256 };
+static void fill_raw(Touch *t) {
+  for (unsigned p = 0; p < CHANNELS; p++)
+    t->raw[p] = RAW_BASE;
+}
+
+static void next_frame(Touch *t, const Config *c, uint32_t now) {
+  t->last_frame_ms = now;
+  t->frames++;
+  touch_tick(t, c, now);
+}
+
+static void test_enhanced(void) {
+  Config c;
+  Touch t = {0};
+  const TouchSettings settings = {.mode = TOUCH_ENHANCED};
+  config_defaults(&c);
+  c.map[0] = 17;
+  c.map[17] = 0;
+  c.map[18] = 33;
+  c.map[33] = 18;
+  assert(touch_configure(&t, &c, &settings, 0));
+  fill_raw(&t);
+  next_frame(&t, &c, 1);
+  t.raw[17] = 14000;
+  next_frame(&t, &c, 2);
+  assert(t.active[0]);
+  t.raw[17] = RAW_BASE;
+  next_frame(&t, &c, 3);
+  next_frame(&t, &c, 4);
+  assert(!t.active[0] && t.cooldown[0] == 2);
+  t.raw[17] = 13000;
+  next_frame(&t, &c, 5);
+  assert(!t.active[0] && t.cooldown[0] == 1);
+  next_frame(&t, &c, 6);
+  assert(!t.active[0] && t.cooldown[0] == 0x80);
+  next_frame(&t, &c, 7);
+  assert(!t.active[0] && t.valley[0] == 3000);
+  t.raw[17] = 12500;
+  next_frame(&t, &c, 8);
+  assert(!t.active[0] && t.valley[0] == 2500);
+  t.raw[17] = 13000;
+  next_frame(&t, &c, 9);
+  assert(!t.active[0]); // Valley + T/4 is still locked.
+  t.raw[17]++;
+  next_frame(&t, &c, 10);
+  assert(t.active[0] && !t.cooldown[0]);
+
+  assert(touch_configure(&t, &c, &settings, 11));
+  fill_raw(&t);
+  next_frame(&t, &c, 12);
+  t.raw[17] = 10300;
+  t.raw[33] = 10400;
+  t.raw[8] = 13000; // A later zone in the frame vetoes A/D slow follow.
+  next_frame(&t, &c, 13);
+  assert(t.active[8] && t.baseline[17] == RAW_BASE && t.baseline[33] == RAW_BASE);
+  t.raw[8] = RAW_BASE;
+  next_frame(&t, &c, 14);
+  assert(!t.active[8] && t.baseline[17] == RAW_BASE + 1 &&
+         t.baseline[33] == RAW_BASE + 1);
+  touch_tick(&t, &c, 15);
+  assert(t.baseline[17] == RAW_BASE + 1 && t.baseline[33] == RAW_BASE + 1);
+  next_frame(&t, &c, 16);
+  assert(t.baseline[17] == RAW_BASE + 2 && t.baseline[33] == RAW_BASE + 2);
+}
+
+static void test_ito_calibration_and_follow(void) {
+  Config c;
+  Touch t = {0};
+  const TouchSettings settings = {.mode = TOUCH_ITO};
+  config_defaults(&c);
+  c.map[0] = 33;
+  c.map[33] = 0;
+  c.map[1] = 32;
+  c.map[32] = 1;
+  assert(touch_configure(&t, &c, &settings, 0));
+  fill_raw(&t);
+  t.raw[0] = 16000;
+  next_frame(&t, &c, 1);
+  assert(!touch_has_base(&t) && !t.active[33] && !t.calibrating);
+  fill_raw(&t);
+  touch_start_calibration(&t, 2);
+  next_frame(&t, &c, 3);
+  for (uint32_t now = 4; now <= 17; now++)
+    next_frame(&t, &c, now);
+  touch_tick(&t, &c, 18);
+  assert(t.cal_n == 15 && t.calibrating && !touch_has_base(&t));
+  t.raw[0] += 1001;
+  t.raw[1] -= 1001;
+  t.raw[33] += 1001;
+  next_frame(&t, &c, 19);
+  assert(!t.calibrating && !touch_has_base(&t) && !t.have_confirmed && t.cal_blocked);
+  assert(t.cal_fault_mask == (UINT64_C(1) | (UINT64_C(3) << 32)));
+  uint8_t telemetry[TOUCH_TELEMETRY_SIZE];
+  touch_telemetry(&t, telemetry, 0, 0, 0);
+  assert(telemetry[4] == 1 && telemetry[8] == 3 && telemetry[9] == 0);
+
+  fill_raw(&t);
+  touch_start_calibration(&t, 20);
+  for (uint32_t now = 21; now <= 35; now++)
+    next_frame(&t, &c, now);
+  assert(!touch_has_base(&t));
+  t.raw[0]++;
+  t.raw[1]--;
+  t.raw[33] += 1000; // Exactly T/2 is a valid 16-frame range.
+  next_frame(&t, &c, 36);
+  const int32_t base = RAW_BASE * Q8;
+  assert(touch_has_base(&t) && t.have_confirmed && t.cal_succeeded && !t.calibrating);
+  assert(!t.cal_fault_mask && !t.cal_blocked);
+  assert(t.base_q8[0] == base + 16 && t.base_q8[1] == base - 16 &&
+         t.base_q8[33] == base + 16000);
+  assert(!memcmp(t.base_q8, t.confirmed_base, sizeof t.base_q8));
+
+  fill_raw(&t);
+  for (uint32_t now = 37; now <= 52; now++) {
+    next_frame(&t, &c, now);
+    assert(t.base_q8[0] == base + (int32_t)(52 - now));
+    assert(t.base_q8[1] == base - (int32_t)(52 - now));
+  }
+  next_frame(&t, &c, 53);
+  assert(t.base_q8[0] == base && t.base_q8[1] == base);
+  t.raw[0] += 64;
+  t.raw[1] -= 64;
+  next_frame(&t, &c, 54);
+  assert(t.base_q8[0] == base + 16 && t.base_q8[1] == base - 16);
+  next_frame(&t, &c, 55);
+  assert(t.base_q8[0] == base + 32 && t.base_q8[1] == base - 32);
+  assert(!t.active[33] && !t.active[32]);
+  touch_telemetry_view(&t, telemetry, 0, 0, 0, true);
+  assert(telemetry[3] & 8);
+  assert(telemetry[20] == 16); // Frozen result, even after idle tracking moves.
+  touch_telemetry(&t, telemetry, 0, 0, 0);
+  assert(telemetry[20] == 32);
+}
+
+static void test_ito_hold_and_gaps(void) {
+  Config c;
+  Touch t = {0};
+  const TouchSettings settings = {.mode = TOUCH_ITO};
+  config_defaults(&c);
+  assert(touch_configure(&t, &c, &settings, 0));
+  fill_raw(&t);
+  touch_start_calibration(&t, 0);
+  for (uint32_t now = 1; now <= 16; now++)
+    next_frame(&t, &c, now);
+  assert(touch_has_base(&t));
+  t.raw[0] = 12000;
+  next_frame(&t, &c, 17);
+  assert(!t.active[0]); // Equal to T does not press.
+  const int32_t base = t.base_q8[0];
+  t.raw[0] = t.raw[2] = 12500;
+  next_frame(&t, &c, 18);
+  assert(t.active[0] && t.base_q8[0] == base); // Presses on the first frame.
+  for (uint32_t frame = 1; frame <= 5000; frame++) {
+    t.raw[0] = (uint16_t)(12500 - 1199 * frame / 5000);
+    next_frame(&t, &c, 18 + frame * 3);
+    assert(t.active[0] && !t.below[0] && t.base_q8[0] == base);
+  }
+  t.raw[0] = t.raw[2] = 11299;
+  next_frame(&t, &c, 15021);
+  assert(t.active[0] && t.below[0] == 1 && t.active[2] && t.below[2] == 1);
+  t.raw[2] = 11300; // Exactly 0.65 T resets the release streak.
+  next_frame(&t, &c, 15024);
+  assert(!t.active[0] && t.base_q8[0] == base && t.active[2] && !t.below[2]);
+  t.raw[0] = 12500;
+  t.raw[2] = 11299;
+  next_frame(&t, &c, 15027);
+  assert(t.active[0] && t.active[2] && t.below[2] == 1); // Immediate re-press.
+
+  touch_poll(&t, 15035);
+  assert(t.active[2] && t.below[2] == 1 && !t.gap_8ms_count);
+  touch_poll(&t, 15036);
+  assert(t.active[2] && !t.below[2] && t.gap_8ms_count == 1);
+  next_frame(&t, &c, 15037);
+  assert(t.active[2] && t.below[2] == 1);
+  t.raw[2] = 11300;
+  next_frame(&t, &c, 15038);
+  assert(t.active[2] && !t.below[2]);
+  touch_poll(&t, 15138);
+  assert(t.active[0] && t.active[2] && t.gap_8ms_count == 2 && !t.gap_100ms_count);
+  touch_poll(&t, 15139);
+  assert(!t.active[0] && !t.active[2] && t.gap_100ms_count == 1);
+  touch_poll(&t, 15140);
+  assert(t.gap_8ms_count == 2 && t.gap_100ms_count == 1 &&
+         touch_has_base(&t) && t.base_q8[0] == base);
+
+  fill_raw(&t);
+  touch_start_calibration(&t, 15141);
+  next_frame(&t, &c, 15142);
+  touch_poll(&t, 15243);
+  assert(!t.calibrating && !t.have_confirmed && !touch_has_base(&t));
+  assert(t.gap_100ms_count == 2 && t.cal_fault_mask == ((UINT64_C(1) << CHANNELS) - 1));
+}
+
+static TouchSettings stored_reference(void) {
+  TouchSettings settings = {.mode = TOUCH_ITO, .have_ref = true};
+  for (unsigned p = 0; p < CHANNELS; p++)
+    settings.ref_base[p] = RAW_BASE * Q8;
+  return settings;
+}
+
+static void test_ito_reference_save(void) {
+  Config c;
+  const TouchSettings settings = stored_reference();
+  uint8_t before[TOUCH_RECORD_SIZE], after[TOUCH_RECORD_SIZE];
+  config_defaults(&c);
+  touch_record_encode(&settings, before);
+  const uint16_t bad_samples[] = {0, UINT16_MAX};
+  for (size_t i = 0; i < sizeof bad_samples / sizeof *bad_samples; i++) {
+    Touch t = {0};
+    assert(touch_configure(&t, &c, &settings, 0));
+    fill_raw(&t);
+    t.raw[0] += 100;
+    touch_start_calibration(&t, 0);
+    for (uint32_t frame = 1; frame <= TOUCH_CAL_FRAMES; frame++) {
+      t.raw[33] = frame == 8 ? bad_samples[i] : RAW_BASE;
+      next_frame(&t, &c, frame * 3);
+    }
+    assert(!t.calibrating && !t.have_confirmed && touch_has_base(&t));
+    assert(t.cal_fault_mask == (UINT64_C(1) << 33));
+    assert(t.cal_fault_code[33] == TOUCH_FAULT_BAD_VALUE);
+    TouchSettings candidate = settings;
+    assert(!touch_reference_for_save(&t, &c, &candidate)); // Command 28's Flash write gate.
+    touch_record_encode(&candidate, after);
+    assert(!memcmp(before, after, sizeof before));
+
+    touch_start_calibration(&t, 48);
+    for (uint32_t frame = 17; frame <= 32; frame++)
+      next_frame(&t, &c, frame * 3);
+    assert(touch_reference_for_save(&t, &c, &candidate));
+    assert(candidate.have_ref && candidate.ref_base[0] == (RAW_BASE + 100) * Q8);
+  }
+}
+
+static void test_ito_boot_isolates_bad_references(void) {
+  Config c;
+  Touch t = {0};
+  TouchSettings old = stored_reference(), loaded, candidate;
+  uint8_t record[TOUCH_RECORD_SIZE];
+  const uint64_t bad_sources = (UINT64_C(1) << 32) | (UINT64_C(1) << 33);
+  config_defaults(&c);
+  c.map[0] = 33;
+  c.map[33] = 0;
+  old.ref_base[33] = 0;
+  old.ref_base[32] = UINT16_MAX * Q8;
+  touch_record_encode(&old, record);
+  assert(touch_record_decode(&loaded, record));
+  assert(loaded.ref_base[33] == 0 && loaded.ref_base[32] == UINT16_MAX * Q8);
+  assert(touch_configure(&t, &c, &loaded, 0));
+  assert(touch_has_base(&t) && t.cal_retry && t.pending_sources == bad_sources);
+  assert(!(t.base_sources & bad_sources) && t.base_q8[32] == 0 && t.base_q8[33] == 0);
+  fill_raw(&t);
+  t.raw[32] = UINT16_MAX;
+  t.raw[33] = 0;
+  for (uint32_t frame = 1; frame <= TOUCH_CAL_FRAMES; frame++)
+    next_frame(&t, &c, frame * 3);
+  assert(t.cal_succeeded && !t.cal_retry && !t.have_confirmed && !t.cal_fault_mask);
+  assert(t.pending_sources == bad_sources && !t.active[0] && !t.active[32]);
+
+  t.raw[2] = t.raw[33] = 13000;
+  next_frame(&t, &c, 51);
+  assert(t.active[2] && !t.active[0] && !t.active[32]);
+  t.raw[33] = RAW_BASE;
+  for (uint32_t frame = 18; frame <= 32; frame++)
+    next_frame(&t, &c, frame * 3);
+  assert(t.pending_sources == bad_sources && !t.active[0]);
+  next_frame(&t, &c, 99); // Sixteen consecutive valid, stable frames for source 33.
+  assert(t.pending_sources == (UINT64_C(1) << 32));
+  assert(t.base_q8[33] == RAW_BASE * Q8 && !t.active[0] && !t.active[32]);
+  t.raw[33] = 13000;
+  next_frame(&t, &c, 102);
+  assert(t.active[0] && t.active[2] && !t.active[32]);
+  candidate = loaded;
+  assert(!touch_reference_for_save(&t, &c, &candidate));
+}
+
+static void test_ito_disabled_zone(void) {
+  Config c, decoded;
+  Touch t = {0};
+  TouchSettings settings = stored_reference();
+  uint8_t config_bytes[CONFIG_SIZE];
+  config_defaults(&c);
+  c.map[6] = 33;
+  c.map[33] = 6;
+  c.threshold[6] = UINT16_MAX;
+  settings.ref_base[33] = 9000 * Q8;
+  assert(touch_config_valid(&c) && !touch_config_migrate_ito(&c));
+  config_encode(&c, config_bytes);
+  assert(config_decode(&decoded, config_bytes, sizeof config_bytes));
+  assert(decoded.threshold[6] == UINT16_MAX && decoded.map[6] == 33);
+  assert(touch_configure(&t, &c, &settings, 0));
+  fill_raw(&t);
+  for (uint32_t frame = 1; frame <= TOUCH_CAL_FRAMES; frame++) {
+    t.raw[33] = frame & 1 ? 0 : UINT16_MAX;
+    next_frame(&t, &c, frame * 3);
+  }
+  assert(t.cal_succeeded && !t.cal_fault_mask && !t.active[6]);
+  assert(t.disabled_mask == (UINT64_C(1) << 6) && t.disabled_sources == (UINT64_C(1) << 33));
+
+  touch_start_calibration(&t, 48);
+  t.raw[0] += 100;
+  for (uint32_t frame = 17; frame <= 32; frame++) {
+    t.raw[33] = frame & 1 ? 0 : UINT16_MAX;
+    next_frame(&t, &c, frame * 3);
+  }
+  assert(t.have_confirmed && !t.cal_fault_mask && !t.active[6]);
+  assert(!(t.confirmed_sources & (UINT64_C(1) << 33)));
+  TouchSettings candidate = settings;
+  assert(touch_reference_for_save(&t, &c, &candidate));
+  assert(candidate.ref_base[33] == 9000 * Q8 && candidate.ref_base[0] == (RAW_BASE + 100) * Q8);
+
+  c.threshold[6] = 2000;
+  touch_apply_config(&t, &c, 96);
+  t.raw[33] = 13000;
+  next_frame(&t, &c, 99);
+  assert(t.active[6]);
+  c.threshold[6] = UINT16_MAX;
+  touch_apply_config(&t, &c, 99);
+  assert(!t.active[6]);
+  next_frame(&t, &c, 102);
+  assert(!t.active[6]);
+}
+
+static void test_ito_fault_priorities(void) {
+  Config c;
+  Touch t = {0};
+  const TouchSettings settings = stored_reference();
+  uint8_t out[TOUCH_TELEMETRY_EXT_SIZE];
+  const uint8_t faults = MGMT_TOUCH_VIEW_FAULTS;
+  config_defaults(&c);
+  c.threshold[33] = UINT16_MAX;
+  assert(touch_configure(&t, &c, &settings, 0));
+  fill_raw(&t);
+  t.raw[0] = 15000;
+  t.raw[1] = t.raw[2] = 12000;
+  t.raw[32] = t.raw[33] = UINT16_MAX;
+  for (uint32_t frame = 1; frame < TOUCH_CAL_FRAMES; frame++)
+    next_frame(&t, &c, frame * 3);
+  t.raw[0] = 0; // Bad value and both range and drift violations.
+  t.raw[1] = 14000; // Range and drift violations.
+  next_frame(&t, &c, 48);
+  t.raw[0] = RAW_BASE;
+  t.raw[3] = 0;
+  next_frame(&t, &c, 51);
+  assert(touch_telemetry_request(&t, &c, out, 0, 0, 0, &faults, 1) == TOUCH_TELEMETRY_SIZE + 17);
+  const uint8_t expected_codes[17] = {0x32, 0x24, [16] = 0x02};
+  assert(!memcmp(out + TOUCH_TELEMETRY_SIZE, expected_codes, sizeof expected_codes));
+  assert(out[4] == 0x0f && out[8] == 0x01);
+  memset(out + TOUCH_TELEMETRY_SIZE, 0xff, sizeof expected_codes);
+  assert(touch_telemetry_request(&t, &c, out, 0, 0, 0, NULL, 0) == TOUCH_TELEMETRY_SIZE);
+  assert(out[4] == 0x0f && out[8] == 0x01 && out[TOUCH_TELEMETRY_SIZE] == 0xff);
+
+  touch_poll(&t, 152);
+  assert(touch_telemetry_request(&t, &c, out, 0, 0, 0, &faults, 1) == TOUCH_TELEMETRY_EXT_SIZE);
+  for (unsigned i = 0; i < 16; i++)
+    assert(out[TOUCH_TELEMETRY_SIZE + i] == 0x11);
+  assert(out[TOUCH_TELEMETRY_SIZE + 16] == 0x01); // Zone 33 remains OK even offline.
+  const uint8_t unknown_flag = 4;
+  assert(!touch_telemetry_request(&t, &c, out, 0, 0, 0, &unknown_flag, 1));
+}
+
+static void test_ito_a_delay(void) {
+  Config c;
+  Touch t = {0};
+  TouchDelay delay = {0};
+  uint8_t packed[7];
+  const TouchSettings settings = {.mode = TOUCH_ITO};
+  config_defaults(&c);
+  assert(touch_configure(&t, &c, &settings, 0));
+  fill_raw(&t);
+  touch_start_calibration(&t, 0);
+  for (uint32_t now = 1; now <= TOUCH_CAL_FRAMES; now++)
+    next_frame(&t, &c, now);
+
+  t.raw[0] = t.raw[6] = t.raw[8] = 13000;
+  next_frame(&t, &c, 17);
+  touch_delay_tick(&delay, touch_a_mask(&t), 1);
+  assert(touch_delay_output(&delay, &t, 0) == 0x41);
+  touch_pack5_with_a(&t, touch_delay_output(&delay, &t, 4), packed);
+  assert(packed[0] == 0 && packed[1] == 8); // B1 is immediate.
+  touch_delay_tick(&delay, touch_a_mask(&t), 3);
+  assert(touch_delay_output(&delay, &t, 4) == 0);
+  touch_delay_tick(&delay, touch_a_mask(&t), 1);
+  touch_pack5_with_a(&t, touch_delay_output(&delay, &t, 4), packed);
+  assert(packed[0] == 1 && packed[1] == 10);
+
+  fill_raw(&t);
+  next_frame(&t, &c, 22);
+  touch_delay_tick(&delay, touch_a_mask(&t), 1);
+  next_frame(&t, &c, 23);
+  touch_delay_tick(&delay, touch_a_mask(&t), 1);
+  touch_pack5_with_a(&t, touch_delay_output(&delay, &t, 4), packed);
+  assert(touch_delay_output(&delay, &t, 0) == 0 && packed[0] == 1 && packed[1] == 2);
+  touch_delay_tick(&delay, 0, 3);
+  assert(touch_delay_output(&delay, &t, 4) == 0x41);
+  touch_delay_tick(&delay, 0, 1);
+  assert(touch_delay_output(&delay, &t, 4) == 0);
+
+  t.raw[6] = 13000;
+  next_frame(&t, &c, 28);
+  touch_delay_tick(&delay, touch_a_mask(&t), 1);
+  touch_delay_tick(&delay, touch_a_mask(&t), 4);
+  assert(touch_delay_output(&delay, &t, 4) == 0x40);
+  touch_delay_reset(&delay);
+  assert(touch_delay_output(&delay, &t, 4) == 0 && touch_delay_output(&delay, &t, 0) == 0x40);
+}
+
+static uint16_t read_le16(const uint8_t *p) {
+  return (uint16_t)p[0] | (uint16_t)p[1] << 8;
+}
+
+static void test_ito_300hz_window(void) {
+  Config c;
+  Touch t = {0};
+  TouchWindow window = {0};
+  const TouchSettings settings = stored_reference();
+  uint8_t out[TOUCH_WINDOW_SIZE];
+  const size_t driven_peak = 7 + 2 * 33, driven_range = driven_peak + 2 * CHANNELS;
+  const size_t disabled_peak = 7 + 2 * 32, disabled_range = disabled_peak + 2 * CHANNELS;
+  const uint16_t peaks[] = {0, 2500, 3300, 1300};
+  const uint16_t ranges[] = {0, 0, 4500, 3300};
+  config_defaults(&c);
+  c.map[0] = 32;
+  c.map[32] = 0;
+  c.threshold[0] = UINT16_MAX;
+  assert(touch_configure(&t, &c, &settings, 0));
+  fill_raw(&t);
+  for (unsigned frame = 0; frame < 24; frame++) {
+    t.raw[32] = frame & 1 ? 60000 : RAW_BASE;
+    t.raw[33] = frame == 1 ? 8800 : frame == 8 ? 12500 :
+                frame == 13 ? 13300 : frame == 19 ? 11300 : RAW_BASE;
+    touch_window_sample(&window, &t, &c, frame * 10 / 3);
+    if (frame == 6)
+      t.base_q8[33] += 100 * Q8; // The current window keeps its opening baseline.
+    if (frame % 6 == 5) {
+      unsigned i = frame / 6;
+      touch_window_encode(&window, out, UINT32_C(0x01020304) + i, (i + 1) * 20);
+      assert(out[0] == 4 + i && out[1] == 3 && out[2] == 2 && out[3] == 1);
+      assert(read_le16(out + 4) == 6 && out[6] == 1);
+      assert(read_le16(out + driven_peak) == peaks[i] && read_le16(out + driven_range) == ranges[i]);
+      assert(!read_le16(out + disabled_peak) && !read_le16(out + disabled_range));
+      t.base_q8[33] = RAW_BASE * Q8;
+    }
+  }
+
+  touch_window_sample(&window, &t, &c, 80);
+  t.raw[33] = 14000;
+  touch_window_sample(&window, &t, &c, 89); // A gap breaks the window and the rolling range.
+  touch_window_encode(&window, out, 5, 90);
+  assert(read_le16(out + 4) == 2 && out[6] == 0);
+  assert(!read_le16(out + driven_peak) && !read_le16(out + driven_range));
+  for (unsigned frame = 0; frame < 6; frame++) {
+    t.raw[33] = frame == 0 ? 12000 : RAW_BASE;
+    touch_window_sample(&window, &t, &c, 93 + frame * 10 / 3);
+  }
+  touch_window_encode(&window, out, 6, 113);
+  assert(read_le16(out + 4) == 6 && out[6] == 1);
+  assert(read_le16(out + driven_peak) == 2000 && !read_le16(out + driven_range));
+}
+
 static int packets;
 static void packet(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
                    void *ctx) {
@@ -154,7 +618,18 @@ int main(int argc, char **argv) {
   t.frames++;
   touch_tick(&t, &c, 1005);
   assert(!t.active[8]);
+  test_enhanced();
+  test_ito_calibration_and_follow();
+  test_ito_hold_and_gaps();
+  test_ito_reference_save();
+  test_ito_boot_isolates_bad_references();
+  test_ito_disabled_zone();
+  test_ito_fault_priorities();
+  test_ito_a_delay();
+  test_ito_300hz_window();
   puts("CORE PASS: CRC, config validation, framed commands, both PSoC formats, "
-       "resync, timeout, mapping and frame-based dynamic release");
+       "resync, timeout, Classic, Enhanced valley lock and idle drift, ITO "
+       "hold, release, bidirectional drift, calibration and stream gaps, "
+       "Flash reference gate, cold boot isolation, disabled zones, cmd30 faults, A delay, 300 Hz windows");
   return 0;
 }

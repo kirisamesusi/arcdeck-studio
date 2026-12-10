@@ -1,7 +1,7 @@
 #include "studio_prime.hpp"
 
-#include <chrono>
 #include <set>
+#include <thread>
 
 namespace arcdeck {
 namespace {
@@ -20,12 +20,25 @@ void equal(const Json &actual, const Json &expected) {
 }
 }
 
-Bytes PrimeControls::run(uint8_t opcode, std::span<const uint8_t> payload) {
-  auto result = channel_.exchange(opcode, payload);
-  if (result.empty() || result[0] != 0x80)
-    throw std::runtime_error(result.size() && result[0] == 0x82
-      ? "此 PRIME 固件不支持该命令" : "PRIME 拒绝了参数");
-  return result;
+PrimeControls::PrimeControls(PrimeChannel &channel)
+  : PrimeControls([&channel](uint8_t opcode, std::span<const uint8_t> payload) {
+      return channel.exchange(opcode, payload);
+    }) {}
+
+PrimeControls::PrimeControls(Exchange exchange, std::chrono::milliseconds retry_delay)
+  : exchange_(std::move(exchange)), retry_delay_(retry_delay) {}
+
+Bytes PrimeControls::run(uint8_t opcode, std::span<const uint8_t> payload, bool allow_unsupported) {
+  auto result = exchange_(opcode, payload);
+  if (!result.empty() && result[0] == 0x80) {
+    if (!prime_reply_complete(opcode, result)) throw std::runtime_error("PRIME 命令应答长度不匹配");
+    return result;
+  }
+  if (!result.empty() && result[0] == 0x82) {
+    if (allow_unsupported) return {};
+    throw std::runtime_error("此 PRIME 固件不支持该命令");
+  }
+  throw std::runtime_error("PRIME 拒绝了参数");
 }
 
 Bytes PrimeControls::run(uint8_t opcode, std::initializer_list<uint8_t> payload) {
@@ -41,16 +54,96 @@ std::string PrimeControls::version() {
   return std::to_string(major_) + "." + std::to_string(minor_);
 }
 
+Bytes PrimeControls::read_table(uint8_t opcode, bool allow_unsupported) {
+  auto response = run(opcode, {}, allow_unsupported);
+  if (!response.empty()) response.erase(response.begin());
+  return response;
+}
+
+Bytes PrimeControls::read_acc_lut(bool allow_unsupported) {
+  Bytes lut;
+  for (uint8_t half = 0; half < 2; ++half) {
+    const std::array payload{half};
+    const auto response = run(0x57, payload, allow_unsupported && half == 0);
+    if (response.empty()) return {};
+    if (response[1] != half) throw std::runtime_error("PRIME ACC LUT 返回了不同分区");
+    lut.insert(lut.end(), response.begin() + 2, response.end());
+  }
+  return lut;
+}
+
+PrimeControls::ZoneSettings PrimeControls::read_zones() {
+  return {read_table(0x41), read_table(0x49), read_table(0x4a)};
+}
+
+Json PrimeControls::ZoneSettings::json(const std::string &fw, bool dirty) const {
+  return Object{{"fw", fw}, {"thresholds", json_bytes(thresholds)}, {"gates", json_bytes(gates)},
+    {"gains", json_bytes(gains)}, {"dirty", dirty}};
+}
+
 Json PrimeControls::read() {
   const auto fw = version();
-  const auto thresholds = run(0x41), gates = run(0x49), gains = run(0x4a);
-  return Object{{"fw", fw}, {"thresholds", json_bytes(std::span(thresholds).subspan(1))},
-    {"gates", json_bytes(std::span(gates).subspan(1))}, {"gains", json_bytes(std::span(gains).subspan(1))},
-    {"dirty", dirty_}};
+  return read_zones().json(fw, dirty_);
+}
+
+void PrimeControls::save_and_verify(const ZoneSettings &zones) {
+  struct Settings {
+    ZoneSettings zones;
+    uint8_t agc{};
+    Bytes baseline, zone_filter, acc_lut;
+    bool operator==(const Settings &) const = default;
+  };
+  const auto capture = [&](ZoneSettings zone_values, const Settings *expected) {
+    Settings settings;
+    settings.zones = std::move(zone_values);
+    settings.agc = run(0x4d, {0xff})[1] != 0;
+    // Pre-4.2 firmware interprets a parameterless 0x4b as a write.
+    if (supports(2)) {
+      const auto baseline = run(0x4b);
+      settings.baseline = {uint8_t(baseline[1] != 0), baseline[2]};
+    }
+    if (expected ? !expected->zone_filter.empty() : supports(20))
+      settings.zone_filter = read_table(0x54, !expected);
+    if (expected ? !expected->acc_lut.empty() : supports(28))
+      settings.acc_lut = read_acc_lut(!expected);
+    return settings;
+  };
+
+  const auto expected = capture(zones, nullptr);
+  constexpr unsigned max_attempts = 3;
+  dirty_ = true;
+  for (unsigned attempt = 1; ; ++attempt) {
+    run(0x44);
+    // Reload the persisted values before comparing them with the RAM snapshot.
+    run(0x45);
+    const auto actual = capture(read_zones(), &expected);
+    if (actual == expected) {
+      dirty_ = false;
+      return;
+    }
+    if (attempt == max_attempts)
+      throw std::runtime_error("PRIME 保存后回读连续 3 次不一致，已停止擦写 Flash，请检查连接后重新读取参数");
+    std::this_thread::sleep_for(retry_delay_);
+
+    for (uint8_t i = 0; i < 34; ++i) {
+      if (actual.zones.thresholds[i] != zones.thresholds[i])
+        run(0x43, {i, zones.thresholds[i]});
+      if (actual.zones.gates[i] != zones.gates[i] || actual.zones.gains[i] != zones.gains[i])
+        run(0x48, {i, zones.gates[i], zones.gains[i]});
+      if (!expected.zone_filter.empty() && actual.zone_filter[i] != expected.zone_filter[i])
+        run(0x53, {i, expected.zone_filter[i]});
+      const size_t offset = 2 * i;
+      if (!expected.acc_lut.empty() && (actual.acc_lut[offset] != expected.acc_lut[offset] ||
+                                       actual.acc_lut[offset + 1] != expected.acc_lut[offset + 1]))
+        run(0x56, {i, expected.acc_lut[offset], expected.acc_lut[offset + 1]});
+    }
+    if (actual.agc != expected.agc) run(0x4d, {expected.agc});
+    if (actual.baseline != expected.baseline) run(0x4b, expected.baseline);
+  }
 }
 
 Json PrimeControls::set_zones(const Json &edit) {
-  version();
+  const auto fw = version();
   struct Zone {
     uint8_t index;
     const Json &source;
@@ -74,14 +167,15 @@ Json PrimeControls::set_zones(const Json &edit) {
     if (!zone.get("threshold").null()) run(0x43, {index, byte(zone.get("threshold"))});
     if (!zone.get("gate").null()) run(0x48, {index, byte(zone.get("gate")), byte(zone.get("gain"))});
   }
-  auto actual = read();
+  const auto settings = read_zones();
+  auto actual = settings.json(fw, dirty_);
   for (const auto &[index, zone] : zones) {
     for (const auto key : {"threshold", "gate", "gain"})
       if (!zone.get(key).null()) equal(actual.get(std::string(key) + "s").at(index), zone.get(key));
   }
   if (save) {
-    run(0x44);
-    actual["dirty"] = dirty_ = false;
+    save_and_verify(settings);
+    actual["dirty"] = dirty_;
   }
   return actual;
 }
@@ -89,24 +183,25 @@ Json PrimeControls::set_zones(const Json &edit) {
 Json PrimeControls::advanced() {
   const auto fw = version();
   const auto rate = run(0x50), filtering = run(0x51), adaptive = run(0x55, {0xff}), agc = run(0x4d, {0xff});
-  const auto recipe = run(0x4f, {0}), baseline = run(0x4b), base = run(0x59);
+  const auto recipe = run(0x4f, {0}), baseline = run(0x4b), base = run(0x59, {}, true);
   Array lut, zones, delay(8);
   if (supports(28)) {
-    for (uint8_t half = 0; half < 2; ++half) {
-      const auto response = run(0x57, {half});
-      if (response[1] != half) throw std::runtime_error("PRIME ACC LUT 返回了不同分区");
-      for (size_t i = 2; i < response.size(); i += 2) lut.emplace_back(Array{response[i], response[i + 1]});
-    }
-    delay = a_delays(run(0x5b));
+    const auto response = read_acc_lut();
+    for (size_t i = 0; i < response.size(); i += 2) lut.emplace_back(Array{response[i], response[i + 1]});
+    const auto delays = run(0x5b, {}, true);
+    if (!delays.empty()) delay = a_delays(delays);
   }
   if (supports(20)) {
     const auto response = run(0x54);
     zones = json_bytes(std::span(response).subspan(1));
   }
+  Json base_tune;
+  if (!base.empty())
+    base_tune = Object{{"idleDiv", le(base, 1, 2)}, {"touchDiv", le(base, 3, 2)}, {"quietPct", base[5]}};
   return Object{{"fw", fw}, {"reportRateHz", le(rate, 1, 2)}, {"filterShift", filtering[1]},
     {"adaptive", bool(adaptive[1])}, {"agc", bool(agc[1])}, {"recipe", recipe[2]},
     {"baseline", Object{{"enabled", bool(baseline[1])}, {"step", baseline[2]}}},
-    {"baseTune", Object{{"idleDiv", le(base, 1, 2)}, {"touchDiv", le(base, 3, 2)}, {"quietPct", base[5]}}},
+    {"baseTune", std::move(base_tune)},
     {"accLut", std::move(lut)}, {"aDelay", std::move(delay)}, {"zoneFilter", std::move(zones)}};
 }
 
@@ -181,9 +276,10 @@ Json PrimeControls::set_advanced(const Json &edit) {
 Json PrimeControls::handle(std::string_view op, const Json &arg) {
   if (op == "prime-read") return read();
   if (op == "prime-zone-apply") return set_zones(arg);
-  if (op == "prime-save") { run(0x44); dirty_ = false; return true; }
+  if (op == "prime-save") { version(); save_and_verify(read_zones()); return true; }
   if (op == "prime-reload") { run(0x45); dirty_ = false; return read(); }
-  if (op == "prime-stream") { channel_.stream(arg.boolean()); return true; }
+  // PrimeChannel::exchange routes 0x46 through stream(), which manages monitor_ and stream_.
+  if (op == "prime-stream") { run(0x46, {uint8_t(arg.boolean())}); return true; }
   if (op == "prime-raw") {
     const auto raw = run(0x47);
     const auto now = std::chrono::system_clock::now().time_since_epoch();

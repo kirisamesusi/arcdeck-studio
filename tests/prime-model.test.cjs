@@ -388,3 +388,330 @@ test("PRIME firmware features flag aDelay alongside accLut at >= 4.28", () => {
   assert.equal(P.features("4.28").accLut, true);
   assert.equal(P.features("4.20").zoneFilter, true);
 });
+
+// ---- PRIME Touch V9 / firmware 2.55 ----
+
+test("BUILTIN_MANIFEST whitelists 2.55 and distinguishes it from same-size 2.47", () => {
+  const r = P.BUILTIN_MANIFEST.releases.find((x) => x.version === "2.55");
+  assert.ok(r);
+  assert.equal(r.internalVer, "");
+  assert.equal(r.filename, "PrimeTouch2.55.bin");
+  assert.equal(r.size, 83428);
+  assert.equal(r.md5, "bcef69603ab6313e8b3ba6265f5cb828");
+  assert.equal(r.sha256, "14d7bb0bd25ca314493dbdb61ff436ca17c71da8a2818c1bd6c0a49a9394054e");
+  assert.doesNotThrow(() => P.validateManifest(P.BUILTIN_MANIFEST));
+  const ok = P.verifyFirmware({ name: r.filename, size: r.size, md5: r.md5, sha256: r.sha256 });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.release.version, "2.55");
+  const r47 = P.BUILTIN_MANIFEST.releases.find((x) => x.version === "2.47");
+  const mixed = P.verifyFirmware({ name: "x.bin", size: 83428, md5: r.md5, sha256: r47.sha256 });
+  assert.equal(mixed.ok, false);
+});
+
+test("FACTORY_V9 carries the measured V9 ACC table and keeps FACTORY at 2.47", () => {
+  assert.equal(P.FACTORY_255, P.FACTORY_V9);
+  assert.equal(P.FACTORY_V9.accLut.length, 34);
+  assert.deepEqual(P.FACTORY_V9.accLut.slice(0, 8), [[4, 8], [4, 8], [2, 7], [3, 8], [3, 7], [2, 7], [3, 7], [3, 7]]);
+  assert.deepEqual(P.FACTORY_V9.accLut.slice(8, 16), [[5, 8], [6, 8], [3, 6], [2, 6], [2, 6], [3, 6], [7, 8], [5, 8]]);
+  assert.deepEqual(P.FACTORY_V9.accLut.slice(16, 18), [[4, 7], [5, 7]]);
+  assert.deepEqual(P.FACTORY_V9.accLut.slice(18, 26), [[3, 7], [2, 6], [2, 6], [2, 6], [2, 6], [2, 6], [2, 6], [2, 7]]);
+  assert.deepEqual(P.FACTORY_V9.accLut.slice(26), [[4, 7], [5, 7], [3, 5], [3, 5], [3, 5], [3, 5], [3, 7], [5, 7]]);
+  assert.doesNotThrow(() => P.validateAdvanced("accLut", P.FACTORY_V9.accLut.map((p) => [...p]), "4.28"));
+  assert.deepEqual(P.FACTORY.accLut[2], [4, 8]);
+  assert.deepEqual([...P.FACTORY_V9.thresholds], [...P.FACTORY.thresholds]);
+  assert.ok(Object.isFrozen(P.FACTORY_V9.accLut[0]));
+});
+
+test("DEFAULT_AUTO_TUNE_PRESET matches V9 item for item", () => {
+  const D = P.DEFAULT_AUTO_TUNE_PRESET;
+  assert.equal(D.calibrationSeconds, 5);
+  assert.deepEqual({ ...D.marginPctByGroup }, { A: 55, B: 35, C: 15, D: 50, E: 40 });
+  assert.equal(D.edgeRecheck, true);
+  assert.equal(D.edgeMarginPct, 10);
+  assert.deepEqual({ ...D.baselineTarget }, { step: 1, idleDiv: 200, touchDiv: 5000 });
+  assert.equal(D.rcpLevel, 19);
+  assert.equal(D.uniform, false);
+  assert.equal(D.uniformThreshold, 60);
+  assert.equal(D.uniformReadback, true);
+  assert.equal(D.autoApply, true);
+  assert.equal(D.saveToFlash, true);
+  for (const g of "ABCDE") {
+    assert.deepEqual({ ...D.fixedGains[g] }, { enabled: true, gain: 10 });
+    assert.deepEqual([...D.accRanges[g]], [0, 8]);
+  }
+  assert.deepEqual({ ...D.filterShifts }, { A: 3, B: 4, C: 3, D: 3, E: 4 });
+  assert.ok(Object.isFrozen(D) && Object.isFrozen(D.fixedGains.A));
+});
+
+test("group helpers map 34 zones onto A..E", () => {
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(P.GROUP_RANGES).map(([k, v]) => [k, [...v]])),
+    { A: [0, 7], B: [8, 15], C: [16, 17], D: [18, 25], E: [26, 33] },
+  );
+  const expect = (i) => (i < 8 ? "A" : i < 16 ? "B" : i < 18 ? "C" : i < 26 ? "D" : "E");
+  for (let i = 0; i < 34; i++) assert.equal(P.zoneGroup(i), expect(i));
+  assert.throws(() => P.zoneGroup(34));
+  assert.throws(() => P.zoneGroup(-1));
+  assert.deepEqual([...P.EDGE_RECHECK_ZONES], Array.from({ length: 16 }, (_, i) => i));
+});
+
+test("thresholdFromMargin follows pyRound and clamps", () => {
+  assert.equal(P.thresholdFromMargin(100, 55), 45);
+  assert.equal(P.thresholdFromMargin(100, 0), 100);
+  assert.equal(P.thresholdFromMargin(100, 99), 1);
+  assert.equal(P.thresholdFromMargin(100, 150), 1); // margin clamped to 99
+  assert.equal(P.thresholdFromMargin(100, -5), 100); // margin clamped to 0
+  assert.equal(P.thresholdFromMargin(0, 15), 1);
+  assert.equal(P.thresholdFromMargin(-10, 15), 1);
+  assert.equal(P.thresholdFromMargin(1000, 0), 255);
+  // 25 * 50 / 100 = 12.5 -> 12 (half to even); 27 * 50 / 100 = 13.5 -> 14
+  assert.equal(P.thresholdFromMargin(25, 50), 12);
+  assert.equal(P.thresholdFromMargin(27, 50), 14);
+  assert.equal(P.thresholdFromMargin(25.9, 50.9), 12);
+});
+
+test("solveZoneV9 locks a fixed gain and still solves the gate from idle noise", () => {
+  const idle = [3, 4, 5, 5, 6, 6, 7, 7, 8, 9];
+  const press = Array(20).fill(80);
+  const auto = P.solve(idle, press, { targetOut: 100 });
+  const r = P.solveZoneV9(idle, press, { fixedGain: 10, marginPct: 55 });
+  assert.equal(r.fixedGain, true);
+  assert.equal(r.gain, 10);
+  // gate = max(2, trunc(idle p95 = 9) + 1) = 10, same noise rule as solve()
+  assert.equal(r.gate, 10);
+  assert.equal(r.info.pressOut, 70);
+  assert.equal(r.info.idleOut, 0);
+  assert.equal(r.info.pressMean, 70);
+  // 70 * 45 / 100 = 31.5 -> 32 (half to even)
+  assert.equal(r.threshold, 32);
+  assert.equal(r.reachable, true);
+  assert.notEqual(auto.gain, 10);
+  // fixed gain clamps to 10..255
+  assert.equal(P.solveZoneV9(idle, press, { fixedGain: 3 }).gain, 10);
+  assert.equal(P.solveZoneV9(idle, press, { fixedGain: 999 }).gain, 255);
+  // gate limit honoured
+  assert.ok(P.solveZoneV9([50, 70], press, { fixedGain: 10, gateMax: 32 }).gate <= 32);
+  // no fixed gain -> auto-gain path compatible with solve()
+  const a = P.solveZoneV9(idle, press, { targetOut: 100, marginPct: 15 });
+  assert.equal(a.fixedGain, false);
+  assert.equal(a.gate, auto.gate);
+  assert.equal(a.gain, auto.gain);
+  assert.equal(P.solveZoneV9([], press, { fixedGain: 10 }), null);
+  assert.equal(P.solveZoneV9(idle, [], { fixedGain: 10 }), null);
+});
+
+test("solveZoneV9 flags unreachable zones under a fixed gain", () => {
+  const r = P.solveZoneV9([10, 20, 30], [12, 13, 14], { fixedGain: 10, marginPct: 40 });
+  assert.equal(r.reachable, false);
+  assert.equal(r.threshold, 1);
+  const saturated = P.solveZoneV9([80], [100], { fixedGain: 255 });
+  assert.equal(saturated.info.pressMean, 255);
+  assert.equal(saturated.reachable, false);
+  assert.equal(P.solveZoneV9([5], [0], { fixedGain: 10, gateMax: 0 }).gate, 0);
+});
+
+test("crosstalkSustainedLevel is p95 of the 5-frame rolling median", () => {
+  assert.equal(P.crosstalkSustainedLevel([]), 0);
+  assert.equal(P.crosstalkSustainedLevel([7]), 7);
+  assert.equal(P.crosstalkSustainedLevel([1, 2, 3, 20]), 20);
+  assert.equal(P.crosstalkSustainedLevel([-5, -2, -1]), 0);
+  // a single spike never survives a 5-frame median
+  assert.equal(P.crosstalkSustainedLevel([0, 0, 0, 0, 90, 0, 0, 0, 0]), 0);
+  // a sustained plateau does
+  assert.equal(P.crosstalkSustainedLevel([0, 0, 20, 20, 20, 20, 20, 0, 0]), 20);
+  const series = Array.from({ length: 40 }, (_, i) => i);
+  // medians = 2..37 (36 values) -> p95 index min(int(36*0.95)=34, 35) -> 36
+  assert.equal(P.crosstalkSustainedLevel(series), 36);
+  assert.equal(P.crosstalkSustainedLevel(series, 1, 0.5), 20);
+});
+
+test("constrainThresholdToCrosstalk raises above crosstalk but stays below half the press", () => {
+  // required = 10 + max(2, round(1.5)=2) = 12, safe = 50
+  assert.equal(P.constrainThresholdToCrosstalk(8, 10, 100), 12);
+  // required = 40 + round(6) = 46, safe = 50
+  assert.equal(P.constrainThresholdToCrosstalk(20, 40, 100), 46);
+  // required = 60 + 9 = 69 > safe 50 -> limited to 50
+  assert.equal(P.constrainThresholdToCrosstalk(20, 60, 100), 50);
+  // never lowers an already higher threshold
+  assert.equal(P.constrainThresholdToCrosstalk(70, 10, 100), 70);
+  // safe limit floors 0.5 * 33 = 16.5 -> 16
+  assert.equal(P.constrainThresholdToCrosstalk(5, 30, 33), 16);
+  // 15 % of 30 = 4.5 -> pyRound 4; required 34
+  assert.equal(P.constrainThresholdToCrosstalk(5, 30, 200), 34);
+  assert.equal(P.constrainThresholdToCrosstalk(0, 0, 0), 1);
+  assert.equal(P.constrainThresholdToCrosstalk(300, 0, 0), 255);
+  assert.equal(P.constrainThresholdToCrosstalk(1, 0, 100), 1);
+  assert.equal(P.constrainThresholdToCrosstalk(1, 10, 0), 12);
+});
+
+test("applyEdgeRecheck keeps the threshold that both centre and edge trigger", () => {
+  assert.equal(P.applyEdgeRecheck(45, 40), 36); // 40 * 0.9 = 36 < 45
+  assert.equal(P.applyEdgeRecheck(30, 80), 30); // edge stronger: keep current
+  assert.equal(P.applyEdgeRecheck(45, 40, 50), 20);
+  assert.equal(P.applyEdgeRecheck(45, 0), 45); // no edge data
+  assert.equal(P.applyEdgeRecheck(45, NaN), 45);
+  assert.equal(P.applyEdgeRecheck(0, 40), 1);
+});
+
+test("medianFixedGainsFromParams returns per-group gain medians", () => {
+  // V9 selects the upper middle value, including 30 from C's [20, 30].
+  assert.deepEqual(P.medianFixedGainsFromParams(P.FACTORY.gains), { A: 15, B: 35, C: 30, D: 20, E: 20 });
+  assert.deepEqual(P.medianFixedGainsFromParams({ gains: Array(34).fill(5) }), {
+    A: 10, B: 10, C: 10, D: 10, E: 10,
+  });
+  assert.throws(() => P.medianFixedGainsFromParams([1, 2, 3]));
+  assert.throws(() => P.medianFixedGainsFromParams(Array(34)));
+});
+
+test("applyGroupOffset shifts one group, clamps to ranges and rejects bad deltas", () => {
+  const params = {
+    thresholds: [...P.FACTORY.thresholds],
+    gates: [...P.FACTORY.gates],
+    gains: [...P.FACTORY.gains],
+    zoneFilters: Array(34).fill(3),
+  };
+  const out = P.applyGroupOffset(params, "C", { gateDelta: 59, gainDelta: -24, filterDelta: 8 }, "4.28");
+  assert.deepEqual(out.gates.slice(16, 18), [60, 60]);
+  assert.deepEqual(out.gains.slice(16, 18), [10, 10]);
+  assert.deepEqual(out.zoneFilters.slice(16, 18), [8, 8]);
+  assert.deepEqual(out.gates.slice(0, 16), params.gates.slice(0, 16));
+  assert.deepEqual(out.gates.slice(18), params.gates.slice(18));
+  assert.deepEqual(params.gates, [...P.FACTORY.gates]); // input untouched
+  // legacy firmware gate limit
+  assert.equal(P.applyGroupOffset(params, "A", { gateDelta: 59 }, "4.21").gates[0], 32);
+  // filter level 1 does not exist: snap in the move direction
+  assert.equal(P.applyGroupOffset(params, "B", { filterDelta: -2 }).zoneFilters[8], 0);
+  const zero = { ...params, zoneFilters: Array(34).fill(0) };
+  assert.equal(P.applyGroupOffset(zero, "B", { filterDelta: 1 }).zoneFilters[8], 2);
+  const readback = { zoneFilter: Array(34).fill(3) };
+  assert.equal(P.applyGroupOffset(readback, "B", { filterDelta: 1 }).zoneFilter[8], 4);
+  assert.equal(P.applyGroupOffset(params, "E", { thresholdDelta: -100 }).thresholds[33], 1);
+  assert.throws(() => P.applyGroupOffset(params, "A", { gateDelta: -32 }), /-31/);
+  assert.throws(() => P.applyGroupOffset(params, "A", { gainDelta: 25 }), /24/);
+  assert.throws(() => P.applyGroupOffset(params, "A", { filterDelta: 9 }), /8/);
+  assert.throws(() => P.applyGroupOffset(params, "F", {}), /A～E/);
+});
+
+test("validateAutoTunePreset imports V9 snake_case presets with defaults", () => {
+  const v9 = {
+    format: "PRIME一键校准预设",
+    version: 1,
+    calibration_seconds: 5.0,
+    margin_pct_by_group: { A: 50, B: 30, C: 15, D: 50, E: 40 },
+    edge_recheck: false,
+    edge_margin_pct: 12,
+    baseline_target: { step: 1, idle: 200, touch: 5000 },
+    rcp_level: 0,
+    uniform: true,
+    uniform_threshold: 70,
+    filter_shifts: { A: 3, B: 4, C: 3, D: 3, E: 4 },
+  };
+  const p = P.validateAutoTunePreset(v9);
+  assert.deepEqual(p.marginPctByGroup, { A: 50, B: 30, C: 15, D: 50, E: 40 });
+  assert.equal(p.edgeRecheck, false);
+  assert.equal(p.edgeMarginPct, 12);
+  assert.deepEqual(p.baselineTarget, { step: 1, idleDiv: 200, touchDiv: 5000 });
+  assert.equal(p.rcpLevel, 19); // V9 index 0 -> RECIPE_LEVELS[0]
+  assert.equal(p.uniform, true);
+  assert.equal(p.uniformThreshold, 70);
+  // Old presets keep automatic gain, while ACC falls back to its default.
+  for (const g of "ABCDE") {
+    assert.deepEqual(p.fixedGains[g], { enabled: false, gain: 20 });
+    assert.deepEqual(p.accRanges[g], [0, 8]);
+  }
+  const d = P.validateAutoTunePreset(P.DEFAULT_AUTO_TUNE_PRESET);
+  assert.deepEqual(JSON.parse(JSON.stringify(d)), JSON.parse(JSON.stringify(P.DEFAULT_AUTO_TUNE_PRESET)));
+  const w = P.validateAutoTunePreset({
+    format: "PRIME一键校准预设",
+    preset: { fixed_gains: { B: { enabled: true, gain: 25 } }, rcpLevel: 35 },
+  });
+  assert.deepEqual(w.fixedGains.B, { enabled: true, gain: 25 });
+  assert.deepEqual(w.fixedGains.A, { enabled: false, gain: 20 });
+  assert.deepEqual(P.validateAutoTunePreset({ edgeRecheck: false }).fixedGains.C,
+    { enabled: false, gain: 10 });
+  assert.equal(w.rcpLevel, 35);
+  assert.throws(() => P.validateAutoTunePreset(null));
+  assert.throws(() => P.validateAutoTunePreset({ format: "other" }));
+  assert.throws(() => P.validateAutoTunePreset({ version: 2 }));
+  assert.throws(() => P.validateAutoTunePreset({ preset: [] }));
+  assert.throws(() => P.validateAutoTunePreset({ margin_pct_by_group: { A: 100 } }), /0～99/);
+  assert.throws(() => P.validateAutoTunePreset({ fixed_gains: { A: { gain: 5 } } }), /10～255/);
+  assert.throws(() => P.validateAutoTunePreset({ acc_ranges: { A: [5, 2] } }));
+  assert.throws(() => P.validateAutoTunePreset({ filter_shifts: { A: 1 } }));
+  assert.throws(() => P.validateAutoTunePreset({ rcp_level: 99 }));
+  assert.throws(() => P.validateAutoTunePreset({ calibration_seconds: 0 }));
+});
+
+test("V9 applies each group's margin before A/B edge recheck", () => {
+  const thresholds = Array.from({ length: P.ZONES }, (_, i) =>
+    P.solveZoneV9([4], [105], {
+      fixedGain: 10,
+      marginPct: P.DEFAULT_AUTO_TUNE_PRESET.marginPctByGroup[P.zoneGroup(i)],
+    }).threshold,
+  );
+  assert.deepEqual([0, 8, 16, 18, 26].map((i) => thresholds[i]), [45, 65, 85, 50, 60]);
+  for (const i of P.EDGE_RECHECK_ZONES) thresholds[i] = P.applyEdgeRecheck(thresholds[i], 40);
+  assert.deepEqual([0, 7, 8, 15, 16, 18, 26].map((i) => thresholds[i]), [36, 36, 36, 36, 85, 50, 60]);
+});
+
+test("PRIME mock handles Flash verification, retry, exhaustion, and advanced readback", async () => {
+  const { create } = require("../desktop/src/mock-host.js");
+  for (const scenario of ["", "prime-save-retry", "prime-save-fail", "prime-advanced-unsupported"]) {
+    const host = create({ backend: "prime-touch-only", scenario, emit() {} });
+    try {
+      await host.handle("connect", ["PRIME:1"]);
+      if (scenario === "prime-advanced-unsupported") {
+        const advanced = await host.handle("prime-advanced-read", []);
+        assert.equal(advanced.baseTune, null);
+        assert.deepEqual(advanced.aDelay, Array(8).fill(null));
+        assert.equal(advanced.accLut.length, P.ZONES);
+        assert.equal(advanced.zoneFilter.length, P.ZONES);
+        continue;
+      }
+      const set = (key, value) => host.handle("prime-advanced-apply", [{ key, value }]);
+      await set("baseTune", { idleDiv: 200, touchDiv: 5000, quietPct: 0 });
+      await set("aDelay", [10, null, null, null, null, null, null, 20]);
+      const advanced = await host.handle("prime-advanced-read", []);
+      assert.equal(advanced.baseTune.touchDiv, 5000);
+      assert.deepEqual(advanced.aDelay, [10, 0, 0, 0, 0, 0, 0, null]);
+      const apply = (zones, save = false) => host.handle("prime-zone-apply", [{ zones, save }]);
+      assert.equal((await apply([{ index: 0, threshold: 80, gate: null, gain: null }])).dirty, true);
+      if (scenario === "prime-save-fail") {
+        await assert.rejects(host.handle("prime-save", []), /连续 3 次不一致/);
+        assert.equal((await host.handle("prime-read", [])).dirty, true);
+        await assert.rejects(apply([{ index: 0, threshold: 80 }], true), /连续 3 次不一致/);
+      } else {
+        assert.equal(await host.handle("prime-save", []), true);
+        const applied = await apply([{ index: 1, threshold: null, gate: 60, gain: 25 }], true);
+        assert.deepEqual([applied.gates[1], applied.gains[1], applied.dirty], [60, 25, false]);
+        await apply([{ index: 0, threshold: 90 }]);
+        await set("baseTune", { idleDiv: 100, touchDiv: 1000, quietPct: 0 });
+        assert.equal((await host.handle("prime-reload", [])).thresholds[0], 80);
+        assert.equal((await host.handle("prime-advanced-read", [])).baseTune.touchDiv, 5000);
+      }
+    } finally {
+      host.dispose();
+    }
+  }
+});
+
+test("PRIME mock flash completion carries verified version and cooldown", async () => {
+  const { create } = require("../desktop/src/mock-host.js");
+  const queued = [], events = [];
+  const host = create({
+    backend: "prime-touch-only",
+    emit: (name, event) => events.push([name, event]),
+    timers: { setTimeout: (fn) => queued.push(fn), clearTimeout() {}, clearInterval() {} },
+  });
+  await host.handle("connect", ["PRIME:1"]);
+  const image = await host.handle("prime-firmware-choose", []);
+  assert.deepEqual(await host.handle("prime-firmware-flash", [image]), { started: true });
+  for (const run of queued) run();
+  const [name, done] = events.at(-1);
+  assert.equal(name, "prime-flash-progress");
+  assert.deepEqual(
+    [done.stage, done.percent, done.runningVersion, done.versionVerified, done.coolDownSec],
+    ["done", 100, "4.28", true, 10],
+  );
+  host.dispose();
+});

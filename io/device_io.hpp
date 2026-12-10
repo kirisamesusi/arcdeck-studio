@@ -2,8 +2,13 @@
 
 #include "windows.hpp"
 
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 
 namespace arcdeck {
 
@@ -34,15 +39,41 @@ DWORD transfer(HANDLE handle, std::span<uint8_t> bytes, DWORD timeout, bool writ
 void write_bytes(HANDLE handle, std::span<const uint8_t> bytes, DWORD timeout);
 uint32_t le(std::span<const uint8_t> bytes, size_t offset, size_t width);
 void append_le(Bytes &bytes, uint32_t value, size_t width);
+struct ManagementFrame {
+  uint8_t cmd, seq;
+  Bytes payload;
+};
+
+struct ManagementStream {
+  static constexpr size_t capacity = 32;
+  std::deque<Bytes> frames;
+  bool gap{};
+  uint64_t received_at{};
+
+  void push(Bytes payload, uint64_t now);
+};
+
+// The reader owns pending bytes and routes complete packets by command ID.
+std::optional<ManagementFrame> take_management_frame(Bytes &pending);
 
 class Management {
   Handle port_;
   uint8_t seq_{};
-  Bytes pending_;
+  std::jthread reader_;
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  std::optional<std::pair<uint8_t, uint8_t>> expected_;
+  std::optional<Bytes> reply_;
+  std::exception_ptr read_error_;
+  ManagementStream stream_;
+
+  void read(std::stop_token stop, HANDLE port);
 public:
+  ~Management() { close(); }
   void open(const std::wstring &port);
-  void close() { port_.reset(); pending_.clear(); }
+  void close();
   bool connected() const { return port_.valid(); }
+  ManagementStream take_stream();
   Bytes request(uint8_t cmd, std::span<const uint8_t> payload = {}, DWORD timeout = 750);
 };
 

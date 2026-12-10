@@ -64,21 +64,6 @@ public:
   ~BindingLock() { ReleaseMutex(mutex_); }
 };
 
-class Maintenance {
-  Management &channel_;
-public:
-  explicit Maintenance(Management &channel) : channel_(channel) {
-    constexpr std::array<uint8_t, 1> on{1};
-    channel_.request(10, on);
-  }
-  ~Maintenance() {
-    if (channel_.connected()) try {
-      constexpr std::array<uint8_t, 1> off{0};
-      channel_.request(10, off, 200);
-    } catch (const std::exception &) {}
-  }
-};
-
 Json load_preferences() {
   try {
     auto file = app_data() / L"preferences.json";
@@ -141,8 +126,8 @@ bool accept(HWND owner, const std::wstring &message, const wchar_t *title) {
 }
 }
 
-StudioBackend::StudioBackend(HWND window, Path helper, Event event)
-  : window_(window), helper_(std::move(helper)), event_(std::move(event)) {}
+StudioBackend::StudioBackend(HWND window, Path helper, Path install, Event event)
+  : window_(window), helper_(std::move(helper)), install_(std::move(install)), event_(std::move(event)) {}
 
 StudioBackend::~StudioBackend() { disconnect(false); }
 
@@ -211,19 +196,17 @@ Json StudioBackend::connect(const std::string &path) {
     } else {
       board_ = find_board(devices, wide(path));
       channel_.open(board_.management);
-      const auto reply = channel_.request(1);
-      info_ = Json::parse(std::string_view(reinterpret_cast<const char *>(reply.data()), reply.size()));
+      info_ = read_studio_board_info(channel_, board_);
       const auto &product = info_.get("product").string();
       const bool keys = product == "ArcDeck Prime Zero Keys";
-      if ((!keys && product != "Curva RP2040-Zero" && product != "ArcDeck Curva Zero") ||
-          info_.get("protocol").integer() != 1 ||
-          info_.get("schema").integer() != 1 || info_.get("bootRole").integer() != unsigned(board_.role) ||
-          upper(wide(info_.get("serial").string())) != board_.serial)
-        throw std::runtime_error("设备身份或管理协议版本不匹配");
       backend_ = keys ? "prime-keys-only" : "curva";
       config = decode_config(channel_.request(3));
-      constexpr std::array<uint8_t, 1> on{1};
+      capabilities_ = management_capabilities(info_);
+      extended_stream_ = !keys && (capabilities_ & curva_extended_telemetry);
+      if (!keys) curva_map_ = config.get("map").array();
+      const std::array<uint8_t, 1> on{uint8_t(extended_stream_ ? 2 : 1)};
       channel_.request(9, on);
+      stream_started_ = GetTickCount64();
       const auto saved = bindings();
       auto confirmed = devices.boards;
       if (keys && !info_.get("psocLink").null() && info_.get("psocLink").integer() == 0) {
@@ -254,7 +237,8 @@ Json StudioBackend::connect(const std::string &path) {
     path_ = path;
     next_snapshot_ = 0;
     Json state = Object{{"connected", true}, {"backend", backend_}, {"path", path}, {"info", info_},
-                        {"config", config}, {"prime", prime_state}};
+      {"config", config}, {"prime", prime_state},
+      {"capabilities", Object{{"curvaZoneDisable", bool(capabilities_ & curva_zone_disable)}}}};
     event_("connection", state);
     if (channel_.connected()) sync_lighting(load_preferences());
     if (update_.copied && channel_.connected()) {
@@ -272,6 +256,7 @@ Json StudioBackend::connect(const std::string &path) {
 }
 
 void StudioBackend::disconnect(bool notify) {
+  ++connection_generation_;
   controls_.reset();
   prime_.reset();
   keys_identity_.reset();
@@ -280,6 +265,10 @@ void StudioBackend::disconnect(bool notify) {
     channel_.request(9, off, 150);
   } catch (const std::exception &) {}
   channel_.close();
+  capabilities_ = 0;
+  extended_stream_ = false;
+  curva_map_.clear();
+  curva_stream_.reset();
   path_.clear();
   backend_.clear();
   info_ = {};
@@ -287,7 +276,8 @@ void StudioBackend::disconnect(bool notify) {
   binary_ = {};
   reviewed_com_ = {};
   lighting_pending_ = false;
-  if (notify) event_("connection", Object{{"connected", false}});
+  if (notify) event_("connection", Object{{"connected", false},
+    {"capabilities", Object{{"curvaZoneDisable", false}}}});
 }
 
 bool StudioBackend::game() {
@@ -297,6 +287,8 @@ bool StudioBackend::game() {
 
 Json StudioBackend::action(const std::string &name, const Json &arg) {
   if (!channel_.connected()) throw std::runtime_error("尚未连接 RP2040 管理接口");
+  if (name == "curva-ito-status" || name == "curva-ito-mode" || name == "curva-zero-drift")
+    return curva_touch(name, arg);
   if (name == "read") return decode_config(channel_.request(3));
   if (name == "snapshot") return decode_snapshot(channel_.request(2));
   if (name == "lights") { channel_.request(7, byte_array(arg, 27)); return true; }
@@ -454,8 +446,17 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
     }
     channel_.request(4, payload);
     const auto actual = channel_.request(3);
+    auto config = decode_config(actual);
+    if (backend_ == "curva") {
+      const auto &map = config.get("map");
+      if (map.dump() != Json(curva_map_).dump()) {
+        channel_.take_stream();
+        curva_stream_.reset();
+        curva_map_ = map.array();
+      }
+    }
     if (actual != payload) throw std::runtime_error("设备参数读回不一致");
-    return decode_config(actual);
+    return config;
   }
   if (name == "save") {
     const Maintenance maintenance(channel_);
@@ -465,6 +466,8 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
   if (name == "restart" || name == "bootsel") {
     if (name == "bootsel" && (uf2_.bytes.empty() || kind() != uf2_.info.get("targetKind").integer()))
       throw std::runtime_error("所选 UF2 与当前硬件不符");
+    std::optional<UpdateLock> bootsel_lock;
+    if (name == "bootsel") bootsel_lock.emplace(bootsel_mutex);
     const Maintenance maintenance(channel_);
     if (name == "restart") {
       try { channel_.request(17); }
@@ -481,6 +484,59 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
     return true;
   }
   throw std::runtime_error("未知的设备操作");
+}
+
+Json StudioBackend::curva_touch(std::string_view name, const Json &arg) {
+  constexpr uint8_t set_mode = 0x1b, save_ref = 0x1c, start_cal = 0x1d, telemetry = 0x1e;
+  constexpr std::array<uint8_t, 1> calibration_view{1};
+  const bool fault_codes = capabilities_ & curva_extended_telemetry;
+  constexpr std::array<uint8_t, 1> fault_view{2}, confirmed_fault_view{3};
+  if (backend_ != "curva") throw std::runtime_error("当前硬件不支持 Curva ITO 稳星");
+  const auto optional_flag = [&](std::string_view key) {
+    if (arg.null()) return false;
+    const auto &fields = arg.object();
+    const auto value = fields.find(key);
+    return value != fields.end() && value->second.boolean();
+  };
+  if (name == "curva-ito-mode") {
+    const auto mode = arg.get("mode").integer(0, 2);
+    const std::array<uint8_t, 2> payload{uint8_t(mode), uint8_t(optional_flag("save"))};
+    const Maintenance maintenance(channel_);
+    channel_.request(set_mode, payload, 2000);
+  }
+  const auto config = decode_config(channel_.request(3));
+  const auto &map = config.get("map").array();
+  if (name != "curva-zero-drift")
+    return decode_curva_telemetry(channel_.request(telemetry,
+        fault_codes ? std::span<const uint8_t>(fault_view) : std::span<const uint8_t>{}), map).status;
+
+  const bool save = optional_flag("saveRef");
+  auto old_base = decode_curva_samples(channel_.request(start_cal, calibration_view), map);
+  // Firmware ends the manual calibration within 200 ms, even without frames.
+  const auto deadline = GetTickCount64() + 500;
+  CurvaTouchTelemetry result;
+  for (;;) {
+    const auto now = GetTickCount64();
+    if (now >= deadline) throw std::runtime_error("Curva 零漂校准应答超时");
+    result = decode_curva_telemetry(
+        channel_.request(telemetry, fault_codes ? confirmed_fault_view : calibration_view, DWORD(deadline - now)), map);
+    if (!result.status.get("calibrating").boolean()) break;
+    Sleep(15);
+  }
+  bool saved_ref = false;
+  if (result.confirmed && save) {
+    try {
+      const Maintenance maintenance(channel_);
+      channel_.request(save_ref, {}, 2000);
+      saved_ref = true;
+    } catch (const DeviceStatus &e) {
+      // The calibration succeeded even if persistence was refused.
+      if (e.status != 3 && e.status != 5) throw;
+    }
+  }
+  return Object{{"ok", result.confirmed}, {"faultZones", result.status.get("faultZones")},
+    {"faultCodes", result.status.get("faultCodes")},
+    {"oldBase", std::move(old_base)}, {"newBase", result.status.get("base")}, {"savedRef", saved_ref}};
 }
 
 Json StudioBackend::bind(const std::wstring &port, const std::wstring &target) {
@@ -560,13 +616,25 @@ Json StudioBackend::migrate(const Json &request) {
   return true;
 }
 
-Json StudioBackend::firmware(std::string_view op) {
+void StudioBackend::refresh_bootsel() {
   // A BOOTSEL record older than its window no longer describes whatever is
   // plugged in now; flashing falls back to the cold-boot model confirmation.
   if (update_.kind && !update_.copied && !bootsel_record_fresh(update_.entered, filetime_now())) update_ = {};
+}
+
+unsigned StudioBackend::firmware_target() {
+  if (uf2_.bytes.empty()) throw std::runtime_error("请先选择并校验 UF2 固件");
+  if (!backend_.empty()) throw std::runtime_error("请让 RP2040 进入 BOOTSEL 后再刷写");
+  const unsigned target = uf2_.info.get("targetKind").integer();
+  if (update_.kind && !update_.copied && update_.kind != target)
+    throw std::runtime_error("目标 UF2 与进入 BOOTSEL 的硬件不符");
+  return target;
+}
+
+Json StudioBackend::firmware(std::string_view op, const Path &selected) {
+  refresh_bootsel();
   if (op == "choose-firmware") {
-    uf2_ = {};
-    const auto file = file_dialog(window_, L"选择 ArcDeck RP2040 UF2", L"*.uf2");
+    const auto &file = selected;
     if (file.empty()) return {};
     if (_wcsicmp(file.extension().c_str(), L".uf2") != 0) throw std::runtime_error("请选择 .uf2 固件");
     auto bytes = read_file(file, 4 * 1024 * 1024);
@@ -581,13 +649,10 @@ Json StudioBackend::firmware(std::string_view op) {
     return details;
   }
   if (op == "enter-boot") return action("bootsel", {});
-  if (uf2_.bytes.empty()) throw std::runtime_error("请先选择并校验 UF2 固件");
-  if (!backend_.empty()) throw std::runtime_error("请让 RP2040 进入 BOOTSEL 后再刷写");
-  const unsigned target = uf2_.info.get("targetKind").integer();
-  if (update_.kind && !update_.copied && update_.kind != target)
-    throw std::runtime_error("目标 UF2 与进入 BOOTSEL 的硬件不符");
-  const auto root = file_dialog(window_, L"选择 RP2040 BOOTSEL 启动盘根目录", L"*", nullptr, true);
+  const auto &root = selected;
   if (root.empty()) return false;
+  const UpdateLock flash_lock(bootsel_mutex);
+  const unsigned target = firmware_target();
   const auto boot_device = rp2040_boot_device(root.wstring());
   const auto &place = boot_device.location;
   if (place.empty()) throw std::runtime_error("所选启动盘无法验证为 RP2040 ROM BOOTSEL 设备");
@@ -682,7 +747,7 @@ Json StudioBackend::firmware(std::string_view op) {
   return Object{{"copied", true}, {"message", "固件已复制，等待设备重启后重新连接核对版本"}};
 }
 
-Json StudioBackend::config_file(std::string_view op, const Json &args) {
+FileOperation StudioBackend::config_file(std::string_view op, const Json &args) {
   if (op == "export-csv") {
     const auto &rows = args.at(0).array();
     if (rows.size() > 3000) throw std::runtime_error("采样记录超出 3000 行");
@@ -698,25 +763,31 @@ Json StudioBackend::config_file(std::string_view op, const Json &args) {
         text += row.at(i).dump();
       }
     }
-    const auto file = file_dialog(window_, L"导出触摸采样 CSV", L"*.csv", L"arcdeck-capture.csv");
-    if (file.empty()) return false;
-    save_text(file, text);
-    return true;
+    return {{L"导出触摸采样 CSV", L"*.csv", L"arcdeck-capture.csv"},
+      [text = std::move(text)](const Path &file) {
+        if (file.empty()) return false;
+        save_text(file, text);
+        return true;
+      }};
   }
   if (backend_.empty()) throw std::runtime_error("请先连接要导入或导出配置的设备");
   if (op == "import-config") {
-    const auto file = file_dialog(window_, L"导入 ArcDeck 配置", backend_ == "curva" ? L"*.ini;*.json" : L"*.json");
-    if (file.empty()) return {};
-    return parse_config(file_text(file, 32768), args.at(0), backend_);
+    return {{L"导入 ArcDeck 配置", backend_ == "curva" ? L"*.ini;*.json" : L"*.json"},
+      [base = args.at(0), backend = backend_](const Path &file) -> Json {
+        if (file.empty()) return {};
+        return parse_config(file_text(file, 32768), base, backend);
+      }};
   }
   const auto format = args.at(2).null() ? "ini" : args.at(2).string();
-  const auto text = serialize_config(args.at(0), args.at(1), format, backend_);
+  auto text = serialize_config(args.at(0), args.at(1), format, backend_);
   const bool ini = format == "ini" || format == "legacy-ini";
-  const auto file = file_dialog(window_, L"导出 ArcDeck 配置", ini ? L"*.ini" : L"*.json",
-                                 ini ? L"arcdeck-config.ini" : L"arcdeck-config.json");
-  if (file.empty()) return false;
-  save_text(file, text);
-  return true;
+  return {{L"导出 ArcDeck 配置", ini ? L"*.ini" : L"*.json",
+                                 ini ? L"arcdeck-config.ini" : L"arcdeck-config.json"},
+    [text = std::move(text)](const Path &file) {
+      if (file.empty()) return false;
+      save_text(file, text);
+      return true;
+    }};
 }
 
 Json StudioBackend::com(std::string_view op, const Json &arg) {
@@ -917,19 +988,89 @@ void StudioBackend::sync_lighting(const Json &prefs) {
   }
 }
 
-Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::function<void(Json)> &respond) {
+bool StudioBackend::picks_file(std::string_view op) {
+  return op == "choose-firmware" || op == "install-firmware" || op == "prime-firmware-choose" ||
+         op == "export-config" || op == "import-config" || op == "export-csv";
+}
+
+FileOperation StudioBackend::prepare_file(std::string_view op, const Json &args) {
+  static_cast<void>(args.array());
+  if (online_update_.running()) throw UpdateFailure("busy", "在线更新任务正在运行");
+  if (op == "choose-firmware") {
+    uf2_ = {};
+    return {{L"选择 ArcDeck RP2040 UF2", L"*.uf2"},
+      [this](const Path &file) { return firmware("choose-firmware", file); }};
+  }
+  if (op == "install-firmware") {
+    refresh_bootsel();
+    static_cast<void>(firmware_target());
+    return {{L"选择 RP2040 BOOTSEL 启动盘根目录", L"*", nullptr, true},
+      [this](const Path &file) { return firmware("install-firmware", file); }};
+  }
+  if (op == "prime-firmware-choose") {
+    binary_ = {};
+    if (!prime_) throw std::runtime_error("请先连接 PRIME 触摸板");
+    return {{L"选择 PRIME Touch 固件", L"*.bin"}, [this](const Path &file) -> Json {
+      if (file.empty()) return {};
+      if (_wcsicmp(file.extension().c_str(), L".bin") != 0) throw std::runtime_error("请选择 .bin 固件");
+      auto bytes = read_file(file, 128 * 1024);
+      auto details = prime_image_info(bytes);
+      const auto ticket = token();
+      details["token"] = ticket;
+      details["name"] = utf8(file.filename().wstring());
+      binary_ = {std::move(bytes), details, ticket};
+      return details;
+    }};
+  }
+  return config_file(op, args);
+}
+
+Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::function<void(Json)> &respond,
+                             std::stop_token stop) {
   static_cast<void>(args.array());
   if (op == "hello") return Object{{"v", 1}, {"host", "webview2"},
     {"capabilities", Object{{"desktop", true}, {"prime", true}, {"roleRestart", true},
-                            {"rolePreflight", true}, {"bootselVerify", true}}}};
+                            {"rolePreflight", true}, {"bootselVerify", true}, {"onlineUpdate", true}}}};
+  if (op == "update-job-status") return online_update_.status(args.at(0).string());
+  if (online_update_.running()) throw UpdateFailure("busy", "在线更新任务正在运行");
+  if (op == "update-check") return online_update_.check(!args.array().empty() && args.at(0).boolean(), stop);
+  if (op == "studio-update-start") {
+    const auto offer = online_update_.offer(args.at(0).string());
+    require_current_offer(offer);
+    if (offer.target != "studio") throw UpdateFailure("wrong-target", "此制品不是 Studio 更新");
+    studio_update_job_ = online_update_.start(
+      [path = install_, offer](std::stop_token job_stop, const UpdateProgress &progress) {
+        stage_studio_update(path, offer, job_stop, progress);
+      }, "更新已交给 ArcDeckUpdater，Studio 即将重启");
+    return Object{{"jobId", studio_update_job_}};
+  }
+  if (op == "firmware-online-flash") {
+    const auto offer = online_update_.offer(args.at(0).string());
+    require_current_offer(offer);
+    if (!channel_.connected() || args.at(1).string() != serial() || !valid_serial(board_.serial) ||
+        !valid_location(board_.location))
+      throw UpdateFailure("device-changed", "当前连接的板卡与请求的序列号不符");
+    const FirmwareUpdateTarget target{board_, kind(), info_, prime_ ? std::optional(prime_->device()) : std::nullopt};
+    check_firmware_offer(target, offer, online_update_.offers());
+    if (game() || (target.touch && prime_game_active(*target.touch)))
+      throw UpdateFailure("game-running", "请先退出游戏再更新固件");
+    online_reconnect_ = board_;
+    update_ = {};
+    // The job opens its own control channel after Studio has released the COM port.
+    disconnect(false);
+    const auto id = online_update_.start(
+      [target, offer](std::stop_token job_stop, const UpdateProgress &progress) {
+        flash_online_firmware(target, offer, job_stop, progress);
+      }, "固件版本与板卡已核对，配置已恢复");
+    return Object{{"jobId", id}};
+  }
   if (op == "inventory" || op == "ports") return discovery(op == "ports");
   if (op == "connect") return connect(args.at(0).string());
   if (op == "disconnect") { disconnect(); return true; }
   if (op == "action") return action(args.at(0).string(), args.at(1));
   if (op == "bind-board") return bind(wide(args.at(0).string()), wide(args.at(1).string()));
   if (op == "migrate-binding") return migrate(args.at(0));
-  if (op == "choose-firmware" || op == "enter-boot" || op == "install-firmware") return firmware(op);
-  if (op == "export-config" || op == "import-config" || op == "export-csv") return config_file(op, args);
+  if (op == "enter-boot") return firmware(op);
   if (op == "load-preferences") return load_preferences();
   if (op == "save-preferences") {
     auto prefs = preferences(args.at(0));
@@ -948,20 +1089,6 @@ Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::f
   if (op == "prime-manifest-fetch") {
     online_ = fetch_prime_manifest();
     return online_;
-  }
-  if (op == "prime-firmware-choose") {
-    binary_ = {};
-    if (!prime_) throw std::runtime_error("请先连接 PRIME 触摸板");
-    const auto file = file_dialog(window_, L"选择 PRIME Touch 固件", L"*.bin");
-    if (file.empty()) return {};
-    if (_wcsicmp(file.extension().c_str(), L".bin") != 0) throw std::runtime_error("请选择 .bin 固件");
-    auto bytes = read_file(file, 128 * 1024);
-    auto details = prime_image_info(bytes);
-    const auto ticket = token();
-    details["token"] = ticket;
-    details["name"] = utf8(file.filename().wstring());
-    binary_ = {std::move(bytes), details, ticket};
-    return details;
   }
   if (op == "prime-firmware-flash") {
     if (!prime_ || binary_.bytes.empty() || args.at(0).get("token").string() != binary_.ticket)
@@ -995,6 +1122,27 @@ Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::f
 }
 
 void StudioBackend::tick() {
+  for (auto &[op, data] : online_update_.take_events()) {
+    if (std::string_view(op) == "update-result" && data.get("jobId").string() == studio_update_job_) {
+      studio_update_job_.clear();
+      const bool restart = data.get("ok").boolean();
+      event_(op, std::move(data));
+      if (restart) PostMessageW(window_, studio_update_exit_message, 0, 0);
+    } else event_(op, std::move(data));
+  }
+  if (online_update_.running()) return;
+  if (online_reconnect_) {
+    const auto wanted = std::exchange(online_reconnect_, std::nullopt);
+    try {
+      const auto current = inventory();
+      const auto board = std::ranges::find_if(current.boards, [&](const Board &candidate) {
+        return candidate.serial == wanted->serial && candidate.location == wanted->location &&
+               !candidate.management.empty();
+      });
+      if (board == current.boards.end()) disconnect();
+      else connect(utf8(board->management));
+    } catch (const std::exception &e) { event_("fault", e.what()); }
+  }
   if (prime_) try { prime_->poll(2); }
   catch (const std::exception &e) { event_("fault", e.what()); }
   const auto now = GetTickCount64();
@@ -1002,6 +1150,22 @@ void StudioBackend::tick() {
   next_snapshot_ = now + 65;
   try {
     auto snapshot = decode_snapshot(channel_.request(2, {}, 350));
+    auto stream = channel_.take_stream();
+    if (extended_stream_) {
+      const auto tick = GetTickCount64();
+      if (tick - std::max(stream_started_, stream.received_at) >= 400) {
+        constexpr std::array<uint8_t, 1> on{2};
+        channel_.request(9, on);
+        stream_started_ = GetTickCount64();
+        curva_stream_.reset();
+        stream.frames.clear();
+        stream.gap = true;
+      }
+      snapshot["curvaStream"] = curva_stream_.ingest(stream, curva_map_);
+    } else if (!stream.frames.empty() && stream.frames.back().size() == 164 &&
+               le(stream.frames.back(), 0, 4) >= snapshot.get("uptime").integer()) {
+      snapshot = decode_snapshot(stream.frames.back());
+    }
     if (snapshot.get("game").boolean() && prime_) try { prime_->stream(false); }
     catch (const std::exception &e) { event_("fault", e.what()); }
     if (lighting_pending_ && now >= next_lighting_ && !snapshot.get("game").boolean() &&

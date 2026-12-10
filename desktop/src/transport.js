@@ -47,11 +47,17 @@
     "prime-manifest-fetch",
     "prime-firmware-choose",
     "prime-firmware-flash",
+    // Online update (ONLINE_UPDATE_ARCHITECTURE.md §四.2)
+    "update-check",
+    "studio-update-start",
+    "firmware-online-flash",
+    "update-job-status",
   ]);
   const EVENTS = Object.freeze([
     "snapshot",
     "connection",
     "fault",
+    "update-progress",
     "update-result",
     "window-state",
     "com-status",
@@ -71,6 +77,8 @@
     "com-apply",
     "prime-firmware-choose",
     "prime-firmware-flash",
+    // May outlive the 60 s local fallback; the page keeps waiting for it.
+    "update-check",
   ]);
   const DEFAULT_TIMEOUT = 30000,
     LONG_TIMEOUT = 15 * 60000;

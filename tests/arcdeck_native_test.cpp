@@ -1,6 +1,8 @@
 #include "../io/firmware_image.hpp"
-#include "../io/prime.hpp"
 #include "../io/studio_config.hpp"
+#include "../io/studio_prime.hpp"
+#include "../io/update_manifest.hpp"
+#include "../io/update_zip.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -8,6 +10,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+#include <deque>
 
 using namespace arcdeck;
 
@@ -20,6 +24,309 @@ bool rejected(Fn operation, std::string_view reason = {}) {
 
 void write_le(Bytes &bytes, size_t offset, uint32_t value, size_t width) {
   for (size_t i = 0; i < width; ++i) bytes.at(offset + i) = uint8_t(value >> (8 * i));
+}
+
+void test_update_manifest() {
+  // Signed with scripts/sign-release.mjs and the pinned primary-2026 key.
+  // The hashes describe a one-byte fixture and the version is reserved for this test.
+  constexpr std::string_view signed_manifest = R"({
+    "keyId": "primary-2026",
+    "payload": {
+      "seq": 7,
+      "schema": 1,
+      "expires": "2099-01-01T00:00:00Z",
+      "studio": {
+        "latest": "0.0.0-test",
+        "releases": [{
+          "version": "0.0.0-test",
+          "path": "studio/0.0.0-test/fixture.zip",
+          "bytes": 1,
+          "sha256": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+          "md5": "9dd4e461268c8034f5c8564e155c67a6",
+          "forced": false,
+          "changelog": ["\u6d4b\u8bd5 \ud83d\ude00"]
+        }]
+      },
+      "firmware": {"prime-keys": [], "curva-zero": []}
+    },
+    "sig": "X/lhM7okGwwt7H9K1+1KCXgrmUM09uCJ7G+086Zump78gMA95n14tfZEk3Ce1PHo++vVQMHaKz/3EYCCUiBBDA=="
+  })";
+  const auto manifest = parse_update_manifest(signed_manifest);
+  assert(manifest.seq == 7);
+  const auto &release = manifest.payload.get("studio").get("releases").at(0);
+  assert(release.get("path").string() == "studio/0.0.0-test/fixture.zip");
+
+  constexpr auto bad_signature = "Ed25519 清单验签失败";
+  const auto envelope = Json::parse(signed_manifest);
+  auto tampered = envelope;
+  auto altered_release = release;
+  altered_release["bytes"] = 2;
+  tampered["payload"]["studio"]["releases"] = Array{altered_release};
+  assert(rejected([&] { parse_update_manifest(tampered.dump()); }, bad_signature));
+
+  tampered = envelope;
+  tampered["payload"]["seq"] = 8;
+  assert(rejected([&] { parse_update_manifest(tampered.dump()); }, bad_signature));
+
+  auto wrong_sig = envelope;
+  auto signature = envelope.get("sig").string();
+  signature.front() = 'Y'; // Change the signature bytes while preserving valid Base64.
+  wrong_sig["sig"] = signature;
+  assert(rejected([&] { parse_update_manifest(wrong_sig.dump()); }, bad_signature));
+
+  require_update_sequence(manifest.seq, 6);
+  require_update_sequence(manifest.seq, 7);
+  assert(rejected([&] { require_update_sequence(manifest.seq, 8); }, "清单序号已回退"));
+
+  assert(valid_update_path(release.get("path").string()));
+  for (const auto *path : {"../fixture.zip", "studio/../fixture.zip", "/studio/fixture.zip",
+                           "https://example.invalid/studio/fixture.zip"})
+    assert(!valid_update_path(path));
+}
+
+Bytes stored_update_zip(std::string_view name) {
+  constexpr uint32_t crc = 0x8cdc1683; // CRC-32 of the single byte 'x'.
+  const auto name_size = uint32_t(name.size());
+  Bytes zip(30); // Local file header for a stored entry.
+  write_le(zip, 0, 0x04034b50, 4);
+  write_le(zip, 4, 20, 2);
+  write_le(zip, 14, crc, 4);
+  write_le(zip, 18, 1, 4);
+  write_le(zip, 22, 1, 4);
+  write_le(zip, 26, name_size, 2);
+  zip.insert(zip.end(), name.begin(), name.end());
+  zip.push_back('x');
+
+  const auto central_offset = uint32_t(zip.size());
+  Bytes central(46);
+  write_le(central, 0, 0x02014b50, 4);
+  write_le(central, 4, 20, 2);
+  write_le(central, 6, 20, 2);
+  write_le(central, 16, crc, 4);
+  write_le(central, 20, 1, 4);
+  write_le(central, 24, 1, 4);
+  write_le(central, 28, name_size, 2);
+  zip.insert(zip.end(), central.begin(), central.end());
+  zip.insert(zip.end(), name.begin(), name.end());
+
+  Bytes end(22);
+  write_le(end, 0, 0x06054b50, 4);
+  write_le(end, 8, 1, 2);
+  write_le(end, 10, 1, 2);
+  write_le(end, 12, uint32_t(zip.size()) - central_offset, 4);
+  write_le(end, 16, central_offset, 4);
+  zip.insert(zip.end(), end.begin(), end.end());
+  return zip;
+}
+
+void test_update_zip_paths() {
+  namespace fs = std::filesystem;
+  const auto root = fs::temp_directory_path() / ("arcdeck-update-zip-" + token());
+  const auto staging = root / "staging";
+  assert(fs::create_directory(root));
+  assert(fs::create_directory(staging));
+
+  for (const auto *name : {"../fixture.txt", "nested/../../fixture.txt", "..\\fixture.txt"}) {
+    try {
+      extract_update_zip(stored_update_zip(name), staging, {});
+      assert(false && "ZIP path traversal was accepted");
+    } catch (const UpdateFailure &failure) {
+      assert(std::string_view(failure.code) == "invalid-zip");
+    }
+    assert(fs::is_empty(staging));
+    assert(!fs::exists(root / "fixture.txt"));
+  }
+
+  extract_update_zip(stored_update_zip("nested/fixture.txt"), staging, {});
+  assert(read_file(staging / "nested" / "fixture.txt", 1) == Bytes{'x'});
+  fs::remove_all(root);
+}
+
+Array curva_reverse_endpoints() {
+  Array map;
+  for (size_t i = 0; i < 34; ++i) map.emplace_back(i);
+  std::swap(map[0], map[33]);
+  return map;
+}
+
+Bytes management_packet(uint8_t cmd, uint8_t seq, const Bytes &payload, uint16_t fixture_crc) {
+  Bytes packet{'C', 'V', 1, cmd, seq};
+  append_le(packet, uint32_t(payload.size()), 2);
+  packet.insert(packet.end(), payload.begin(), payload.end());
+  append_le(packet, fixture_crc, 2); // Precomputed CRC-16/CCITT-FALSE after 'CV'.
+  return packet;
+}
+
+void test_curva_telemetry() {
+  constexpr size_t zones = 34;
+  Bytes telemetry(20 + 13 * zones + 8);
+  telemetry[0] = 2;
+  telemetry[1] = 1;
+  telemetry[3] = 9;
+  write_le(telemetry, 4, 0x80000004, 4);
+  write_le(telemetry, 8, 3, 4);
+  write_le(telemetry, 12, 0xf0000001, 4);
+  write_le(telemetry, 16, 65432, 4);
+  write_le(telemetry, 20 + 4 * 33, 10000 * 256 + 16, 4);
+  write_le(telemetry, 20 + 4 * (zones + 33), uint32_t(-129), 4);
+  write_le(telemetry, 20 + 4 * (2 * zones + 33), 9900 * 256, 4);
+  write_le(telemetry, 20, 1234 * 256, 4);
+
+  Bytes frame{'C', 'V', 1, 0x9e, 9, 0xd7, 1, 0};
+  frame.insert(frame.end(), telemetry.begin(), telemetry.end());
+  append_le(frame, 0xb73c, 2); // CRC-16/CCITT-FALSE of the fixture after 'CV'.
+  auto pending = frame;
+  pending.back() ^= 1;
+  pending.insert(pending.end(), {'X', 'C'});
+  assert(!take_management_frame(pending) && pending == Bytes{'C'});
+  pending.insert(pending.end(), frame.begin() + 1, frame.begin() + 300);
+  assert(!take_management_frame(pending) && pending.size() == 300);
+  pending.insert(pending.end(), frame.begin() + 300, frame.end());
+  const auto reply = take_management_frame(pending);
+  assert(reply && reply->cmd == 0x9e && reply->seq == 9 && pending.empty());
+  assert(reply->payload.size() == telemetry.size() + 1 && reply->payload.front() == 0);
+  assert(std::ranges::equal(std::span(reply->payload).subspan(1), telemetry));
+
+  const auto map = curva_reverse_endpoints();
+  const auto decoded = decode_curva_telemetry(std::span(reply->payload).subspan(1), map);
+  const auto &status = decoded.status;
+  assert(decoded.confirmed && status.object().size() == 10 && status.get("faultCodes").null());
+  assert(status.get("mode").integer() == 2 && status.get("haveBase").boolean() &&
+         !status.get("calibrating").boolean());
+  assert(status.get("faultZones").dump() == "[2,31,32,33]");
+  assert(status.get("gap8ms").integer() == 0xf0000001 && status.get("gap100ms").integer() == 65432);
+  assert(status.get("base").array().size() == zones && status.get("d").array().size() == zones &&
+         status.get("refBase").array().size() == zones);
+  assert(status.get("base").at(0).number() == 10000.0625 &&
+         status.get("base").at(33).number() == 1234 &&
+         status.get("d").at(0).number() == -129 / 256.0 &&
+         status.get("refBase").at(0).number() == 9900);
+  constexpr std::array<uint8_t, 17> packed_codes{0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30, 0x41};
+  auto extended = telemetry;
+  extended.insert(extended.end(), packed_codes.begin(), packed_codes.end());
+  Bytes ext_payload{0};
+  ext_payload.insert(ext_payload.end(), extended.begin(), extended.end());
+  auto ext_packet = management_packet(0x9e, 10, ext_payload, 0x6196);
+  const auto ext_reply = take_management_frame(ext_packet);
+  assert(ext_reply && ext_reply->cmd == 0x9e && ext_reply->seq == 10 && ext_packet.empty());
+  assert(ext_reply->payload.size() == 488 && ext_reply->payload.front() == 0);
+  const auto decoded_ext = decode_curva_telemetry(std::span(ext_reply->payload).subspan(1), map);
+  auto expected = status;
+  Array codes(zones, Json(0));
+  codes[2] = 2;
+  codes[31] = 3;
+  codes[32] = 1;
+  codes[33] = 4;
+  expected["faultCodes"] = codes;
+  assert(decoded_ext.confirmed && decoded_ext.status.dump() == expected.dump());
+  assert(rejected([&] { decode_curva_telemetry(std::span(extended).first(extended.size() - 1), map); }));
+  extended.back() = 0x51;
+  assert(rejected([&] { decode_curva_telemetry(extended, map); }));
+  assert(rejected([&] { decode_curva_telemetry(std::span(telemetry).first(telemetry.size() - 1), map); }));
+  telemetry[8] |= 4;
+  assert(rejected([&] { decode_curva_telemetry(telemetry, map); }));
+}
+
+void test_curva_stream() {
+  constexpr size_t prefix = 164, peak = prefix + 7, range = peak + 68;
+  Bytes snapshot(307);
+  write_le(snapshot, 4, 1200, 4); // Lifetime frame count in the legacy prefix.
+  write_le(snapshot, prefix, 1, 4);
+  write_le(snapshot, prefix + 4, 6, 2);
+  snapshot[prefix + 6] = 1;
+  write_le(snapshot, peak, 234, 2);
+  write_le(snapshot, peak + 2 * 33, 1234, 2);
+  write_le(snapshot, range + 2 * 33, 456, 2);
+  auto later = snapshot;
+  write_le(later, prefix, 3, 4); // A missing window must surface as a gap.
+  later[prefix + 6] = 0;
+  const auto first_packet = management_packet(0x40, 0, snapshot, 0x1635);
+  const auto reply_packet = management_packet(0x9e, 9, {0, 0x42}, 0x2a3a);
+  const auto last_packet = management_packet(0x40, 0, later, 0x348d);
+
+  Bytes pending(first_packet.begin(), first_packet.begin() + 250);
+  assert(!take_management_frame(pending) && pending.size() == 250);
+  pending.insert(pending.end(), first_packet.begin() + 250, first_packet.end());
+  pending.insert(pending.end(), reply_packet.begin(), reply_packet.end());
+  pending.insert(pending.end(), last_packet.begin(), last_packet.end());
+  ManagementStream batch;
+  auto first = take_management_frame(pending);
+  assert(first && first->cmd == 0x40 && first->seq == 0 && first->payload == snapshot);
+  batch.push(std::move(first->payload), 10);
+  auto reply = take_management_frame(pending);
+  assert((reply && reply->cmd == 0x9e && reply->seq == 9 && reply->payload == Bytes{0, 0x42}));
+  auto last = take_management_frame(pending);
+  assert(last && last->cmd == 0x40 && last->seq == 0 && last->payload == later && pending.empty());
+  batch.push(std::move(last->payload), 11);
+  assert(!batch.gap && batch.received_at == 11);
+
+  assert(decode_snapshot(std::span(snapshot).first(prefix)).get("frames").integer() == 1200);
+  const auto map = curva_reverse_endpoints();
+  CurvaStream stream;
+  const auto decoded = stream.ingest(batch, map);
+  const auto &frames = decoded.get("frames");
+  assert(decoded.get("gap").boolean() && frames.array().size() == 2);
+  assert(frames.at(0).get("seq").integer() == 1 && frames.at(0).get("samples").integer() == 6);
+  assert(frames.at(0).get("valid").boolean() && !frames.at(1).get("valid").boolean());
+  assert(frames.at(1).get("seq").integer() == 3);
+  assert(frames.at(0).get("peak").at(0).integer() == 1234 && frames.at(0).get("peak").at(33).integer() == 234);
+  assert(frames.at(0).get("range16").at(0).integer() == 456 && frames.at(0).get("range16").at(33).integer() == 0);
+
+  ManagementStream followup;
+  followup.push(later, 12); // Duplicate sequence.
+  followup.push(Bytes(prefix), 13); // Legacy snapshot has no extended window.
+  const auto skipped = stream.ingest(followup, map);
+  assert(skipped.get("gap").boolean() && skipped.get("frames").array().empty());
+  ManagementStream restarted;
+  restarted.push(snapshot, 14);
+  const auto reset = stream.ingest(restarted, map);
+  assert(reset.get("generation").integer() == decoded.get("generation").integer() + 1);
+  assert(reset.get("gap").boolean() && reset.get("frames").array().size() == 1);
+
+  ManagementStream overflow;
+  for (size_t i = 0; i <= ManagementStream::capacity; ++i) {
+    write_le(snapshot, prefix, uint32_t(i + 1), 4);
+    overflow.push(snapshot, i);
+  }
+  assert(overflow.gap && overflow.frames.size() == ManagementStream::capacity);
+  assert(le(overflow.frames.front(), prefix, 4) == 2);
+  assert(le(overflow.frames.back(), prefix, 4) == ManagementStream::capacity + 1);
+  assert(overflow.received_at == ManagementStream::capacity);
+}
+
+void test_mai2_button_latch() {
+  GameButtons buttons;
+  buttons.set(0, 0x02, 0x15); // P1 key, select, test and coin.
+  buttons.set(0, 0, 0);
+  buttons.set(1, 0x80, 0x22); // P2 key, select and service.
+  buttons.set(1, 0, 0);
+  buttons.poll();
+  assert(buttons.players[0] == 0x102 && buttons.players[1] == 0x180 && buttons.operators == 7);
+  buttons.poll();
+  assert(buttons.players[0] == 0 && buttons.players[1] == 0 && buttons.operators == 0);
+
+  buttons.set(0, 1, 4);
+  buttons.poll();
+  assert(buttons.players[0] == 1 && buttons.operators == 4);
+  buttons.set(1, 0, 4);
+  buttons.poll(4);
+  assert(buttons.players[0] == 1 && buttons.operators == 0);
+  buttons.set(0, 0, 0);
+  buttons.set(1, 0, 0);
+  buttons.set(1, 0, 4); // The keyboard still holds the shared coin input.
+  buttons.poll(4);
+  assert(buttons.players[0] == 0 && buttons.operators == 0);
+  buttons.set(1, 0, 0);
+  buttons.poll();
+  buttons.set(1, 8, 4);
+  buttons.set(1, 0, 0);
+  buttons.poll();
+  assert(buttons.players[1] == 8 && buttons.operators == 4);
+
+  buttons.set(1, 8, 4);
+  buttons.clear(1); // Disconnect clears both pending edges and current levels.
+  buttons.poll();
+  assert(buttons.players[1] == 0 && buttons.operators == 0);
 }
 
 Bytes fake_uf2(unsigned kind) {
@@ -49,9 +356,185 @@ Bytes fake_uf2(unsigned kind) {
   std::copy(meta.begin() + 16, meta.end(), image.begin() + 512 + 32);
   return image;
 }
+
+struct PrimeScript {
+  struct Command { uint8_t opcode; Bytes payload, reply; };
+  std::deque<Command> commands;
+
+  void expect(uint8_t opcode, Bytes payload, Bytes reply) {
+    commands.push_back({opcode, std::move(payload), std::move(reply)});
+  }
+
+  PrimeControls controls() {
+    return PrimeControls([this](uint8_t opcode, std::span<const uint8_t> payload) {
+      assert(!commands.empty());
+      auto command = std::move(commands.front());
+      commands.pop_front();
+      assert(command.opcode == opcode && std::ranges::equal(command.payload, payload));
+      return command.reply;
+    }, std::chrono::milliseconds(0));
+  }
+
+  void zone_reads(bool mismatch = false) {
+    Bytes thresholds(35, 40), gates(35, 5), gains(35, 20);
+    thresholds[0] = gates[0] = gains[0] = 0x80;
+    if (mismatch) {
+      thresholds[2] = 41;
+      gains[34] = 21;
+    }
+    expect(0x41, {}, std::move(thresholds));
+    expect(0x49, {}, std::move(gates));
+    expect(0x4a, {}, std::move(gains));
+  }
+
+  void zone_filter_read(bool mismatch = false) {
+    Bytes filter(35, 3);
+    filter[0] = 0x80;
+    if (mismatch) filter[18] = 4;
+    expect(0x54, {}, std::move(filter));
+  }
+
+  void acc_lut_reads(bool mismatch = false) {
+    for (uint8_t half = 0; half < 2; ++half) {
+      Bytes lut{0x80, half};
+      for (int i = 0; i < 17; ++i) {
+        lut.push_back(1);
+        lut.push_back(mismatch && half == 1 && i == 16 ? 7 : 8);
+      }
+      expect(0x57, {half}, std::move(lut));
+    }
+  }
+
+  void save_attempt() {
+    expect(0x44, {}, {0x80});
+    expect(0x45, {}, {0x80});
+  }
+
+  void snapshot(bool mismatch = false) {
+    zone_reads(mismatch);
+    expect(0x4d, {0xff}, {0x80, uint8_t(!mismatch)});
+    expect(0x4b, {}, {0x80, 1, uint8_t(mismatch ? 2 : 1), 0, 0});
+    zone_filter_read(mismatch);
+    acc_lut_reads(mismatch);
+  }
+
+  void repair() {
+    expect(0x43, {1, 40}, {0x80, 1, 40});
+    expect(0x53, {17, 3}, {0x80, 17, 3});
+    expect(0x48, {33, 5, 20}, {0x80, 33, 5, 20});
+    expect(0x56, {33, 1, 8}, {0x80, 33, 1, 8, 0, 0});
+    expect(0x4d, {1}, {0x80, 1});
+    expect(0x4b, {1, 1}, {0x80, 1, 1, 0, 0});
+  }
+};
+
+void test_prime_controls() {
+  for (const bool always_mismatch : {false, true}) {
+    PrimeScript prime;
+    prime.expect(0x21, {}, {0x80, 4, 28});
+    prime.snapshot();
+    prime.save_attempt();
+    prime.snapshot(true);
+    prime.repair();
+    prime.save_attempt();
+    prime.snapshot(always_mismatch);
+    if (always_mismatch) {
+      prime.repair();
+      prime.save_attempt();
+      prime.snapshot(true);
+    }
+    prime.zone_reads(always_mismatch);
+
+    auto controls = prime.controls();
+    if (always_mismatch) {
+      assert(rejected([&] { controls.handle("prime-save", {}); }, "已停止擦写 Flash"));
+    } else assert(controls.handle("prime-save", {}).boolean());
+    assert(controls.handle("prime-read", {}).get("dirty").boolean() == always_mismatch);
+    assert(prime.commands.empty());
+  }
+  {
+    PrimeScript prime;
+    prime.expect(0x21, {}, {0x80, 4, 28});
+    prime.snapshot();
+    prime.save_attempt();
+    prime.zone_reads();
+    prime.expect(0x4d, {0xff}, {0x80, 1});
+    prime.expect(0x4b, {}, {0x80, 1, 1, 0, 0});
+    prime.zone_filter_read();
+    prime.expect(0x57, {0}, {0x80});
+
+    auto controls = prime.controls();
+    assert(rejected([&] { controls.handle("prime-save", {}); }, "应答长度不匹配"));
+    assert(prime.commands.empty());
+  }
+  {
+    PrimeScript prime;
+    prime.expect(0x21, {}, {0x80, 4, 28});
+    prime.expect(0x43, {0, 40}, {0x80, 0, 40});
+    prime.zone_reads();
+    prime.expect(0x4d, {0xff}, {0x80, 1});
+    prime.expect(0x4b, {}, {0x80, 1, 1, 0, 0});
+    prime.expect(0x54, {}, {0x82});
+    prime.expect(0x57, {0}, {0x82});
+    prime.save_attempt();
+    prime.zone_reads();
+    prime.expect(0x4d, {0xff}, {0x80, 1});
+    prime.expect(0x4b, {}, {0x80, 1, 1, 0, 0});
+
+    auto controls = prime.controls();
+    const auto result = controls.handle("prime-zone-apply",
+      Object{{"zones", Array{Object{{"index", 0}, {"threshold", 40}}}}, {"save", true}});
+    assert(!result.get("dirty").boolean() && result.get("thresholds").at(0).integer() == 40);
+    assert(prime.commands.empty());
+  }
+  {
+    PrimeScript prime;
+    prime.expect(0x21, {}, {0x80, 4, 1});
+    prime.zone_reads();
+    prime.expect(0x4d, {0xff}, {0x80, 1});
+    prime.save_attempt();
+    prime.expect(0x41, {}, {0x81});
+    prime.zone_reads();
+
+    auto controls = prime.controls();
+    assert(rejected([&] { controls.handle("prime-save", {}); }, "PRIME 拒绝了参数"));
+    assert(controls.handle("prime-read", {}).get("dirty").boolean());
+    assert(prime.commands.empty());
+  }
+  {
+    PrimeScript prime;
+    prime.expect(0x21, {}, {0x80, 4, 28});
+    prime.expect(0x50, {}, {0x80, 0, 0, 0, 0});
+    prime.expect(0x51, {}, {0x80, 3});
+    prime.expect(0x55, {0xff}, {0x80, 0});
+    prime.expect(0x4d, {0xff}, {0x80, 1});
+    Bytes recipe(20);
+    recipe[0] = 0x80;
+    recipe[2] = 19;
+    prime.expect(0x4f, {0}, std::move(recipe));
+    prime.expect(0x4b, {}, {0x80, 1, 1, 0, 0});
+    prime.expect(0x59, {}, {0x82});
+    prime.acc_lut_reads();
+    prime.expect(0x5b, {}, {0x82});
+    prime.zone_filter_read();
+
+    const auto result = prime.controls().handle("prime-advanced-read", {});
+    assert(result.get("baseTune").null());
+    assert(result.get("aDelay").array().size() == 8);
+    for (const auto &delay : result.get("aDelay").array()) assert(delay.null());
+    assert(result.get("accLut").array().size() == 34 && result.get("zoneFilter").at(0).integer() == 3);
+    assert(result.get("filterShift").integer() == 3);
+    assert(prime.commands.empty());
+  }
+}
 }
 
 int main() {
+  test_update_manifest();
+  test_update_zip_paths();
+  test_curva_telemetry();
+  test_curva_stream();
+  test_mai2_button_latch();
   const auto unicode = Json::parse(R"({"a":"测试\u0020\uD83D\uDE00","b":[true,null,1.25]})");
   assert(Json::parse(unicode.dump()).dump() == unicode.dump());
   assert(rejected([] { Json::parse(R"({"x":1,"x":2})"); }));
@@ -166,6 +649,39 @@ int main() {
     assert(!check_prime_internal_version(Object{{"internalVer", ""}}, "1.0"));
     assert(!check_prime_internal_version(Object{{"internalVer", 4.28}}, "1.0"));
     assert(!check_prime_internal_version({}, "1.0"));
+
+    const Json v9 = prime_manifest().get("releases").at(1);
+    assert(v9.get("version").string() == "2.55");
+    assert(v9.get("filename").string() == "PrimeTouch2.55.bin");
+    assert(v9.get("internalVer").string().empty() && !check_prime_internal_version(v9, "4.69"));
+    assert(v9.get("size").integer() == 83428);
+    assert(v9.get("md5").string() == "bcef69603ab6313e8b3ba6265f5cb828");
+    assert(v9.get("sha256").string() == "14d7bb0bd25ca314493dbdb61ff436ca17c71da8a2818c1bd6c0a49a9394054e");
+
+    // Exercise the built-in whitelist with the original image when supplied.
+    if (const auto *fixture = std::getenv("ARCDECK_PRIME_255_TEST_IMAGE")) {
+      const auto image = read_file(fixture, 83428);
+      verify_prime_image(image, v9);
+      assert(prime_release(image).get("version").string() == "2.55");
+      assert(rejected([&] { verify_prime_image(image, release); }));
+    }
+
+    // Keep the same-size selection regression runnable without the original image.
+    const Bytes image(83428, 0x55);
+    const auto info = prime_image_info(image);
+    auto older = release;
+    auto newer = v9;
+    for (const auto *hash : {"md5", "sha256"}) newer[hash] = info.get(hash);
+    for (const auto *hash : {"md5", "sha256"}) {
+      auto decoy = older;
+      decoy[hash] = info.get(hash);
+      const Json incomplete = Object{{"releases", Array{decoy}}};
+      const Json both = Object{{"releases", Array{decoy, newer}}};
+      assert(prime_release(image, incomplete).null());
+      assert(rejected([&] { verify_prime_image(image, info, incomplete); }));
+      assert(prime_release(image, both).get("version").string() == "2.55");
+      verify_prime_image(image, info, both);
+    }
   }
   const Bytes unauthorised{0, 1, 2, 3};
   assert(prime_release(unauthorised).null());
@@ -206,12 +722,33 @@ int main() {
                       "MD5 校验未通过"));
     assert(!confirmation);
   }
+  {
+    const Bytes gate_reply{0x80, 1, 5, 20, 0, 0};
+    const auto data = std::span(gate_reply);
+    assert(!prime_reply_complete(0, {}));
+    assert(prime_reply_complete(0, data.first(1)));
+    assert(prime_reply_complete(0, data.first(5)));
+    assert(prime_reply_complete(0xfe, data.first(1)));
+    assert(!prime_reply_complete(0x48, data.first(3)));
+    assert(prime_reply_complete(0x48, data.first(4)));
+    assert(rejected([&] { prime_reply_complete(0x48, data.first(5)); }, "应答长度不匹配"));
+    assert(prime_reply_complete(0x48, data));
+    assert(prime_reply_complete(0x48, Bytes{0x82}));
+    assert(prime_memory_class(16384) == 1 && prime_memory_class(16385) == 2);
+    assert(prime_memory_class(32768) == 2 && prime_memory_class(32769) == 3);
+    assert(prime_memory_class(65536) == 3 && prime_memory_class(65537) == 4);
+    assert(prime_memory_class(83428) == 4);
+    assert(prime_memory_class(131072) == 4 && prime_memory_class(131073) == 5);
+  }
+  test_prime_controls();
   Bytes delays(16);
   delays[0] = 0x80;
   delays[1] = 0xe8;
   delays[2] = 3;
+  assert(prime_reply_complete(0x5b, delays));
   assert(a_delays(delays)[0].integer() == 1000 && a_delays(delays)[7].null());
   delays.push_back(2);
+  assert(prime_reply_complete(0x5b, delays));
   assert(a_delays(delays)[7].integer() == 512);
 
   Array mapping;
@@ -331,5 +868,7 @@ int main() {
     }));
   }
   std::puts("PASS: native JSON (UTF-8) and configuration, UF2 identity and protected sectors, BOOTSEL cross-flash "
-            "gate and record window, PRIME whitelist, internalVer and 0x5B");
+            "gate and record window, PRIME whitelist, ISP class, 0x48/0x5B and verified save, "
+            "Curva 0x40 stream and cmd30 fault codes, mai2 button edge latch, "
+            "online update signature, rollback, artifact paths and ZIP extraction");
 }

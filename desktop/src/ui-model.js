@@ -281,6 +281,14 @@
     // as the requested value instead of reproducing the old EXE's floor bias.
     return display === 1 ? 16 : Math.ceil(((display - 1) * SCALE) / STEPS);
   }
+  // Curva live delta d (raw - baseline) on the same 1..999 scale as the
+  // threshold, so d >= T_on reads as display(d) >= thresholdDisplay(T_on).
+  // No signal (d <= 0) reads 0; non-numbers read null.
+  function curvaDeltaDisplay(d) {
+    if (!Number.isFinite(d)) return null;
+    if (d <= 0) return 0;
+    return Math.min(998, Math.floor((d * STEPS) / SCALE)) + 1;
+  }
   function intensity(raw, baseline) {
     return Math.max(
       0,
@@ -417,7 +425,115 @@
       d === 0 ? 65535 : thresholdRaw(d),
     );
   }
-  function curvaMatchPreset(rawThresholds34, baseDisplay34) {
+  // ---- Curva per-zone disable + 1..999 display (ASTRA P2-02) ----
+  // 65535 is the firmware's explicit "zone disabled" sentinel; the UI never
+  // shows it (nor any other raw count) and only ever speaks 1..999.
+  const CURVA_ZONE_DISABLED_RAW = 65535;
+  const curvaZoneDisabled = (raw) => raw === CURVA_ZONE_DISABLED_RAW;
+  // Stored per-device base (display 1..999); 0 / invalid → default 122.
+  function curvaNormalizeBase(base34) {
+    return Array.from({ length: CURVA_ZONES }, (_, i) => {
+      const d = Array.isArray(base34) ? base34[i] : undefined;
+      return Number.isInteger(d) && d >= 1 && d <= STEPS
+        ? d
+        : CURVA_DEFAULT_DISPLAY_THRESHOLD;
+    });
+  }
+  // Partial base patch after a calibration: only `zones` that were measured
+  // and are enabled on the device take the new value; disabled and failed
+  // zones keep their previous non-zero base (so "取消禁用" can restore it).
+  function curvaPatchBase(oldBase34, rawThresholds34, zones) {
+    const next = curvaNormalizeBase(oldBase34);
+    if (!Array.isArray(rawThresholds34) || rawThresholds34.length !== CURVA_ZONES)
+      return next;
+    for (const z of Array.isArray(zones) ? zones : []) {
+      if (!Number.isInteger(z) || z < 0 || z >= CURVA_ZONES) continue;
+      const raw = rawThresholds34[z];
+      if (!Number.isInteger(raw) || raw < 1 || raw >= CURVA_ZONE_DISABLED_RAW)
+        continue;
+      next[z] = thresholdDisplay(raw);
+    }
+    return next;
+  }
+  // Raw threshold the disable switch writes: 65535 to disable, else the
+  // zone's stored base sensitivity (default 122) shifted to the global level
+  // currently in effect (base - level × 10, clamped 1..999), so a zone that
+  // sat out a preset change comes back in step with the other zones.
+  function curvaZoneToggleRaw(base34, zone, disabled, level = 0) {
+    if (!Number.isInteger(zone) || zone < 0 || zone >= CURVA_ZONES)
+      throw Error("分区编号无效");
+    if (disabled) return CURVA_ZONE_DISABLED_RAW;
+    const lv = Number.isInteger(level) && level >= -5 && level <= 5 ? level : 0;
+    return thresholdRaw(curvaPresetDisplay(curvaNormalizeBase(base34), lv)[zone]);
+  }
+  // True when a manual edit changed the sensitivity of at least one zone that
+  // is enabled both before and after (disable / enable toggles do not count).
+  function curvaSensitivityEdited(beforeRaw34, afterRaw34) {
+    if (
+      !Array.isArray(beforeRaw34) ||
+      !Array.isArray(afterRaw34) ||
+      beforeRaw34.length !== CURVA_ZONES ||
+      afterRaw34.length !== CURVA_ZONES
+    )
+      return false;
+    return afterRaw34.some((raw, i) => {
+      const old = beforeRaw34[i];
+      if (curvaZoneDisabled(raw) || curvaZoneDisabled(old)) return false;
+      if (!Number.isInteger(raw) || !Number.isInteger(old)) return false;
+      return thresholdDisplay(raw) !== thresholdDisplay(old);
+    });
+  }
+  // After a manual per-zone edit the user's current values become the new
+  // level-0 base: every enabled zone takes its current sensitivity, disabled
+  // zones keep their previous non-zero base. Later -5..+5 presets then shift
+  // the hand-tuned values by ±10 per level instead of overwriting them.
+  function curvaRebaseFromThresholds(oldBase34, rawThresholds34) {
+    return curvaPatchBase(
+      oldBase34,
+      rawThresholds34,
+      Array.from({ length: CURVA_ZONES }, (_, i) => i),
+    );
+  }
+  // Batch threshold writes ("应用到所选 / 应用到全部") never touch a zone that
+  // is disabled on the device: 65535 stays 65535 — only the per-zone switch
+  // re-enables it. Returns the zones to write and the disabled ones skipped.
+  function curvaBatchThresholdTargets(indices, rawThresholds34) {
+    const seen = new Set(),
+      targets = [],
+      skipped = [];
+    for (const z of Array.isArray(indices) ? indices : []) {
+      if (!Number.isInteger(z) || z < 0 || z >= CURVA_ZONES || seen.has(z)) continue;
+      seen.add(z);
+      if (Array.isArray(rawThresholds34) && curvaZoneDisabled(rawThresholds34[z])) skipped.push(z);
+      else targets.push(z);
+    }
+    return { targets, skipped };
+  }
+  // One zone's trigger / release line on the 1..999 scale. The release line
+  // is firmware fixed at 13/20 T and is shown on the same scale.
+  function curvaThresholdView(raw) {
+    if (curvaZoneDisabled(raw))
+      return { disabled: true, display: null, release: null, text: "已禁用" };
+    if (!Number.isInteger(raw) || raw < 1 || raw > CURVA_ZONE_DISABLED_RAW - 1)
+      return { disabled: false, display: null, release: null, text: "—" };
+    const display = thresholdDisplay(raw),
+      release = thresholdDisplay(Math.round((raw * 13) / 20));
+    return { disabled: false, display, release, text: `${display} · 释放 ${release}` };
+  }
+  // Old firmware in ITO 稳星 mode rewrites 65535 to 65534 (always-on noise
+  // floor), so the switch is locked there until the firmware is upgraded.
+  function curvaZoneDisableSupport(capabilities, touchMode) {
+    if (capabilities?.curvaZoneDisable === false && touchMode === 2)
+      return {
+        allowed: false,
+        hint: "当前固件在 ITO 稳星模式下不支持禁用分区，请先升级 Curva 固件",
+      };
+    return { allowed: true, hint: "" };
+  }
+  // `preferredLevel` (the level the user last picked on this device) wins
+  // when it matches: once thresholds clamp at 1 (or 999) several levels map
+  // to identical values, and the fixed search order alone would report 0.
+  function curvaMatchPreset(rawThresholds34, baseDisplay34, preferredLevel = null) {
     if (
       !Array.isArray(rawThresholds34) ||
       rawThresholds34.length !== CURVA_ZONES
@@ -425,6 +541,12 @@
       return null;
     const current = rawThresholds34.map((r) => thresholdDisplay(r));
     const order = [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5];
+    if (
+      Number.isInteger(preferredLevel) &&
+      preferredLevel >= -5 &&
+      preferredLevel <= 5
+    )
+      order.unshift(preferredLevel);
     for (const level of order) {
       const expected = curvaPresetDisplay(baseDisplay34, level);
       if (expected.every((v, i) => v === current[i])) return level;
@@ -629,7 +751,1232 @@
       sleepMinutes: r.sleepMinutes,
     };
   }
+  // ---- Curva ITO 稳星 (docs/CURVA_ITO_ULTIMATE_SPEC.md v2.0 §2.1 / §3) ----
+  // Pure host-side diagnostics: nothing here feeds back into realtime touch
+  // decisions in firmware. All thresholds `T` are raw delta counts (`T_on`),
+  // released by firmware at `20 * d < 13 * T` (0.65 T, not user adjustable).
+  const CURVA_TOUCH_MODES = Object.freeze([
+    Object.freeze({
+      id: 0,
+      key: "classic",
+      name: "经典 Curva (v1.6.1)",
+      mode: 0,
+      label: "经典 v1.6.1",
+      recommended: false,
+    }),
+    Object.freeze({
+      id: 1,
+      key: "classic-plus",
+      name: "经典增强 (v1.7+1.8)",
+      mode: 1,
+      label: "经典增强 v1.7+1.8",
+      recommended: false,
+    }),
+    Object.freeze({
+      id: 2,
+      key: "ito-steady",
+      name: "ITO 稳星（推荐）",
+      mode: 2,
+      label: "ITO 稳星（推荐）",
+      recommended: true,
+    }),
+  ]);
+  const CURVA_TOUCH_MODE_DEFAULT = 2,
+    CURVA_ITO_SAT_HIGH = 58000, // idle raw above this = trace saturated
+    CURVA_ITO_CAL_FRAMES = 16, // firmware confirmed-empty calibration window
+    CURVA_ITO_T_MIN = 64,
+    CURVA_ITO_T_MAX = 65534,
+    CURVA_ITO_RELEASE_NUM = 13, // release line = 13/20 T
+    CURVA_ITO_RELEASE_DEN = 20,
+    CURVA_ITO_RATIO_AD = 0.45, // A/D outer ring: T_on = 45% of light-press p50
+    CURVA_ITO_RATIO_BCE = 0.35, // B/C/E: 35%
+    CURVA_ITO_P05_HEADROOM = 0.85, // T_on <= 85% of weakest (p05) light press
+    CURVA_ITO_XTALK_REPORT_PCT = 30, // arrows drawn from this rise upward
+    CURVA_ITO_XTALK_WARN_PCT = 50,
+    CURVA_ITO_XTALK_RED_PCT = 70, // strictly above = 理线红线
+    CURVA_ITO_L1_MAX_STEP = 0.25, // L1 moves T by at most ±25% per run
+    CURVA_ITO_L1_MIN_TAPS = 3,
+    CURVA_ITO_L1_MIN_MARGIN = 1.25, // weakest taps should reach 1.25 T
+    CURVA_ITO_SNR_RED = 4, // T_on / sigma
+    CURVA_ITO_SNR_WARN = 8,
+    CURVA_ITO_FLOAT_MIN_ZONES = 12, // this many noisy zones at once = mains hum
+    CURVA_ITO_GAP8_WARN = 10;
+  const CURVA_HEALTH_VERDICTS = Object.freeze({
+    saturation: Object.freeze({
+      label: "走线饱和",
+      verdict: "走线寄生电容逼近饱和",
+      hint: "空载读数顶满或为 0：检查该区走线是否过长、短路或断线",
+    }),
+    contact: Object.freeze({
+      label: "导电布接触/虚焊",
+      verdict: "检查导电布接触或焊点",
+      hint: "该区信号不稳：压实导电布，检查 PSoC 焊点与排线后重测",
+    }),
+    float: Object.freeze({
+      label: "浮地50Hz/换手套",
+      verdict: "疑似两脚浮地或手套偏厚",
+      hint: "多区同时抖动：电源改用带地插头，或换防静电手套后重测",
+    }),
+    crosstalk: Object.freeze({
+      label: "跨线串扰需理线",
+      verdict: "跨线串扰超限请理线",
+      hint: "按压别的区时该区被明显抬升：分开平行走线或加地线隔离",
+    }),
+    // Firmware fault codes (cmd30 17-byte extension, ASTRA P2-03).
+    link: Object.freeze({
+      label: "通信超时/掉线",
+      verdict: "PSoC 通信超时或掉线",
+      hint: "该区数据中断：检查 PSoC 排线、焊点与供电，重新上电后重测",
+    }),
+    badchannel: Object.freeze({
+      label: "坏通道",
+      verdict: "该区读数异常（为 0 或顶满）",
+      hint: "检查该区走线是否断线/短路及 PSoC 焊点；修复前可先禁用该分区",
+    }),
+    drift: Object.freeze({
+      label: "基线漂移",
+      verdict: "基线漂移超限",
+      hint: "双手离开面板后做一次零漂复位；反复出现请检查接地与导电布",
+    }),
+    disabled: Object.freeze({
+      label: "已禁用",
+      verdict: "该区已禁用",
+      hint: "已在灵敏度设置中禁用，不参与触发与告警",
+    }),
+    healthy: Object.freeze({ label: "健康", verdict: "健康", hint: "" }),
+  });
+  const CURVA_LEVEL_RANK = { green: 0, yellow: 1, red: 2 };
+  // Tie-break among same-level issues: the most physical cause first.
+  const CURVA_KIND_RANK = {
+    link: 0,
+    badchannel: 1,
+    saturation: 2,
+    contact: 3,
+    float: 4,
+    drift: 5,
+    crosstalk: 6,
+  };
+  // cmd30 fault codes: 0 OK, 1 timeout / PSoC lost, 2 bad channel,
+  // 3 16-frame range over limit, 4 drift over limit (old firmware: null).
+  const CURVA_FAULT_CODES = Object.freeze({
+    OK: 0,
+    TIMEOUT: 1,
+    BAD_CHANNEL: 2,
+    RANGE: 3,
+    DRIFT: 4,
+  });
+  function curvaFaultCodes(status) {
+    const c = status?.faultCodes;
+    if (!Array.isArray(c) || c.length !== CURVA_ZONES) return null;
+    return c.map((v) => (Number.isInteger(v) && v >= 0 && v <= 4 ? v : 0));
+  }
+  // Zones the firmware currently flags (non-zero code; legacy faultZones),
+  // never a disabled zone.
+  function curvaFaultZoneSet(status, thresholds = null) {
+    const codes = curvaFaultCodes(status),
+      off = (i) => Array.isArray(thresholds) && curvaZoneDisabled(thresholds[i]),
+      out = new Set();
+    if (codes) codes.forEach((c, i) => c && !off(i) && out.add(i));
+    else
+      for (const z of Array.isArray(status?.faultZones) ? status.faultZones : [])
+        if (Number.isInteger(z) && z >= 0 && z < CURVA_ZONES && !off(z)) out.add(z);
+    return out;
+  }
+  // Logical zone label: A1..A8, B1..B8, C1..C2, D1..D8, E1..E8.
+  function curvaZoneName(zone) {
+    if (!Number.isInteger(zone) || zone < 0 || zone >= CURVA_ZONES) return "?";
+    if (zone < 8) return "A" + (zone + 1);
+    if (zone < 16) return "B" + (zone - 7);
+    if (zone < 18) return "C" + (zone - 15);
+    if (zone < 26) return "D" + (zone - 17);
+    return "E" + (zone - 25);
+  }
+  const curvaItoRatio = (zone) =>
+    zone < 8 || (zone >= 18 && zone < 26) ? CURVA_ITO_RATIO_AD : CURVA_ITO_RATIO_BCE;
+  const round2 = (v) => Math.round(v * 100) / 100;
+  const validT = (t) =>
+    Number.isInteger(t) && t >= 1 && t <= CURVA_ITO_T_MAX ? t : null;
+  function medianOf(values) {
+    const s = [...values].sort((a, b) => a - b),
+      m = s.length >> 1;
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+  }
+  // 34-zone idle health check over >= 16 mapped raw frames (frames x 34).
+  // sigma is the MAD estimate (1.4826 * median |x - median|) so a single
+  // spike does not inflate it; p99 is the 99th percentile of |x - median|.
+  // range16 is the worst peak-to-peak over any 16 consecutive frames, i.e.
+  // exactly what firmware checks against T/2 before committing a baseline.
+  // `options.fwRange16` (34 ints, from the firmware 300 Hz stream via
+  // curvaStreamRange16) replaces the host-side 16-snapshot range, which
+  // only samples the panel at the ~25 Hz snapshot rate.
+  function evaluateCurvaIdle(idleFrames, thresholds = null, options = {}) {
+    if (
+      !Array.isArray(idleFrames) ||
+      idleFrames.length < CURVA_ITO_CAL_FRAMES ||
+      idleFrames.some(
+        (f) =>
+          !Array.isArray(f) ||
+          f.length !== CURVA_ZONES ||
+          f.some((v) => !Number.isFinite(v)),
+      )
+    )
+      throw Error("Curva 空载体检数据无效（至少 16 帧 × 34 区）");
+    if (
+      thresholds !== null &&
+      (!Array.isArray(thresholds) || thresholds.length !== CURVA_ZONES)
+    )
+      throw Error("Curva 阈值数组应为 34 区");
+    const fwRange16 =
+      Array.isArray(options?.fwRange16) &&
+      options.fwRange16.length === CURVA_ZONES &&
+      options.fwRange16.every((v) => Number.isInteger(v) && v >= 0)
+        ? options.fwRange16
+        : null;
+    const n = idleFrames.length,
+      out = {
+        frames: n,
+        // "firmware-300hz": true 16-raw-frame range from the firmware stream;
+        // "snapshot": host estimate from ~25 Hz snapshots (reference only).
+        range16Source: fwRange16 ? "firmware-300hz" : "snapshot",
+        thresholds: Array(CURVA_ZONES),
+        mean: Array(CURVA_ZONES),
+        median: Array(CURVA_ZONES),
+        sigma: Array(CURVA_ZONES),
+        p99: Array(CURVA_ZONES),
+        min: Array(CURVA_ZONES),
+        max: Array(CURVA_ZONES),
+        range16: Array(CURVA_ZONES),
+        rangeRatio: Array(CURVA_ZONES),
+        saturation: Array(CURVA_ZONES),
+        saturated: Array(CURVA_ZONES),
+        zones: Array(CURVA_ZONES),
+      };
+    for (let i = 0; i < CURVA_ZONES; i++) {
+      const col = idleFrames.map((f) => f[i]),
+        med = medianOf(col),
+        dev = col.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
+      let lo = Infinity,
+        hi = -Infinity,
+        sum = 0,
+        range16 = 0;
+      for (const v of col) {
+        sum += v;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      for (let k = 0; k + CURVA_ITO_CAL_FRAMES <= n; k++) {
+        const win = col.slice(k, k + CURVA_ITO_CAL_FRAMES);
+        range16 = Math.max(range16, Math.max(...win) - Math.min(...win));
+      }
+      if (fwRange16) range16 = fwRange16[i];
+      const T = thresholds ? validT(thresholds[i]) : null,
+        saturation = hi > CURVA_ITO_SAT_HIGH ? "high" : lo === 0 ? "zero" : null;
+      out.thresholds[i] = T;
+      out.mean[i] = round2(sum / n);
+      out.median[i] = med;
+      out.sigma[i] = round2(1.4826 * medianOf(dev));
+      out.p99[i] = curvaPct(dev, 0.99);
+      out.min[i] = lo;
+      out.max[i] = hi;
+      out.range16[i] = range16;
+      out.rangeRatio[i] = T ? Math.round((range16 * 2000) / T) / 1000 : null;
+      out.saturation[i] = saturation;
+      out.saturated[i] = saturation !== null;
+      // Per-zone view (spec §2.1 wording): range = 16-frame peak-to-peak,
+      // rangeRatio = range / max(1, T/2) (null without a threshold),
+      // saturated = mean > 58000, zeroed = mean <= 0.
+      const mean = out.mean[i];
+      out.zones[i] = {
+        index: i,
+        name: curvaZoneName(i),
+        mean,
+        sigma: out.sigma[i],
+        p99: out.p99[i],
+        range: range16,
+        rangeRatio: T ? round2(range16 / Math.max(1, T / 2)) : null,
+        saturated: mean > CURVA_ITO_SAT_HIGH,
+        zeroed: mean <= 0,
+      };
+    }
+    return out;
+  }
+  function assertCurvaIdleStats(s) {
+    if (
+      !s ||
+      ["sigma", "p99", "range16", "saturated"].some(
+        (k) => !Array.isArray(s[k]) || s[k].length !== CURVA_ZONES,
+      )
+    )
+      throw Error("Curva 空载体检结果无效");
+  }
+  // Smallest safe T for one zone: the 0.65 T release line must sit at least
+  // 2 x noise_p99 above baseline, and the 16-frame idle range must fit in
+  // T/2 so a confirmed-empty recalibration can pass.
+  function curvaItoNoiseFloor(idleStats, i) {
+    return Math.min(
+      CURVA_ITO_T_MAX,
+      Math.max(
+        CURVA_ITO_T_MIN,
+        Math.ceil((idleStats.p99[i] * 2 * CURVA_ITO_RELEASE_DEN) / CURVA_ITO_RELEASE_NUM),
+        idleStats.range16[i] * 2,
+      ),
+    );
+  }
+  // Accepts raw light-press deltas (>= 5 samples) or precomputed {p50, p05}.
+  function curvaPressPercentiles(entry, minSamples) {
+    if (Array.isArray(entry)) {
+      const vals = entry.filter((v) => Number.isFinite(v) && v > 0);
+      if (vals.length < minSamples) return null;
+      const s = vals.sort((a, b) => a - b);
+      return { p50: medianOf(s), p05: curvaPct(s, 0.05), samples: s.length };
+    }
+    if (
+      entry &&
+      Number.isFinite(entry.p50) &&
+      Number.isFinite(entry.p05) &&
+      entry.p50 > 0 &&
+      entry.p05 > 0
+    )
+      return {
+        p50: entry.p50,
+        p05: Math.min(entry.p05, entry.p50),
+        samples: Number.isInteger(entry.samples) ? entry.samples : null,
+      };
+    return null;
+  }
+  function curvaCrosstalkArrows(crosstalkPeaks, selfPeak, thresholds) {
+    if (crosstalkPeaks == null) return [];
+    if (!Array.isArray(crosstalkPeaks) || crosstalkPeaks.length !== CURVA_ZONES)
+      throw Error("Curva 串扰矩阵应为 34 × 34");
+    const arrows = [];
+    for (let src = 0; src < CURVA_ZONES; src++) {
+      const row = crosstalkPeaks[src];
+      if (row == null) continue;
+      if (!Array.isArray(row) || row.length !== CURVA_ZONES)
+        throw Error("Curva 串扰矩阵应为 34 × 34");
+      const ref =
+        Number.isFinite(row[src]) && row[src] > 0 ? row[src] : selfPeak[src];
+      if (!(ref > 0)) continue;
+      for (let dst = 0; dst < CURVA_ZONES; dst++) {
+        if (dst === src || !Number.isFinite(row[dst]) || row[dst] <= 0) continue;
+        const ratioPct = Math.round((row[dst] * 100) / ref);
+        if (ratioPct < CURVA_ITO_XTALK_REPORT_PCT) continue;
+        const srcName = curvaZoneName(src),
+          dstName = curvaZoneName(dst);
+        arrows.push({
+          src,
+          dst,
+          srcName,
+          dstName,
+          peak: row[dst],
+          ratioPct,
+          severity:
+            ratioPct > CURVA_ITO_XTALK_RED_PCT
+              ? "danger"
+              : ratioPct >= CURVA_ITO_XTALK_WARN_PCT
+                ? "warn"
+                : "ok",
+          redline: ratioPct > CURVA_ITO_XTALK_RED_PCT,
+          wouldTrigger: thresholds[dst] != null && row[dst] > thresholds[dst],
+          label: `${srcName} → ${dstName} 抬升 ${ratioPct}%`,
+        });
+      }
+    }
+    return arrows.sort(
+      (a, b) => b.ratioPct - a.ratioPct || a.src - b.src || a.dst - b.dst,
+    );
+  }
+  // L2 full calibration (shipping / first time): per-zone T_on from idle
+  // noise and a gloved light press, plus diagnostic-only crosstalk arrows.
+  // `pressStatsByZone[i]`: raw light-press deltas or {p50, p05}; null = skipped.
+  // `crosstalkPeaks[src][dst]`: peak d on dst while src is pressed (diagonal
+  // = src's own peak; falls back to its press p50).
+  function computeCurvaL2Plan(idleStats, pressStatsByZone, crosstalkPeaks = null) {
+    assertCurvaIdleStats(idleStats);
+    if (!Array.isArray(pressStatsByZone) || pressStatsByZone.length !== CURVA_ZONES)
+      throw Error("Curva 单点标定数据应为 34 区");
+    const zones = [],
+      thresholds = Array(CURVA_ZONES).fill(null),
+      selfPeak = Array(CURVA_ZONES).fill(0);
+    for (let i = 0; i < CURVA_ZONES; i++) {
+      const ratio = curvaItoRatio(i),
+        noiseP99 = idleStats.p99[i],
+        sigma = idleStats.sigma[i],
+        minT = curvaItoNoiseFloor(idleStats, i),
+        press = curvaPressPercentiles(pressStatsByZone[i], CURVA_CAL_MIN_PRESS_SAMPLES);
+      const z = {
+        zone: i,
+        name: curvaZoneName(i),
+        ratio,
+        noiseP99,
+        sigma,
+        p50: press ? press.p50 : null,
+        p05: press ? press.p05 : null,
+        minT,
+        maxT: null,
+        T: null,
+        threshold: null,
+        releaseLine: null,
+        snr: null,
+        marginP05: null,
+        ok: false,
+        reason: null,
+      };
+      zones.push(z);
+      if (idleStats.saturated[i]) {
+        z.reason = "saturated";
+        continue;
+      }
+      if (!press) {
+        z.reason = "no-press";
+        continue;
+      }
+      selfPeak[i] = press.p50;
+      const maxT = Math.min(
+          CURVA_ITO_T_MAX,
+          Math.floor(press.p05 * CURVA_ITO_P05_HEADROOM),
+        ),
+        target = Math.round(press.p50 * ratio);
+      z.maxT = maxT;
+      // Noise safety beats sensitivity: a zone that cannot fit both keeps
+      // the noise floor and is reported instead of silently self-triggering.
+      if (minT > maxT) {
+        z.T = minT;
+        z.reason = "low-snr";
+      } else {
+        z.T = Math.max(minT, Math.min(maxT, target));
+        z.ok = true;
+      }
+      z.releaseLine = round2((z.T * CURVA_ITO_RELEASE_NUM) / CURVA_ITO_RELEASE_DEN);
+      z.snr = Math.round((press.p50 / Math.max(sigma, 1)) * 10) / 10;
+      z.marginP05 = round2(press.p05 / z.T);
+      z.threshold = z.T;
+      thresholds[i] = z.T;
+    }
+    const arrows = curvaCrosstalkArrows(crosstalkPeaks, selfPeak, thresholds);
+    return {
+      thresholds,
+      zones,
+      arrows,
+      redlineCount: arrows.filter((a) => a.redline).length,
+      okCount: zones.filter((z) => z.ok).length,
+    };
+  }
+  // L1 90 s daily quick check: after a zero-drift reset the player taps /
+  // slides each zone with their usual glove; refresh T_on gently (±25% per
+  // run, never under the noise floor) and report the d/T margin of the
+  // weakest taps. `tapPeaksByZone[i]`: peak d per tap; null/[] = not tapped.
+  function computeCurvaL1FastPlan(idleStats, tapPeaksByZone, currentThresholds) {
+    assertCurvaIdleStats(idleStats);
+    if (!Array.isArray(tapPeaksByZone) || tapPeaksByZone.length !== CURVA_ZONES)
+      throw Error("Curva 快校拍打数据应为 34 区");
+    if (
+      !Array.isArray(currentThresholds) ||
+      currentThresholds.length !== CURVA_ZONES ||
+      currentThresholds.some((t) => !Number.isInteger(t) || t < 1 || t > 65535)
+    )
+      throw Error("Curva 当前灵敏度数据无效（应为 34 区），请重新读取设备参数");
+    const thresholds = [...currentThresholds],
+      zones = [];
+    for (let i = 0; i < CURVA_ZONES; i++) {
+      const T0 = currentThresholds[i],
+        minT = curvaItoNoiseFloor(idleStats, i),
+        taps = curvaPressPercentiles(tapPeaksByZone[i], CURVA_ITO_L1_MIN_TAPS),
+        z = {
+          zone: i,
+          name: curvaZoneName(i),
+          T0,
+          T: T0,
+          minT,
+          taps: taps ? taps.samples : 0,
+          p50: taps ? taps.p50 : null,
+          p05: taps ? taps.p05 : null,
+          marginBefore: null,
+          marginAfter: null,
+          marginRatio: null, // typical tap d (p50) / new T
+          releaseLine: null,
+          weak: false,
+          status: "kept",
+        };
+      zones.push(z);
+      if (T0 === 65535) {
+        z.status = "disabled";
+        continue;
+      }
+      if (idleStats.saturated[i]) {
+        z.status = "saturated";
+        continue;
+      }
+      if (!taps) {
+        // Untested zone still gets lifted out of a noise floor that rose.
+        z.T = Math.max(T0, minT);
+        z.status = z.T > T0 ? "raised-noise" : "untested";
+      } else {
+        const maxT = Math.floor(taps.p05 * CURVA_ITO_P05_HEADROOM),
+          lowSnr = minT > maxT,
+          cand = lowSnr
+            ? minT
+            : Math.max(minT, Math.min(maxT, Math.round(taps.p50 * curvaItoRatio(i)))),
+          lo = Math.floor(T0 * (1 - CURVA_ITO_L1_MAX_STEP)),
+          hi = Math.ceil(T0 * (1 + CURVA_ITO_L1_MAX_STEP));
+        z.T = Math.min(
+          CURVA_ITO_T_MAX,
+          Math.max(minT, Math.min(hi, Math.max(lo, cand))),
+        );
+        z.marginBefore = round2(taps.p05 / T0);
+        z.marginAfter = round2(taps.p05 / z.T);
+        z.marginRatio = round2(taps.p50 / z.T);
+        z.weak = z.marginAfter < CURVA_ITO_L1_MIN_MARGIN;
+        z.status = lowSnr
+          ? "low-snr"
+          : z.T > T0
+            ? "raised"
+            : z.T < T0
+              ? "lowered"
+              : "kept";
+      }
+      z.releaseLine = round2((z.T * CURVA_ITO_RELEASE_NUM) / CURVA_ITO_RELEASE_DEN);
+      thresholds[i] = z.T;
+    }
+    return {
+      thresholds,
+      marginRatio: zones.map((z) => z.marginRatio),
+      zones,
+      changedCount: zones.filter((z) => z.T !== z.T0).length,
+      weakZones: zones.filter((z) => z.weak).map((z) => z.zone),
+    };
+  }
+  function curvaIssue(kind, level, detail) {
+    return { kind, level, label: CURVA_HEALTH_VERDICTS[kind].label, detail };
+  }
+  function curvaWorstIssue(issues) {
+    return issues.reduce(
+      (best, it) =>
+        !best ||
+        CURVA_LEVEL_RANK[it.level] > CURVA_LEVEL_RANK[best.level] ||
+        (it.level === best.level && CURVA_KIND_RANK[it.kind] < CURVA_KIND_RANK[best.kind])
+          ? it
+          : best,
+      null,
+    );
+  }
+  // 34-zone red/yellow/green health card in plain words. Every input is
+  // optional so a remote user can export whatever they managed to capture.
+  // A noisy zone is "导电布接触/虚焊" when local, but "浮地50Hz/换手套"
+  // when >= 12 zones are noisy at once (mains hum is common to the panel).
+  // P2-03: `threshold === 65535` (options.thresholds or status.thresholds) is
+  // a disabled zone and never warns. `status.faultCodes` (34 × 0..4) splits
+  // firmware faults into timeout / bad channel / range / drift; only range
+  // (code 3) feeds the floating-ground verdict, and any timeout (code 1) or
+  // >100 ms frame gap suppresses it (a lost link is not mains hum). Without
+  // faultCodes the legacy `faultZones` list is read as code 3.
+  function buildCurvaHealthCard(
+    status,
+    idleStats = null,
+    crosstalkArrows = [],
+    options = {},
+  ) {
+    if (idleStats) assertCurvaIdleStats(idleStats);
+    const st = status && typeof status === "object" ? status : null,
+      arr = (a) => (Array.isArray(a) && a.length === CURVA_ZONES ? a : null),
+      base = arr(st?.base),
+      d = arr(st?.d),
+      thresholds = arr(options?.thresholds) ?? arr(st?.thresholds),
+      codes = curvaFaultCodes(st),
+      legacyFaults = new Set(
+        (Array.isArray(st?.faultZones) ? st.faultZones : []).filter(
+          (z) => Number.isInteger(z) && z >= 0 && z < CURVA_ZONES,
+        ),
+      ),
+      arrows = Array.isArray(crosstalkArrows) ? crosstalkArrows : [];
+    const rows = [];
+    for (let i = 0; i < CURVA_ZONES; i++) {
+      const disabled = !!thresholds && curvaZoneDisabled(thresholds[i]),
+        code = disabled
+          ? CURVA_FAULT_CODES.OK
+          : codes
+            ? codes[i]
+            : legacyFaults.has(i)
+              ? CURVA_FAULT_CODES.RANGE
+              : CURVA_FAULT_CODES.OK;
+      const T = idleStats?.thresholds?.[i] ?? null,
+        sigma = idleStats ? idleStats.sigma[i] : null,
+        rangeRatio = idleStats?.rangeRatio?.[i] ?? null,
+        snr =
+          T && sigma !== null
+            ? Math.round((T / Math.max(sigma, 1)) * 10) / 10
+            : null,
+        saturation =
+          idleStats?.saturation?.[i] ??
+          (idleStats?.saturated[i]
+            ? "high"
+            : base && base[i] > CURVA_ITO_SAT_HIGH
+              ? "high"
+              : base && base[i] === 0
+                ? "zero"
+                : null),
+        xt = arrows
+          .filter((a) => a && a.dst === i && Number.isFinite(a.ratioPct))
+          .reduce((m, a) => (!m || a.ratioPct > m.ratioPct ? a : m), null);
+      const noise = [];
+      if (code === CURVA_FAULT_CODES.RANGE)
+        noise.push(["red", "零漂校准 16 帧极差超限"]);
+      if (rangeRatio !== null && rangeRatio > 1)
+        noise.push(["red", `16 帧极差为 T/2 的 ${Math.round(rangeRatio * 100)}%`]);
+      else if (rangeRatio !== null && rangeRatio > 0.5)
+        noise.push(["yellow", `16 帧极差为 T/2 的 ${Math.round(rangeRatio * 100)}%`]);
+      if (snr !== null && snr < CURVA_ITO_SNR_RED)
+        noise.push(["red", `阈值信噪比仅 ${snr}`]);
+      else if (snr !== null && snr < CURVA_ITO_SNR_WARN)
+        noise.push(["yellow", `阈值信噪比偏低 ${snr}`]);
+      rows.push({
+        zone: i,
+        name: curvaZoneName(i),
+        T,
+        sigma,
+        snr,
+        rangeRatio,
+        saturation: disabled ? null : saturation,
+        disabled,
+        faultCode: codes || legacyFaults.size ? code : null,
+        fault: code !== CURVA_FAULT_CODES.OK,
+        d: d ? d[i] : null,
+        dRatio: d && T ? round2(d[i] / T) : null,
+        crosstalkPct: xt ? xt.ratioPct : null,
+        crosstalkFrom: xt ? xt.src : null,
+        noise: disabled ? [] : noise,
+        xt: disabled ? null : xt,
+      });
+    }
+    const gap8ms = Number.isInteger(st?.gap8ms) ? st.gap8ms : 0,
+      gap100ms = Number.isInteger(st?.gap100ms) ? st.gap100ms : 0,
+      linkZones = rows.filter((r) => r.faultCode === CURVA_FAULT_CODES.TIMEOUT).length,
+      linkLost = linkZones > 0 || gap100ms > 0;
+    // With firmware faultCodes the panel-wide hum verdict counts strictly
+    // the zones whose 16-frame range is over limit (code 3): a code-0 zone
+    // with only a host-side SNR / range warning never makes it "floating".
+    // Without faultCodes (old firmware) the host idle noise is all we have.
+    const noisyZones = rows.filter((r) =>
+        r.disabled || r.saturation
+          ? false
+          : codes
+            ? r.faultCode === CURVA_FAULT_CODES.RANGE
+            : r.faultCode !== CURVA_FAULT_CODES.TIMEOUT &&
+              r.faultCode !== CURVA_FAULT_CODES.BAD_CHANNEL &&
+              r.noise.length > 0,
+      ).length,
+      floatingGround = !linkLost && noisyZones >= CURVA_ITO_FLOAT_MIN_ZONES;
+    const zones = rows.map((r) => {
+      const issues = [];
+      if (r.faultCode === CURVA_FAULT_CODES.TIMEOUT)
+        issues.push(curvaIssue("link", "red", "固件报告该区通信超时 / PSoC 掉线"));
+      if (r.faultCode === CURVA_FAULT_CODES.BAD_CHANNEL)
+        issues.push(curvaIssue("badchannel", "red", "固件报告该区读数为 0 或顶满（坏通道）"));
+      if (r.faultCode === CURVA_FAULT_CODES.DRIFT)
+        issues.push(curvaIssue("drift", "yellow", "固件报告该区基线漂移超限"));
+      if (r.saturation)
+        issues.push(
+          curvaIssue(
+            "saturation",
+            "red",
+            r.saturation === "zero" ? "空载读数为 0" : "空载读数逼近满量程",
+          ),
+        );
+      else
+        for (const [level, detail] of r.noise)
+          issues.push(curvaIssue(floatingGround ? "float" : "contact", level, detail));
+      if (r.xt && r.xt.ratioPct > CURVA_ITO_XTALK_RED_PCT)
+        issues.push(curvaIssue("crosstalk", "red", r.xt.label));
+      else if (r.xt && r.xt.ratioPct >= CURVA_ITO_XTALK_WARN_PCT)
+        issues.push(curvaIssue("crosstalk", "yellow", r.xt.label));
+      const worst = curvaWorstIssue(issues),
+        kind = r.disabled ? "disabled" : worst ? worst.kind : "healthy";
+      const { noise, xt, ...row } = r;
+      const level = r.disabled ? "disabled" : worst ? worst.level : "green";
+      return {
+        index: row.zone,
+        ...row,
+        level,
+        grade: level,
+        faulted: row.fault,
+        saturated: row.saturation !== null,
+        kind,
+        label: CURVA_HEALTH_VERDICTS[kind].label,
+        verdict: CURVA_HEALTH_VERDICTS[kind].verdict,
+        hint: CURVA_HEALTH_VERDICTS[kind].hint,
+        issues,
+      };
+    });
+    const notes = [];
+    if (st && st.haveBase === false)
+      notes.push(curvaIssue("contact", "red", "固件无可信空载基线，请双手离开面板后零漂复位"));
+    if (linkZones > 0)
+      notes.push(
+        curvaIssue("link", "red", `${linkZones} 区通信超时 / PSoC 掉线：检查 PSoC 排线/焊点与供电（期间不判定浮地）`),
+      );
+    if (gap100ms > 0)
+      notes.push(
+        curvaIssue("contact", "red", `PSoC 断流 >100ms 共 ${gap100ms} 次：检查 PSoC 排线/焊点与供电`),
+      );
+    if (gap8ms >= CURVA_ITO_GAP8_WARN)
+      notes.push(
+        curvaIssue("contact", "yellow", `帧间隔 >8ms 共 ${gap8ms} 次：检查 PSoC 排线是否松动`),
+      );
+    if (floatingGround)
+      notes.push(
+        curvaIssue(
+          "float",
+          zones.some((z) => z.kind === "float" && z.level === "red") ? "red" : "yellow",
+          `${noisyZones} 区同时噪声偏高，疑似两脚浮地 50Hz 或手套带静电`,
+        ),
+      );
+    const globalWorst = curvaWorstIssue(notes);
+    const summary = { red: 0, yellow: 0, green: 0, disabled: 0 };
+    for (const z of zones) summary[z.level]++;
+    const level =
+      summary.red || globalWorst?.level === "red"
+        ? "red"
+        : summary.yellow || globalWorst?.level === "yellow"
+          ? "yellow"
+          : "green";
+    return {
+      level,
+      mode: Number.isInteger(st?.mode) ? st.mode : null,
+      zones,
+      summary,
+      global: {
+        level: globalWorst ? globalWorst.level : "green",
+        kind: globalWorst ? globalWorst.kind : "healthy",
+        haveBase: st ? st.haveBase === true : null,
+        gap8ms,
+        gap100ms,
+        floatingGround,
+        noisyZones,
+        linkZones,
+        // "codes": firmware cmd30 fault codes; "legacy": faultZones only.
+        faultSource: codes ? "codes" : "legacy",
+        disabledZones: zones.filter((z) => z.disabled).map((z) => z.index),
+        notes,
+      },
+      arrows: arrows.filter((a) => a && a.ratioPct >= CURVA_ITO_XTALK_REPORT_PCT),
+    };
+  }
+  // One-click after-sales export. Pure: pass `options.generatedAt` for a
+  // reproducible document; non-finite numbers become null.
+  function exportCurvaDiagnosticsJson(report = {}, options = {}) {
+    const r = report && typeof report === "object" ? report : {},
+      st = r.status && typeof r.status === "object" ? r.status : null,
+      modeInfo =
+        st && Number.isInteger(st.mode) ? CURVA_TOUCH_MODES[st.mode] ?? null : null;
+    const doc = {
+      schema: "arcdeck.curva-ito.diagnostics",
+      version: 1,
+      generatedAt: options.generatedAt ?? new Date().toISOString(),
+      device: r.device ?? null,
+      mode: modeInfo
+        ? {
+            id: modeInfo.id,
+            key: modeInfo.key,
+            name: modeInfo.name,
+            mode: modeInfo.mode,
+            label: modeInfo.label,
+          }
+        : null,
+      status: st,
+      idle: r.idleStats ?? null,
+      l2: r.l2Plan ?? null,
+      l1: r.l1Plan ?? null,
+      health: r.healthCard ?? null,
+    };
+    return JSON.stringify(
+      doc,
+      (_, v) => (typeof v === "number" && !Number.isFinite(v) ? null : v),
+      2,
+    );
+  }
+  // ---- Firmware 20 ms / 300 Hz stream (snapshot.curvaStream, ASTRA P1-03) ----
+  // `state` is { generation, lastSeq } from the previous call (null at start).
+  // Returns only frames not seen before (deduplicated by seq), and `reset`
+  // when the stream broke since last time — a host queue overflow (`gap`),
+  // a reconnect (`generation` changed) or the stream disappearing — so any
+  // capture window spanning the break must be resampled. `available` is
+  // false on old firmware / mock without the extension (curvaStream null).
+  function curvaStreamIngest(state, stream) {
+    const usable =
+      stream &&
+      typeof stream === "object" &&
+      Number.isInteger(stream.generation) &&
+      Array.isArray(stream.frames);
+    if (!usable) return { state: null, frames: [], reset: !!state, available: false };
+    const sameGen = !!state && state.generation === stream.generation;
+    let lastSeq = sameGen ? state.lastSeq : -1;
+    const reset = (!!state && !sameGen) || stream.gap === true;
+    const zoneArr = (a) =>
+      Array.isArray(a) &&
+      a.length === CURVA_ZONES &&
+      a.every((v) => Number.isInteger(v) && v >= 0);
+    const frames = [];
+    const sorted = stream.frames
+      .filter((f) => f && Number.isInteger(f.seq) && f.seq >= 0)
+      .sort((a, b) => a.seq - b.seq);
+    for (const f of sorted) {
+      if (f.seq <= lastSeq) continue;
+      lastSeq = f.seq;
+      const ok = zoneArr(f.peak) && zoneArr(f.range16);
+      frames.push({
+        seq: f.seq,
+        samples: Number.isInteger(f.samples) ? f.samples : 0,
+        valid: f.valid === true && ok,
+        peak: ok ? [...f.peak] : Array(CURVA_ZONES).fill(0),
+        range16: ok ? [...f.range16] : Array(CURVA_ZONES).fill(0),
+      });
+    }
+    return {
+      state: { generation: stream.generation, lastSeq },
+      frames,
+      reset,
+      available: true,
+    };
+  }
+  // Highest firmware 20 ms-window peak (raw delta) for one logical zone.
+  function curvaStreamPeak(frames, zone) {
+    let peak = 0;
+    for (const f of Array.isArray(frames) ? frames : [])
+      if (f?.valid && Number.isFinite(f.peak?.[zone])) peak = Math.max(peak, f.peak[zone]);
+    return peak;
+  }
+  // Worst firmware 16-raw-frame range per zone over valid frames; null when
+  // no valid frame was seen (caller falls back to the snapshot estimate).
+  function curvaStreamRange16(frames) {
+    const out = Array(CURVA_ZONES).fill(0);
+    let seen = false;
+    for (const f of Array.isArray(frames) ? frames : []) {
+      if (!f?.valid) continue;
+      seen = true;
+      for (let i = 0; i < CURVA_ZONES; i++)
+        if (Number.isInteger(f.range16[i]) && f.range16[i] > out[i]) out[i] = f.range16[i];
+    }
+    return seen ? out : null;
+  }
+  // Per-zone max of firmware 20 ms-window peaks over valid frames; null when
+  // no valid frame was seen (L2 crosstalk peaks fold this in during a hold).
+  function curvaStreamPeaks(frames) {
+    const out = Array(CURVA_ZONES).fill(0);
+    let seen = false;
+    for (const f of Array.isArray(frames) ? frames : []) {
+      if (!f?.valid || !Array.isArray(f.peak)) continue;
+      seen = true;
+      for (let i = 0; i < CURVA_ZONES; i++)
+        if (Number.isFinite(f.peak[i]) && f.peak[i] > out[i]) out[i] = f.peak[i];
+    }
+    return seen ? out : null;
+  }
+  // ---- L1 tap capture from the 300 Hz stream (cross-review P1) ----
+  // A 20~30 ms tap can fall entirely between two ~65 ms snapshots, so taps
+  // are segmented on the firmware 20 ms windows instead: a run of windows
+  // with `peak[target] > onMargin[target]` is one tap, its value the highest
+  // window peak (plus any snapshot delta seen during the run). The tracker
+  // starts disarmed and only arms after a below-margin window, so a press
+  // already held when the zone starts (or across a break) never counts.
+  // `batch` = { frames (seq-deduped by curvaStreamIngest), reset }; a reset
+  // (gap / generation change / stream lost) or an invalid window discards
+  // the run in progress, as does another zone dominating the window.
+  function curvaTapStreamCreate() {
+    return { armed: false, inRun: false, peak: 0 };
+  }
+  function curvaTapStreamStep(state, batch, target, onMargin, options = {}) {
+    if (
+      !Number.isInteger(target) ||
+      target < 0 ||
+      target >= CURVA_ZONES ||
+      !Array.isArray(onMargin) ||
+      onMargin.length !== CURVA_ZONES
+    )
+      throw Error("Curva 轻拍采样参数无效");
+    const gap = options.dominanceGap ?? CURVA_CAL_DOMINANCE_GAP;
+    let { armed, inRun, peak } = state ?? curvaTapStreamCreate();
+    const taps = [];
+    let wrong = false,
+      reset = false;
+    const discard = (rearm) => {
+      inRun = false;
+      peak = 0;
+      armed = rearm;
+    };
+    if (batch?.reset) {
+      reset = true;
+      discard(false);
+    }
+    const frames = Array.isArray(batch?.frames)
+      ? [...batch.frames].filter((f) => f && Number.isInteger(f.seq)).sort((a, b) => a.seq - b.seq)
+      : [];
+    for (const f of frames) {
+      if (!f.valid || !Array.isArray(f.peak) || f.peak.length !== CURVA_ZONES) {
+        if (inRun) reset = true;
+        discard(false);
+        continue;
+      }
+      const v = Number.isFinite(f.peak[target]) ? f.peak[target] : 0,
+        above = v > onMargin[target];
+      let other = -Infinity;
+      for (let i = 0; i < CURVA_ZONES; i++)
+        if (i !== target && Number.isFinite(f.peak[i]) && f.peak[i] > onMargin[i] && f.peak[i] > other)
+          other = f.peak[i];
+      if (other !== -Infinity && (!above || other > v + gap)) {
+        // Wrong zone (or a stronger neighbour): never counted as a tap.
+        wrong = true;
+        discard(!above);
+      } else if (above) {
+        if (armed) {
+          inRun = true;
+          peak = Math.max(peak, v);
+        }
+      } else {
+        if (inRun) taps.push(peak);
+        discard(true);
+      }
+    }
+    // A live snapshot delta (already classified as the target) belongs to
+    // the run still in progress, else to the run that just ended.
+    const snap = options.snapshotDelta;
+    if (Number.isFinite(snap) && snap > 0 && !wrong) {
+      if (inRun) peak = Math.max(peak, snap);
+      else if (taps.length) taps[taps.length - 1] = Math.max(taps[taps.length - 1], snap);
+    }
+    return { state: { armed, inRun, peak }, taps, wrong, reset, inRun };
+  }
+  // ---------- Online update (docs/ONLINE_UPDATE_ARCHITECTURE.md §四/§五) ----------
+  // Pure helpers shared by renderer.js (badge, banner, firmware page, 60 s
+  // local fallback) and the tests. Nothing here talks to the host.
+  const STUDIO_VERSION = "0.1.0-alpha.13",
+    UPDATE_SKELETON_MS = 5000,
+    UPDATE_FALLBACK_MS = 60000,
+    UPDATE_REFRESH_COOLDOWN_MS = 10000,
+    UPDATE_BANNER_MS = 8000,
+    UPDATE_SKIP_KEY = "arcdeck.update.skipStudio.v1";
+  const VERSION_RE =
+    /^v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
+  function parseVersion(version) {
+    const m = VERSION_RE.exec(String(version ?? "").trim());
+    if (!m) return null;
+    return { core: [m[1], m[2], m[3]].map(Number), pre: m[4] ? m[4].split(".") : [] };
+  }
+  // SemVer 2.0 precedence: -1 / 0 / 1, or null when either side is invalid.
+  function compareVersions(a, b) {
+    const x = parseVersion(a),
+      y = parseVersion(b);
+    if (!x || !y) return null;
+    for (let i = 0; i < 3; i++)
+      if (x.core[i] !== y.core[i]) return x.core[i] < y.core[i] ? -1 : 1;
+    if (!x.pre.length || !y.pre.length)
+      return x.pre.length === y.pre.length ? 0 : x.pre.length ? -1 : 1;
+    for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+      const p = x.pre[i],
+        q = y.pre[i];
+      if (p === undefined) return -1;
+      if (q === undefined) return 1;
+      const pn = /^\d+$/.test(p),
+        qn = /^\d+$/.test(q);
+      if (pn && qn) {
+        if (Number(p) !== Number(q)) return Number(p) < Number(q) ? -1 : 1;
+      } else if (pn !== qn) return pn ? -1 : 1;
+      else if (p !== q) return p < q ? -1 : 1;
+    }
+    return 0;
+  }
+  const cleanVersion = (v) => String(v).trim().replace(/^v/, "");
+  // Header badge text: "0.1.0-alpha.13" → "ALPHA 13"; releases → "v1.0.0".
+  function versionBadge(version) {
+    const v = parseVersion(version);
+    if (!v) return "—";
+    const [tag, num] = v.pre;
+    if (tag && /^(alpha|beta|rc)$/i.test(tag))
+      return tag.toUpperCase() + (num !== undefined ? " " + num : "");
+    return "v" + cleanVersion(version);
+  }
+  // Connected backend → firmware family in manifest.json. Prime 合一 only
+  // updates its Keys RP2040; the PRIME touch .bin stays out of this flow.
+  const FIRMWARE_TARGETS = Object.freeze({
+    curva: Object.freeze({ target: "curva-zero", label: "Curva Zero", note: "" }),
+    "prime-combo": Object.freeze({
+      target: "prime-keys",
+      label: "Prime 合一",
+      note: "Prime 合一：在线更新只刷写按键板 RP2040（prime-keys），PRIME 触摸板固件保持不变。",
+    }),
+    "prime-keys-only": Object.freeze({ target: "prime-keys", label: "Prime 按键", note: "" }),
+  });
+  function firmwareTarget(backend) {
+    return Object.hasOwn(FIRMWARE_TARGETS, backend) ? FIRMWARE_TARGETS[backend] : null;
+  }
+  const textLines = (lines) =>
+    Array.isArray(lines)
+      ? lines.filter((s) => typeof s === "string" && s.trim()).map((s) => s.trim())
+      : [];
+  // One signed manifest entry as offered by the host (offerId binds the
+  // artefact the host already verified). Invalid entries are dropped.
+  function normalizeRelease(r) {
+    if (!r || typeof r !== "object" || !parseVersion(r.version)) return null;
+    if (typeof r.offerId !== "string" || !r.offerId) return null;
+    return {
+      offerId: r.offerId,
+      version: cleanVersion(r.version),
+      recommended: r.recommended === true,
+      forced: r.forced === true,
+      changelog: textLines(r.changelog),
+      bytes: Number.isSafeInteger(r.bytes) && r.bytes > 0 ? r.bytes : null,
+      sha256: typeof r.sha256 === "string" ? r.sha256 : "",
+      md5: typeof r.md5 === "string" ? r.md5 : "",
+      minDowngradeVersion: parseVersion(r.minDowngradeVersion)
+        ? cleanVersion(r.minDowngradeVersion)
+        : null,
+    };
+  }
+  // Valid, de-duplicated releases, newest first.
+  function sortReleases(list) {
+    const seen = new Set();
+    return (Array.isArray(list) ? list : [])
+      .map(normalizeRelease)
+      .filter((r) => r && !seen.has(r.version) && seen.add(r.version))
+      .sort((a, b) => compareVersions(b.version, a.version));
+  }
+  // `update-check` reply → { status, checkedAt, drill, studio, firmware }.
+  // Accepts `studioOffer` (architecture §四.2) or `studio.offer`, and
+  // honours an explicit `studio.hasUpdate === false` from the host.
+  function normalizeUpdateCheck(result, studioVersion = STUDIO_VERSION) {
+    if (!result || typeof result !== "object" || Array.isArray(result))
+      throw Error("更新服务器返回的数据无效");
+    const s = result.studio && typeof result.studio === "object" ? result.studio : {};
+    const current = parseVersion(s.current) ? cleanVersion(s.current) : studioVersion;
+    const offer = normalizeRelease(result.studioOffer ?? s.offer ?? null);
+    const newer = !!offer && compareVersions(offer.version, current) === 1;
+    const hasUpdate = newer && s.hasUpdate !== false;
+    const firmware = {};
+    const offers = result.firmwareOffers ?? result.firmware;
+    if (offers && typeof offers === "object")
+      for (const { target } of Object.values(FIRMWARE_TARGETS))
+        if (!firmware[target]) firmware[target] = sortReleases(offers[target]);
+    return {
+      status: "ok",
+      checkedAt: typeof result.checkedAt === "string" ? result.checkedAt : "",
+      drill: result.drill === true,
+      studio: {
+        current,
+        latest: hasUpdate ? offer.version : current,
+        hasUpdate,
+        offer: hasUpdate ? offer : null,
+      },
+      firmware,
+    };
+  }
+  // Badge dot + launch banner: a skipped version stays quiet unless forced.
+  function studioNotice(studio, skippedVersion = null) {
+    if (!studio?.hasUpdate) return { notify: false, dot: false, skipped: false };
+    const skipped = !studio.offer?.forced && skippedVersion === studio.latest;
+    return { notify: !skipped, dot: !skipped, skipped };
+  }
+  // Firmware page model for one device: latest (⭐ recommended or newest),
+  // update state and the history list with current / downgrade / blocked.
+  function firmwareView(releases, currentVersion) {
+    const list = sortReleases(releases);
+    const latest = list.find((r) => r.recommended) || list[0] || null;
+    const cmp = latest ? compareVersions(latest.version, currentVersion) : null;
+    const state = !latest
+      ? "none"
+      : cmp === null
+        ? "unknown"
+        : cmp > 0
+          ? "update"
+          : cmp === 0
+            ? "latest"
+            : "newer";
+    const running = list.find((r) => compareVersions(r.version, currentVersion) === 0);
+    // minDowngradeVersion of the running build wins; else the recommended's.
+    const floor = running?.minDowngradeVersion ?? latest?.minDowngradeVersion ?? null;
+    const history = list.map((r) => {
+      const c = compareVersions(r.version, currentVersion);
+      const tags = [];
+      if (r === latest) tags.push("recommended");
+      if (c === 0) tags.push("current");
+      if (!tags.length) tags.push("history");
+      const downgrade = c === -1;
+      const blocked =
+        downgrade && floor && compareVersions(r.version, floor) === -1
+          ? `低于最低可降级版本 v${floor}，与当前硬件修订不兼容`
+          : "";
+      return { ...r, tags, current: c === 0, downgrade, blocked };
+    });
+    return { latest, state, history, floor };
+  }
+  // Gate before `firmware-online-flash`: only signed entries of the current
+  // manifest, never below the downgrade floor, and only after the checkbox.
+  function firmwareFlashCheck(view, offerId, { acknowledged = false } = {}) {
+    const entry = view?.history?.find((r) => r.offerId === offerId);
+    if (!entry) return { ok: false, downgrade: false, reason: "所选版本不在最新已签名清单中，请重新检查更新" };
+    if (entry.blocked) return { ok: false, downgrade: true, reason: entry.blocked };
+    if (!acknowledged)
+      return {
+        ok: false,
+        downgrade: entry.downgrade,
+        reason: entry.downgrade
+          ? "请先勾选确认已了解降级风险"
+          : "请先勾选确认写入期间不会拔线或断电",
+      };
+    return { ok: true, downgrade: entry.downgrade, reason: "", entry };
+  }
+  const NETWORK_CODES = new Set(["offline", "network", "dns", "tls", "timeout"]);
+  // Offline / DNS / TLS / connect failures reveal the local channel at once.
+  function isNetworkError(error) {
+    if (!error) return false;
+    if (NETWORK_CODES.has(String(error.code ?? "").toLowerCase())) return true;
+    return /offline|network|dns|ENOTFOUND|EAI_AGAIN|ECONN(?:REFUSED|RESET)|ETIMEDOUT|ERR_NAME|ERR_INTERNET|TLS|certificate|离线|断网|网络|无法解析|无法连接|证书/i.test(
+      String(error.message ?? error),
+    );
+  }
+  // 60 s fallback state machine (§五.2):
+  //   offline / immediate failure → local (seconds, not a minute)
+  //   checking 0–5 s → skeleton; 5–60 s → connecting + countdown + early exit
+  //   checking ≥ 60 s → local (timeout), the request keeps running
+  //   ready → online; no release for the device → local stays reachable.
+  function updateChannelState({
+    phase = "idle",
+    startedAt = 0,
+    now = Date.now(),
+    online = true,
+    error = null,
+    manualLocal = false,
+    hasOffers = true,
+  } = {}) {
+    let view;
+    if (online === false) view = { phase: "local", reason: "offline" };
+    else if (phase === "failed")
+      view = { phase: "local", reason: isNetworkError(error) ? "offline" : "error" };
+    else if (phase === "ready") view = { phase: "online", reason: hasOffers ? "" : "no-offer" };
+    else if (phase === "checking") {
+      const elapsed = Math.max(0, now - startedAt);
+      if (elapsed >= UPDATE_FALLBACK_MS) view = { phase: "local", reason: "timeout" };
+      else if (elapsed >= UPDATE_SKELETON_MS)
+        view = {
+          phase: "connecting",
+          reason: "",
+          remaining: Math.ceil((UPDATE_FALLBACK_MS - elapsed) / 1000),
+        };
+      else view = { phase: "skeleton", reason: "" };
+    } else view = { phase: "skeleton", reason: "" };
+    view.remaining ??= 0;
+    view.showLocal = view.phase === "local" || view.reason === "no-offer" || manualLocal;
+    view.showEarlyExit = view.phase === "connecting" && !manualLocal;
+    view.canReconnect = view.phase === "local";
+    return view;
+  }
+  const FIRMWARE_JOB_STAGES = Object.freeze([
+    Object.freeze({ id: "download", label: "下载" }),
+    Object.freeze({ id: "verify", label: "校验" }),
+    Object.freeze({ id: "flash", label: "刷写" }),
+    Object.freeze({ id: "reconnect", label: "重连验证" }),
+  ]);
+  const STUDIO_JOB_STAGES = Object.freeze([
+    Object.freeze({ id: "download", label: "下载" }),
+    Object.freeze({ id: "verify", label: "校验" }),
+    Object.freeze({ id: "restart", label: "准备重启" }),
+  ]);
+  const JOB_STATES = new Set(["running", "done", "failed"]);
+  // `update-job-status` / `update-progress` / `update-result` → one shape.
+  function normalizeJobStatus(raw, previous = null) {
+    if (!raw || typeof raw !== "object") return previous;
+    const percent = Number(raw.percent);
+    const state = JOB_STATES.has(raw.state)
+      ? raw.state
+      : typeof raw.ok === "boolean"
+        ? raw.ok
+          ? "done"
+          : "failed"
+        : (previous?.state ?? "running");
+    return {
+      jobId: String(raw.jobId ?? previous?.jobId ?? ""),
+      stage: typeof raw.stage === "string" && raw.stage ? raw.stage : (previous?.stage ?? ""),
+      percent: Number.isFinite(percent)
+        ? Math.max(0, Math.min(100, Math.round(percent)))
+        : (previous?.percent ?? 0),
+      state,
+      code: typeof raw.code === "string" ? raw.code : (previous?.code ?? ""),
+      message: typeof raw.message === "string" ? raw.message : (previous?.message ?? ""),
+      drill: raw.drill === true || previous?.drill === true,
+    };
+  }
+  // Per-stage view for the segmented progress bar: done / active / failed /
+  // pending. A failed job stops on its stage so "重试本步" can resume there.
+  function updateJobStages(stages, job) {
+    const at = stages.findIndex((s) => s.id === job?.stage);
+    const done = job?.state === "done";
+    return stages.map((s, i) => {
+      if (done || (at >= 0 && i < at)) return { ...s, status: "done", percent: 100 };
+      if (i === at)
+        return {
+          ...s,
+          status: job.state === "failed" ? "failed" : "active",
+          percent: job.percent ?? 0,
+        };
+      return { ...s, status: "pending", percent: 0 };
+    });
+  }
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "";
+    if (bytes < 1024 * 1024) return Math.max(1, Math.round(bytes / 1024)) + " KB";
+    return (bytes / 1024 / 1024).toFixed(1) + " MB";
+  }
   const api = {
+    STUDIO_VERSION,
+    UPDATE_SKELETON_MS,
+    UPDATE_FALLBACK_MS,
+    UPDATE_REFRESH_COOLDOWN_MS,
+    UPDATE_BANNER_MS,
+    UPDATE_SKIP_KEY,
+    FIRMWARE_TARGETS,
+    FIRMWARE_JOB_STAGES,
+    STUDIO_JOB_STAGES,
+    parseVersion,
+    compareVersions,
+    versionBadge,
+    firmwareTarget,
+    normalizeRelease,
+    sortReleases,
+    normalizeUpdateCheck,
+    studioNotice,
+    firmwareView,
+    firmwareFlashCheck,
+    isNetworkError,
+    updateChannelState,
+    normalizeJobStatus,
+    updateJobStages,
+    formatBytes,
+    CURVA_TOUCH_MODES,
+    CURVA_TOUCH_MODE_DEFAULT,
+    CURVA_HEALTH_VERDICTS,
+    curvaZoneName,
+    evaluateCurvaIdle,
+    computeCurvaL2Plan,
+    computeCurvaL1FastPlan,
+    buildCurvaHealthCard,
+    exportCurvaDiagnosticsJson,
+    CURVA_FAULT_CODES,
+    curvaFaultCodes,
+    curvaFaultZoneSet,
+    curvaStreamIngest,
+    curvaStreamPeak,
+    curvaStreamRange16,
+    curvaStreamPeaks,
+    curvaTapStreamCreate,
+    curvaTapStreamStep,
+    CURVA_ZONE_DISABLED_RAW,
+    curvaZoneDisabled,
+    curvaNormalizeBase,
+    curvaPatchBase,
+    curvaZoneToggleRaw,
+    curvaSensitivityEdited,
+    curvaRebaseFromThresholds,
+    curvaBatchThresholdTargets,
+    curvaThresholdView,
+    curvaZoneDisableSupport,
     NFC_RECENT_LIMIT,
     NFC_IDLE_MODES,
     NFC_SLEEP_MINUTES,
@@ -652,6 +1999,7 @@
     METRONOME_TAPS,
     METRONOME_MAX_UI_DELAY_MS,
     thresholdDisplay,
+    curvaDeltaDisplay,
     thresholdRaw,
     intensity,
     curvaBaselineWindow,

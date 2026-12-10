@@ -68,8 +68,74 @@
             Prime 触摸
           </button>
         </div>
+        <button
+          id="dev-update-drill"
+          type="button"
+          class="dev-update-drill"
+          aria-pressed="false"
+          title="仅模拟预览：切换「有新版本」演练（不写设备）"
+          disabled
+        >
+          演练更新
+        </button>
         <!-- DEV_PREVIEW_END -->
-        <span class="tag">ALPHA 1</span>
+        <!-- Studio version + self-update (ONLINE_UPDATE_ARCHITECTURE.md §五.1).
+             data-state: idle | checking | latest | available | offline | error;
+             data-dot marks an unskipped new version (red dot, 2 pulses). -->
+        <div class="update-version" role="group" aria-label="ArcDeck Studio 版本">
+          <button
+            id="update-badge"
+            type="button"
+            class="tag update-badge"
+            data-state="idle"
+            data-dot="false"
+            aria-haspopup="dialog"
+            aria-controls="studio-update-dialog"
+            title="ArcDeck Studio 0.1.0-alpha.13"
+            aria-label="ArcDeck Studio 0.1.0-alpha.13，查看更新"
+          >
+            <span id="update-badge-text">ALPHA 13</span
+            ><span class="update-dot" aria-hidden="true"></span>
+          </button>
+          <button
+            id="update-refresh"
+            type="button"
+            class="icon-button update-refresh"
+            title="检查更新"
+            aria-label="检查更新"
+          >
+            <span class="update-refresh-icon" aria-hidden="true">⟳</span>
+          </button>
+        </div>
+      </div>
+      <!-- Launch notice: slides out under the header without pushing the
+           page (portrait: inside --portrait-visible-h). Auto-collapses to the
+           badge dot after 8 s; hover / focus pauses the timer. -->
+      <div
+        id="update-banner"
+        class="update-banner"
+        role="region"
+        aria-label="ArcDeck Studio 更新通知"
+        hidden
+      >
+        <span class="update-banner-icon" aria-hidden="true">✦</span>
+        <div class="update-banner-copy">
+          <strong
+            >ArcDeck Studio 有新版本
+            <span id="update-banner-version" class="pill">v0.0.0</span></strong
+          >
+          <span id="update-banner-summary"></span>
+        </div>
+        <div class="update-banner-actions">
+          <button id="update-banner-now" type="button" class="primary">
+            立即更新</button
+          ><button id="update-banner-later" type="button">稍后更新</button
+          ><button id="update-banner-log" type="button" class="text-button">
+            更新日志</button
+          ><button id="update-banner-skip" type="button" class="text-button">
+            跳过此版本
+          </button>
+        </div>
       </div>
       <div class="connection-panel">
         <span id="connection">未连接</span>
@@ -99,6 +165,31 @@
           </svg>
         </button>
         <button
+          id="layout-align-btn"
+          type="button"
+          class="icon-button layout-align-btn"
+          title="位置微调"
+          aria-label="位置微调"
+          aria-controls="layout-align-panel"
+          aria-expanded="false"
+        >
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path
+              d="M12 3v18M3 12h18M12 3l-2.5 2.5M12 3l2.5 2.5M12 21l-2.5-2.5M12 21l2.5-2.5M3 12l2.5-2.5M3 12l2.5 2.5M21 12l-2.5-2.5M21 12l-2.5 2.5"
+            />
+          </svg>
+        </button>
+        <button
           id="toggle-maximize"
           class="icon-button"
           data-cap="desktop"
@@ -123,10 +214,24 @@
     <main class="content">
       <div class="page-heading">
         <div class="page-identity">
-          <span id="page-title" class="page-badge">设备概览</span>
+          <!-- The top nav already highlights the current page; the badge stays
+               in the DOM (renderer keeps its text in sync) but is not shown. -->
+          <span id="page-title" class="page-badge" hidden>设备概览</span>
           <h1>
             <span id="deck-model">ArcDeck</span>
             <span id="backend-badge" class="pill backend-badge">未连接</span>
+            <span class="curva-mode-control" data-cap="touch-curva">
+              <select
+                id="curva-touch-mode"
+                class="curva-mode-select"
+                aria-label="Curva 触摸模式"
+                disabled
+              >
+                <option value="0">经典 v1.6.1</option>
+                <option value="1">经典增强 v1.7+1.8</option>
+                <option value="2" selected>ITO 稳星（推荐）</option>
+              </select>
+            </span>
           </h1>
           <p id="device-detail">连接设备。</p>
           <p id="deck-status" class="hint" role="status">正在识别设备…</p>
@@ -154,6 +259,27 @@
           <p id="pairing-banner-detail" class="hint"></p>
         </div>
         <button id="open-pairing-guide">查看绑定引导</button>
+      </div>
+      <div
+        id="prime-cooldown-banner"
+        class="guide-banner cooldown-banner"
+        role="alert"
+        hidden
+      >
+        <span class="guide-icon cooldown-icon" aria-hidden="true"
+          ><span id="prime-cooldown-seconds">10</span></span
+        >
+        <div>
+          <strong id="prime-cooldown-title"
+            >请勿触碰触摸面板 · 10 秒禁触保护中</strong
+          >
+          <p id="prime-cooldown-detail" class="hint">
+            设备刚上电、重连或刷机重启，基线正在收敛。倒计时结束前请双手离开面板，也不要开始校准或一键优化。若断开前刚修改过参数且未保存，请核对后重新应用并保存。
+          </p>
+          <span class="cooldown-bar" aria-hidden="true"
+            ><span id="prime-cooldown-fill" class="cooldown-bar-fill"></span
+          ></span>
+        </div>
       </div>
       <section id="page-overview" class="page active">
         <div class="overview-layout">
@@ -185,22 +311,55 @@
                   >全局灵敏度当前：—</span
                 >
               </div>
-              <button
-                id="curva-calibrate-auto"
-                class="primary touch-auto-btn"
+              <div
+                id="curva-ito-bar"
+                class="touch-actions"
                 data-cap="touch-curva idle"
-                disabled
+                role="group"
+                aria-label="Curva 触摸操作"
               >
-                一键自动校准 (Curva)
-              </button>
-              <button
-                id="prime-optimise"
-                class="primary touch-auto-btn"
+                <button
+                  id="curva-calibrate-auto"
+                  class="primary"
+                  data-cap="touch-curva idle"
+                  disabled
+                >
+                  一键自动校准 (Curva)
+                </button>
+                <div class="curva-ito-actions" data-cap="touch-curva">
+                  <button
+                    id="curva-zero-drift-btn"
+                    type="button"
+                    class="curva-ito-btn"
+                    aria-haspopup="dialog"
+                    aria-controls="curva-zero-drift-dialog"
+                    title="3 秒后在确认空载的 16 帧内重取基线"
+                    disabled
+                  >
+                    零漂复位
+                  </button>
+                </div>
+              </div>
+              <div
+                class="touch-actions"
                 data-cap="touch-prime"
-                disabled
+                role="group"
+                aria-label="PRIME 触摸操作"
               >
-                一键自动优化 (PRIME)
-              </button>
+                <button id="prime-optimise" class="primary" data-cap="touch-prime" disabled>
+                  一键自动优化 (PRIME)
+                </button>
+                <button
+                  id="prime-fullscreen-test"
+                  type="button"
+                  class="prime-edit"
+                  data-cap="touch-prime"
+                  aria-controls="prime-test-overlay"
+                  disabled
+                >
+                  全屏 TEST 模式
+                </button>
+              </div>
             </div>
             <div class="touch-stage">
               <svg
@@ -267,6 +426,23 @@
                     <dd id="stats-mask">—</dd>
                   </div>
                 </dl>
+                <label
+                  id="stats-disable-field"
+                  class="zone-disable-toggle"
+                  data-cap="touch-curva"
+                  ><input
+                    id="stats-disable"
+                    type="checkbox"
+                    class="zone-disable-check"
+                    disabled
+                  /><span>禁用该分区</span></label
+                >
+                <small
+                  id="stats-disable-hint"
+                  class="zone-disable-hint"
+                  data-cap="touch-curva"
+                  role="note"
+                ></small>
               </div>
               <div class="status-card input-count" data-cap="keys idle">
                 <span class="caption">按键 / 功能键</span
@@ -432,9 +608,20 @@
           class="card config-file-card"
           data-cap="config-curva config-prime config-keys"
         >
-          <details class="advanced">
-            <summary>配置文件</summary>
-            <div class="row">
+          <div class="config-file-header">
+            <span class="settings-icon config-file-icon" aria-hidden="true"
+              ><svg viewBox="0 0 24 24">
+                <path
+                  d="M4 6a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2ZM12 10v6m-3-3 3 3 3-3"
+                /></svg
+            ></span>
+            <div class="config-file-heading">
+              <h2 class="config-file-title">配置文件</h2>
+              <small>导入 / 导出设备配置备份</small>
+            </div>
+          </div>
+          <div class="config-file-content">
+            <div class="row config-file-body">
               <button id="import-config">导入配置</button>
               <select id="config-format" aria-label="导出格式">
                 <option value="ini" data-cap="config-curva">
@@ -463,7 +650,7 @@
               只接受与当前硬件一致的 ArcDeck JSON；Curva INI
               与其他硬件的文件会被拒绝。
             </p>
-          </details>
+          </div>
         </article>
       </section>
       <section id="page-settings" class="page">
@@ -481,30 +668,15 @@
               <button id="pairing-identify">拍键识别</button>
             </li>
             <li>
-              <strong>认出它的 PRIME 触摸板：</strong>点击“摸板识别”，然后用手掌摸一下这台手台的触摸板；Studio 逐块监听，摸到的那块会自动选为下方的“游戏触摸来源”（同一 USB Hub 下没有序列号的触摸板也能分清）。也可以手动选择。
+              <strong>认出它的 PRIME 触摸板：</strong>点击“摸板识别”，然后用手掌摸一下这台手台的触摸板；Studio 逐块监听，摸到的那块会自动选为“高级设置”页的“游戏触摸来源”（同一 USB Hub 下没有序列号的触摸板也能分清）。也可以手动选择。
               <button id="pairing-touch">摸板识别</button>
             </li>
             <li>
-              <strong>保存绑定：</strong>点击“保存游戏绑定”，写入
+              <strong>保存绑定：</strong>在“高级设置”页点击“保存游戏绑定”，写入
               <span class="latin">p1.ini / p2.ini</span>；重启游戏后生效。
             </li>
           </ol>
           <p id="pairing-status" class="hint" role="status"></p>
-        </article>
-        <article class="card settings-card" data-cap="desktop">
-          <h2>ArcDeck IO 游戏绑定</h2>
-          <p class="hint">
-            先在顶部选 RP2040，再选触摸来源。只有确认属于同一套装时才绑定
-            PRIME；保存后重启游戏。普通扫描不会打开 PRIME 串口。
-          </p>
-          <div class="row">
-            <select id="deck-binding" aria-label="游戏触摸来源">
-              <option value="auto">恢复自动识别</option>
-              <option value="psoc">固定此 RP2040（不绑定 PRIME）</option>
-            </select>
-            <button id="bind-board" disabled>保存游戏绑定</button>
-          </div>
-          <p id="binding-status" class="hint"></p>
         </article>
         <article
           class="card settings-card com-card"
@@ -705,10 +877,7 @@
               ></span>
               <div>
                 <h2>灯光</h2>
-                <p>
-                  全局亮度控制游戏灯控与待机/检测灯（0%～100% 对应实际 0%～50%
-                  亮度，0% 为熄灯）。
-                </p>
+                <p>全局亮度控制游戏灯控与待机/检测灯。</p>
               </div>
             </div>
             <span id="lighting-support" class="pill">未连接</span>
@@ -753,7 +922,7 @@
                   max="100"
                   value="50"
                 />
-                <small class="hint">0% 熄灯 · 100% 对应硬件 50% 上限</small>
+                <small class="hint">0% 熄灯</small>
               </div>
               <label class="setting-check detection-check"
                 ><input id="light-on-connect" type="checkbox" checked /><span
@@ -1244,10 +1413,108 @@
                 ><button id="pause-wave">暂停</button
                 ><button id="clear-wave">清空</button
                 ><button id="export-csv">导出 CSV</button>
+                <button
+                  id="curva-fullscreen-test"
+                  type="button"
+                  data-cap="touch-curva"
+                  aria-controls="prime-test-overlay"
+                  disabled
+                >
+                  全屏 TEST
+                </button>
               </div>
             </div>
             <canvas id="waveform" width="1000" height="360"></canvas>
             <p id="capture-count">0 / 3000 帧</p>
+          </article>
+          <article
+            class="card"
+            data-cap="touch-curva"
+            aria-labelledby="curva-health-title"
+          >
+            <div class="card-heading">
+              <h2 id="curva-health-title">ITO 健康状态</h2>
+              <span id="curva-health-level" class="pill ch-level" data-level="none"
+                >未体检</span
+              >
+            </div>
+            <p id="curva-health-gaps" class="ch-gaps" role="status">帧间隔：—</p>
+            <div
+              id="curva-health-summary"
+              class="ch-summary"
+              role="status"
+              aria-live="polite"
+            >
+              <div class="ch-counts">
+                <span class="ch-count" data-level="green"
+                  ><b data-count="green">—</b>健康</span
+                ><span class="ch-count" data-level="yellow"
+                  ><b data-count="yellow">—</b>注意</span
+                ><span class="ch-count" data-level="red"
+                  ><b data-count="red">—</b>异常</span
+                >
+              </div>
+              <ul class="ch-notes" role="list">
+                <li class="ch-note" data-level="none">
+                  连接 Curva 后做一次 10 s 空载体检即可生成健康卡。
+                </li>
+              </ul>
+            </div>
+            <ol id="curva-health-grid" class="ch-grid" role="list" aria-label="34 区健康徽章">
+              <li class="ch-cell" data-zone="0" data-group="A" data-level="none"><b>A1</b><small>—</small></li>
+              <li class="ch-cell" data-zone="1" data-group="A" data-level="none"><b>A2</b><small>—</small></li>
+              <li class="ch-cell" data-zone="2" data-group="A" data-level="none"><b>A3</b><small>—</small></li>
+              <li class="ch-cell" data-zone="3" data-group="A" data-level="none"><b>A4</b><small>—</small></li>
+              <li class="ch-cell" data-zone="4" data-group="A" data-level="none"><b>A5</b><small>—</small></li>
+              <li class="ch-cell" data-zone="5" data-group="A" data-level="none"><b>A6</b><small>—</small></li>
+              <li class="ch-cell" data-zone="6" data-group="A" data-level="none"><b>A7</b><small>—</small></li>
+              <li class="ch-cell" data-zone="7" data-group="A" data-level="none"><b>A8</b><small>—</small></li>
+              <li class="ch-cell" data-zone="8" data-group="B" data-level="none"><b>B1</b><small>—</small></li>
+              <li class="ch-cell" data-zone="9" data-group="B" data-level="none"><b>B2</b><small>—</small></li>
+              <li class="ch-cell" data-zone="10" data-group="B" data-level="none"><b>B3</b><small>—</small></li>
+              <li class="ch-cell" data-zone="11" data-group="B" data-level="none"><b>B4</b><small>—</small></li>
+              <li class="ch-cell" data-zone="12" data-group="B" data-level="none"><b>B5</b><small>—</small></li>
+              <li class="ch-cell" data-zone="13" data-group="B" data-level="none"><b>B6</b><small>—</small></li>
+              <li class="ch-cell" data-zone="14" data-group="B" data-level="none"><b>B7</b><small>—</small></li>
+              <li class="ch-cell" data-zone="15" data-group="B" data-level="none"><b>B8</b><small>—</small></li>
+              <li class="ch-cell" data-zone="16" data-group="C" data-level="none"><b>C1</b><small>—</small></li>
+              <li class="ch-cell" data-zone="17" data-group="C" data-level="none"><b>C2</b><small>—</small></li>
+              <li class="ch-cell" data-zone="18" data-group="D" data-level="none"><b>D1</b><small>—</small></li>
+              <li class="ch-cell" data-zone="19" data-group="D" data-level="none"><b>D2</b><small>—</small></li>
+              <li class="ch-cell" data-zone="20" data-group="D" data-level="none"><b>D3</b><small>—</small></li>
+              <li class="ch-cell" data-zone="21" data-group="D" data-level="none"><b>D4</b><small>—</small></li>
+              <li class="ch-cell" data-zone="22" data-group="D" data-level="none"><b>D5</b><small>—</small></li>
+              <li class="ch-cell" data-zone="23" data-group="D" data-level="none"><b>D6</b><small>—</small></li>
+              <li class="ch-cell" data-zone="24" data-group="D" data-level="none"><b>D7</b><small>—</small></li>
+              <li class="ch-cell" data-zone="25" data-group="D" data-level="none"><b>D8</b><small>—</small></li>
+              <li class="ch-cell" data-zone="26" data-group="E" data-level="none"><b>E1</b><small>—</small></li>
+              <li class="ch-cell" data-zone="27" data-group="E" data-level="none"><b>E2</b><small>—</small></li>
+              <li class="ch-cell" data-zone="28" data-group="E" data-level="none"><b>E3</b><small>—</small></li>
+              <li class="ch-cell" data-zone="29" data-group="E" data-level="none"><b>E4</b><small>—</small></li>
+              <li class="ch-cell" data-zone="30" data-group="E" data-level="none"><b>E5</b><small>—</small></li>
+              <li class="ch-cell" data-zone="31" data-group="E" data-level="none"><b>E6</b><small>—</small></li>
+              <li class="ch-cell" data-zone="32" data-group="E" data-level="none"><b>E7</b><small>—</small></li>
+              <li class="ch-cell" data-zone="33" data-group="E" data-level="none"><b>E8</b><small>—</small></li>
+            </ol>
+            <section class="ch-arrows-wrap" aria-labelledby="curva-health-arrows-title">
+              <h3 id="curva-health-arrows-title">串扰箭头 <small>按压源区时目标区被抬升的比例 · &gt;70% 为理线红线</small></h3>
+              <ul id="curva-health-arrows" class="ch-arrows" role="list">
+                <li class="ch-empty">尚无串扰数据（完成 L2 发货全校后显示）</li>
+              </ul>
+            </section>
+            <div class="row ch-actions">
+              <button id="curva-health-refresh" type="button" disabled>刷新状态</button
+              ><button
+                id="curva-health-zero-drift"
+                type="button"
+                aria-haspopup="dialog"
+                aria-controls="curva-zero-drift-dialog"
+                disabled
+              >零漂复位</button
+              ><button id="curva-health-export" type="button" disabled>
+                导出诊断 JSON
+              </button>
+            </div>
           </article>
           <article class="card"><pre id="diagnostics">等待连接</pre></article>
         </div>
@@ -1522,7 +1789,14 @@
                 </div>
               </details>
             </section>
-            <section class="advanced-section danger-zone">
+            <!-- PRIME firmware update is hidden in the Studio UI for now. The
+                 DOM, renderer handlers and host IPC stay intact; this section
+                 carries no data-cap, so syncCapabilities never un-hides it. -->
+            <section
+              id="prime-fw-section"
+              class="advanced-section danger-zone"
+              hidden
+            >
               <div class="setting-section-heading">
                 <h3>PRIME 固件更新</h3>
                 <span class="setting-tag">MD5 + SHA-256 强校验</span>
@@ -1546,20 +1820,132 @@
             </p>
           </div>
         </article>
+        <!-- PRIME (combo / keys-only / touch-only) and idle only; hidden on
+             Curva and outside the desktop host (`!web`). -->
+        <article
+          id="deck-binding-card"
+          class="card settings-card"
+          data-cap="prime keys-only idle !web"
+        >
+          <h2>ArcDeck IO 游戏绑定</h2>
+          <p class="hint">
+            先在顶部选 RP2040，再选触摸来源。只有确认属于同一套装时才绑定
+            PRIME；保存后重启游戏。普通扫描不会打开 PRIME 串口。
+          </p>
+          <div class="row">
+            <select id="deck-binding" aria-label="游戏触摸来源">
+              <option value="auto">恢复自动识别</option>
+              <option value="psoc">固定此 RP2040（不绑定 PRIME）</option>
+            </select>
+            <button id="bind-board" disabled>保存游戏绑定</button>
+          </div>
+          <p id="binding-status" class="hint"></p>
+        </article>
       </section>
       <section id="page-update" class="page">
         <article class="card settings-card" data-cap="no-keys">
           <h2>固件更新</h2>
           <p class="hint">
-            当前只连接了 PRIME 触摸板，它没有 RP2040 固件。PRIME
-            触摸固件请在“高级设置 → PRIME 高级调参与维护 → PRIME 固件更新”中写入。
+            当前只连接了 PRIME 触摸板，它没有 RP2040 固件；PRIME
+            触摸固件更新暂未在 Studio 中开放。
           </p>
         </article>
+        <!-- Online firmware update (ONLINE_UPDATE_ARCHITECTURE.md §三/§五.2).
+             data-phase mirrors ArcDeckUI.updateChannelState():
+             skeleton | connecting | online | local. -->
+        <article
+          id="fw-online-card"
+          class="card update-card fw-online-card"
+          data-cap="uf2 idle"
+          data-phase="skeleton"
+          aria-labelledby="fw-online-title"
+        >
+          <div class="card-heading update-heading">
+            <div class="update-title">
+              <span class="update-icon" aria-hidden="true">↻</span>
+              <h2 id="fw-online-title">固件在线更新</h2>
+            </div>
+            <span id="fw-online-device" class="device-tag">未连接</span>
+          </div>
+          <span id="fw-online-drill" class="drill-watermark" aria-hidden="true" hidden
+            >演练</span
+          >
+          <p id="fw-online-note" class="hint fw-online-note" hidden></p>
+          <div id="fw-online-skeleton" class="fw-skeleton" aria-hidden="true">
+            <span></span><span></span><span></span>
+          </div>
+          <div id="fw-online-connecting" class="fw-connecting" role="status" hidden>
+            <div class="fw-connecting-row">
+              <span class="fw-connecting-text">正在连接更新服务器…</span
+              ><span id="fw-online-countdown" class="pill fw-countdown">55 s</span>
+            </div>
+            <span class="fw-thin-progress" aria-hidden="true"><span></span></span>
+            <button id="fw-online-early-local" type="button" class="text-button">
+              改用本地文件
+            </button>
+          </div>
+          <div id="fw-online-offline" class="fw-offline" role="status" hidden>
+            <span id="fw-online-offline-text">无法连接更新服务器，已展开本地更新。</span
+            ><button id="fw-online-reconnect" type="button">重新连接</button>
+          </div>
+          <div id="fw-online-body" class="fw-online-body" hidden>
+            <div class="version-line">
+              <div>
+                <span>当前版本</span><strong id="fw-online-current">未连接</strong>
+              </div>
+              <span class="version-arrow" aria-hidden="true">→</span>
+              <div>
+                <span>最新版本</span><strong id="fw-online-latest">—</strong>
+              </div>
+            </div>
+            <div class="fw-online-meta">
+              <span id="fw-online-state" class="pill" data-state="none">—</span
+              ><small id="fw-online-checked" class="hint"></small>
+            </div>
+            <section class="fw-changelog" aria-labelledby="fw-changelog-title">
+              <h3 id="fw-changelog-title">更新日志</h3>
+              <ul id="fw-online-changelog" class="update-changelog"></ul>
+            </section>
+            <ol
+              id="fw-online-stages"
+              class="update-stages"
+              aria-label="更新进度：下载、校验、刷写、重连验证"
+            ></ol>
+            <p id="fw-online-status" class="hint fw-online-status" role="status" aria-live="polite"></p>
+            <div class="fw-online-actions">
+              <button
+                id="fw-online-history"
+                type="button"
+                aria-haspopup="dialog"
+                aria-controls="fw-history-drawer"
+                aria-expanded="false"
+              >
+                版本历史 / 降级</button
+              ><button id="fw-online-retry" type="button" hidden>重试本步</button
+              ><button id="fw-online-flash" type="button" class="primary" disabled>
+                在线更新
+              </button>
+            </div>
+          </div>
+        </article>
+        <!-- Local channel: hidden while the server answers; shown at once when
+             offline / DNS fails, after 60 s, or via "改用本地文件". -->
+        <section
+          id="fw-local-section"
+          class="fw-local-section"
+          aria-labelledby="fw-local-title"
+          hidden
+        >
+          <div class="fw-local-head">
+            <h2 id="fw-local-title">本地更新</h2>
+            <span id="fw-local-reason" class="hint"></span>
+            <button id="fw-local-reconnect" type="button">重新连接</button>
+          </div>
         <article class="card update-card" data-cap="uf2 idle">
           <div class="card-heading update-heading">
             <div class="update-title">
               <span class="update-icon" aria-hidden="true">↥</span>
-              <h2>固件更新</h2>
+              <h2>本地固件文件（UF2）</h2>
             </div>
             <span id="update-target" class="device-tag"
               >ArcDeck RP2040-Zero · 2 MB Flash</span
@@ -1602,13 +1988,351 @@
           </ol>
           <pre id="firmware-detail" hidden></pre>
         </article>
+        </section>
       </section>
       <footer>
-        ArcDeck Studio <span>0.1.0-alpha.1</span
+        ArcDeck Studio <span>0.1.0-alpha.13</span
         ><span id="footer-message">等待连接</span>
       </footer>
     </main>
     <div id="toast" role="status" popover="manual" hidden></div>
+    <div
+      id="prime-test-overlay"
+      class="prime-test-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="prime-test-title"
+      tabindex="-1"
+      hidden
+    >
+      <section class="pt-panel" aria-label="单区快速调参">
+        <div class="pt-head">
+          <span class="pt-badge">TEST</span>
+          <h2 id="prime-test-title">全屏 TEST 模式</h2>
+          <span id="prime-test-link" class="pill pt-link" data-tone="off"
+            >等待实时流</span
+          >
+          <button id="prime-test-exit" type="button" class="pt-exit">
+            退出 <kbd>Esc</kbd>
+          </button>
+        </div>
+        <div class="pt-zone-row">
+          <div class="pt-zone-nav" role="group" aria-label="切换区块">
+            <button
+              id="prime-test-prev"
+              type="button"
+              class="pt-nav-btn"
+              title="上一区块（←）"
+              aria-label="上一区块"
+            >
+              ‹
+            </button>
+            <strong id="prime-test-zone" class="pt-zone-name" aria-live="polite"
+              >A1</strong
+            >
+            <button
+              id="prime-test-next"
+              type="button"
+              class="pt-nav-btn"
+              title="下一区块（→）"
+              aria-label="下一区块"
+            >
+              ›
+            </button>
+          </div>
+          <dl class="pt-readout">
+            <div>
+              <dt>电平</dt>
+              <dd id="prime-test-level">—</dd>
+            </div>
+            <div>
+              <dt>原始</dt>
+              <dd id="prime-test-raw">—</dd>
+            </div>
+            <div>
+              <dt>触发</dt>
+              <dd id="prime-test-trigger">—</dd>
+            </div>
+          </dl>
+          <div id="prime-test-meter" class="pt-meter" aria-hidden="true">
+            <span class="pt-meter-fill"></span
+            ><span class="pt-meter-mark"></span
+            ><span class="pt-meter-on" data-cap="touch-curva" title="灵敏度触发线"></span
+            ><span class="pt-meter-off" data-cap="touch-curva" title="0.65T 释放线"></span>
+          </div>
+          <p
+            id="curva-zero-drift-countdown"
+            class="pt-countdown"
+            data-cap="touch-curva"
+            role="status"
+            aria-live="polite"
+            hidden
+          >
+            零漂复位：请松手，<b id="curva-zero-drift-seconds">3</b> 秒后重取基线…
+          </p>
+        </div>
+        <!-- Curva: live d per zone. Renderer sets --d (0..1 of the bar scale)
+             and --t (T_on on the same scale) on each .ct-bar; the dashed
+             release tick sits at 0.65 T and is display-only (firmware fixed). -->
+        <section
+          id="curva-test-panel"
+          class="ct-panel"
+          data-cap="touch-curva"
+          aria-label="Curva 34 区实时 d"
+        >
+          <div class="ct-legend">
+            <span><i class="ct-key ct-key-on"></i>T<sub>on</sub> 触发线</span
+            ><span><i class="ct-key ct-key-release"></i>0.65T 释放线（固件固定）</span>
+          </div>
+          <ol id="curva-test-bars" class="ct-bars" role="list">
+            <li class="ct-bar" data-zone="0" data-group="A"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>A1</b></li>
+            <li class="ct-bar" data-zone="1" data-group="A"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>A2</b></li>
+            <li class="ct-bar" data-zone="2" data-group="A"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>A3</b></li>
+            <li class="ct-bar" data-zone="3" data-group="A"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>A4</b></li>
+            <li class="ct-bar" data-zone="4" data-group="A"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>A5</b></li>
+            <li class="ct-bar" data-zone="5" data-group="A"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>A6</b></li>
+            <li class="ct-bar" data-zone="6" data-group="A"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>A7</b></li>
+            <li class="ct-bar" data-zone="7" data-group="A"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>A8</b></li>
+            <li class="ct-bar" data-zone="8" data-group="B"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>B1</b></li>
+            <li class="ct-bar" data-zone="9" data-group="B"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>B2</b></li>
+            <li class="ct-bar" data-zone="10" data-group="B"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>B3</b></li>
+            <li class="ct-bar" data-zone="11" data-group="B"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>B4</b></li>
+            <li class="ct-bar" data-zone="12" data-group="B"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>B5</b></li>
+            <li class="ct-bar" data-zone="13" data-group="B"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>B6</b></li>
+            <li class="ct-bar" data-zone="14" data-group="B"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>B7</b></li>
+            <li class="ct-bar" data-zone="15" data-group="B"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>B8</b></li>
+            <li class="ct-bar" data-zone="16" data-group="C"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>C1</b></li>
+            <li class="ct-bar" data-zone="17" data-group="C"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>C2</b></li>
+            <li class="ct-bar" data-zone="18" data-group="D"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>D1</b></li>
+            <li class="ct-bar" data-zone="19" data-group="D"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>D2</b></li>
+            <li class="ct-bar" data-zone="20" data-group="D"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>D3</b></li>
+            <li class="ct-bar" data-zone="21" data-group="D"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>D4</b></li>
+            <li class="ct-bar" data-zone="22" data-group="D"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>D5</b></li>
+            <li class="ct-bar" data-zone="23" data-group="D"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>D6</b></li>
+            <li class="ct-bar" data-zone="24" data-group="D"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>D7</b></li>
+            <li class="ct-bar" data-zone="25" data-group="D"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>D8</b></li>
+            <li class="ct-bar" data-zone="26" data-group="E"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>E1</b></li>
+            <li class="ct-bar" data-zone="27" data-group="E"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>E2</b></li>
+            <li class="ct-bar" data-zone="28" data-group="E"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>E3</b></li>
+            <li class="ct-bar" data-zone="29" data-group="E"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>E4</b></li>
+            <li class="ct-bar" data-zone="30" data-group="E"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>E5</b></li>
+            <li class="ct-bar" data-zone="31" data-group="E"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>E6</b></li>
+            <li class="ct-bar" data-zone="32" data-group="E"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>E7</b></li>
+            <li class="ct-bar" data-zone="33" data-group="E"><span class="ct-track"><i class="ct-fill"></i><i class="ct-ton"></i><i class="ct-release"></i></span><b>E8</b></li>
+          </ol>
+        </section>
+        <div class="pt-fields" data-cap="touch-prime">
+          <div class="pt-field">
+            <label for="prime-test-threshold"
+              >阈值<small>0–255</small></label
+            >
+            <div class="pt-stepper">
+              <button
+                type="button"
+                class="pt-step prime-edit"
+                data-step-target="prime-test-threshold"
+                data-step="-1"
+                aria-label="阈值减 1"
+                disabled
+              >
+                −</button
+              ><input
+                id="prime-test-threshold"
+                class="prime-edit"
+                type="number"
+                min="0"
+                max="255"
+                step="1"
+                inputmode="numeric"
+                disabled
+              /><button
+                type="button"
+                class="pt-step prime-edit"
+                data-step-target="prime-test-threshold"
+                data-step="1"
+                aria-label="阈值加 1"
+                disabled
+              >
+                +
+              </button>
+            </div>
+          </div>
+          <div class="pt-field">
+            <label for="prime-test-gate">死区<small>0–60</small></label>
+            <div class="pt-stepper">
+              <button
+                type="button"
+                class="pt-step prime-edit"
+                data-step-target="prime-test-gate"
+                data-step="-1"
+                aria-label="死区减 1"
+                disabled
+              >
+                −</button
+              ><input
+                id="prime-test-gate"
+                class="prime-edit"
+                type="number"
+                min="0"
+                max="60"
+                step="1"
+                inputmode="numeric"
+                disabled
+              /><button
+                type="button"
+                class="pt-step prime-edit"
+                data-step-target="prime-test-gate"
+                data-step="1"
+                aria-label="死区加 1"
+                disabled
+              >
+                +
+              </button>
+            </div>
+          </div>
+          <div class="pt-field">
+            <label for="prime-test-gain">增益<small>1.0–25.5×</small></label>
+            <div class="pt-stepper">
+              <button
+                type="button"
+                class="pt-step prime-edit"
+                data-step-target="prime-test-gain"
+                data-step="-0.1"
+                aria-label="增益减 0.1"
+                disabled
+              >
+                −</button
+              ><input
+                id="prime-test-gain"
+                class="prime-edit"
+                type="number"
+                min="1"
+                max="25.5"
+                step="0.1"
+                inputmode="decimal"
+                disabled
+              /><button
+                type="button"
+                class="pt-step prime-edit"
+                data-step-target="prime-test-gain"
+                data-step="0.1"
+                aria-label="增益加 0.1"
+                disabled
+              >
+                +
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="pt-actions">
+          <button id="prime-test-apply" type="button" class="primary prime-edit" disabled>
+            应用本区
+          </button>
+          <button id="prime-test-save" type="button" class="prime-edit" disabled>
+            保存到设备
+          </button>
+          <button
+            id="prime-test-align-btn"
+            type="button"
+            class="pt-align-btn"
+            aria-controls="layout-align-panel"
+            aria-expanded="false"
+          >
+            位置微调
+          </button>
+          <p id="prime-test-status" class="pt-status" role="status" aria-live="polite">
+            点选圆盘上的区块即可切换调参目标。
+          </p>
+        </div>
+      </section>
+      <div class="pt-stage">
+        <svg
+          id="prime-test-topology"
+          viewBox="0 0 900 900"
+          aria-label="34 区触摸测试盘"
+        ></svg>
+      </div>
+    </div>
+    <div
+      id="layout-align-panel"
+      class="layout-align-panel"
+      role="dialog"
+      aria-labelledby="layout-align-title"
+      hidden
+    >
+      <div class="align-head">
+        <strong id="layout-align-title">位置微调</strong>
+        <small>拖动即实时生效 · 适配机框遮挡</small>
+      </div>
+      <fieldset class="align-group">
+        <legend>上方信息框</legend>
+        <div class="align-row">
+          <label for="align-top-offset">上下偏移</label>
+          <input
+            id="align-top-offset"
+            type="range"
+            min="-200"
+            max="200"
+            step="1"
+            value="0"
+          />
+          <output id="align-top-offset-value" for="align-top-offset"
+            >0 px</output
+          >
+        </div>
+        <div class="align-row">
+          <label for="align-top-max-h">可视区高度上限</label>
+          <input
+            id="align-top-max-h"
+            type="range"
+            min="240"
+            max="2000"
+            step="4"
+            value="2000"
+          />
+          <output id="align-top-max-h-value" for="align-top-max-h"
+            >不限</output
+          >
+        </div>
+      </fieldset>
+      <fieldset class="align-group">
+        <legend>下方触摸圆</legend>
+        <div class="align-row">
+          <label for="align-circle-offset">上下偏移</label>
+          <input
+            id="align-circle-offset"
+            type="range"
+            min="-200"
+            max="200"
+            step="1"
+            value="0"
+          />
+          <output id="align-circle-offset-value" for="align-circle-offset"
+            >0 px</output
+          >
+        </div>
+        <div class="align-row">
+          <label for="align-circle-scale">缩放比例</label>
+          <input
+            id="align-circle-scale"
+            type="range"
+            min="80"
+            max="110"
+            step="0.5"
+            value="100"
+          />
+          <output id="align-circle-scale-value" for="align-circle-scale"
+            >100%</output
+          >
+        </div>
+      </fieldset>
+      <div class="align-actions">
+        <button id="layout-align-reset" type="button">恢复默认</button
+        ><button id="layout-align-done" type="button" class="primary">
+          完成
+        </button>
+      </div>
+    </div>
     <dialog
       id="latency-meter"
       class="studio-dialog latency-dialog"
@@ -1698,6 +2422,142 @@
         先 8 秒静置测噪，再逐区按住约 1
         秒采集按压信号；满足校准需求并松开手后自动进入下一区（未按会持续等待，按错会提示且不计入校准）。在参数页勾选分区可只优化部分区域。
       </p>
+      <div
+        id="curva-cal-track"
+        class="curva-cal-track"
+        data-cap="touch-curva"
+        role="radiogroup"
+        aria-label="Curva 校准轨道"
+      >
+        <label class="cal-track-option" data-track="l1"
+          ><input type="radio" name="curva-cal-track" value="l1" checked disabled /><span
+            class="cal-track-body"
+            ><span class="cal-track-head"
+              ><b>L1 90 秒快校</b><span class="cal-track-tag">日常</span></span
+            ><small
+              >3 秒零漂复位 → 戴常用手套拍打 / 划星核对 d/T 裕量 → T<sub>on</sub>
+              每次最多 ±25%</small
+            ></span
+          ></label
+        ><label class="cal-track-option" data-track="l2"
+          ><input type="radio" name="curva-cal-track" value="l2" disabled /><span
+            class="cal-track-body"
+            ><span class="cal-track-head"
+              ><b>L2 发货全校</b><span class="cal-track-tag">首次 / 发货</span></span
+            ><small
+              >10 s 空载体检 → 34 区单点标定 + 串扰诊断 → 写 Flash 可信参考 → 30 s
+              全屏 TEST 验收</small
+            ></span
+          ></label
+        >
+      </div>
+      <ol id="opt-v9-steps" class="opt-v9-steps" role="list" aria-label="V9 优化步骤" hidden>
+        <li data-step="idle">
+          <span class="opt-v9-step-no">1.</span> 空载 8s
+        </li>
+        <li data-step="center">
+          <span class="opt-v9-step-no">2.</span> 34 区中心
+        </li>
+        <li data-step="edge">
+          <span class="opt-v9-step-no">3.</span> A/B 16 区边缘 · 半轮
+        </li>
+        <li data-step="verify">
+          <span class="opt-v9-step-no">4.</span> 保存回读校验
+        </li>
+      </ol>
+      <details
+        id="opt-v9-settings"
+        class="opt-v9-settings"
+        data-cap="touch-prime"
+      >
+        <summary>
+          <span>前提设置</span
+          ><small id="opt-v9-summary">V9 默认预设 · 可直接开始</small>
+        </summary>
+        <div class="opt-v9-body">
+          <div class="opt-v9-table" role="group" aria-label="A–E 分区固定增益与余量">
+            <span class="opt-v9-th">分区</span
+            ><span class="opt-v9-th">固定增益</span
+            ><span class="opt-v9-th">倍率</span
+            ><span class="opt-v9-th">阈值余量</span>
+            <span class="opt-v9-group"><i class="zone-dot" data-group="A"></i>A</span
+            ><label class="opt-v9-check"
+              ><input id="opt-gain-on-A" type="checkbox" data-group="A" /><span
+                class="visually-hidden"
+                >A 区固定增益</span
+              ></label
+            ><label class="opt-v9-num"
+              ><input id="opt-gain-A" type="number" min="1" max="25.5" step="0.1" value="1.0" data-group="A" aria-label="A 区增益倍率" /><small>×</small></label
+            ><label class="opt-v9-num"
+              ><input id="opt-margin-A" type="number" min="0" max="99" step="1" value="55" data-group="A" aria-label="A 区阈值余量" /><small>%</small></label
+            >
+            <span class="opt-v9-group"><i class="zone-dot" data-group="B"></i>B</span
+            ><label class="opt-v9-check"
+              ><input id="opt-gain-on-B" type="checkbox" data-group="B" /><span
+                class="visually-hidden"
+                >B 区固定增益</span
+              ></label
+            ><label class="opt-v9-num"
+              ><input id="opt-gain-B" type="number" min="1" max="25.5" step="0.1" value="1.0" data-group="B" aria-label="B 区增益倍率" /><small>×</small></label
+            ><label class="opt-v9-num"
+              ><input id="opt-margin-B" type="number" min="0" max="99" step="1" value="35" data-group="B" aria-label="B 区阈值余量" /><small>%</small></label
+            >
+            <span class="opt-v9-group"><i class="zone-dot" data-group="C"></i>C</span
+            ><label class="opt-v9-check"
+              ><input id="opt-gain-on-C" type="checkbox" data-group="C" /><span
+                class="visually-hidden"
+                >C 区固定增益</span
+              ></label
+            ><label class="opt-v9-num"
+              ><input id="opt-gain-C" type="number" min="1" max="25.5" step="0.1" value="1.0" data-group="C" aria-label="C 区增益倍率" /><small>×</small></label
+            ><label class="opt-v9-num"
+              ><input id="opt-margin-C" type="number" min="0" max="99" step="1" value="15" data-group="C" aria-label="C 区阈值余量" /><small>%</small></label
+            >
+            <span class="opt-v9-group"><i class="zone-dot" data-group="D"></i>D</span
+            ><label class="opt-v9-check"
+              ><input id="opt-gain-on-D" type="checkbox" data-group="D" /><span
+                class="visually-hidden"
+                >D 区固定增益</span
+              ></label
+            ><label class="opt-v9-num"
+              ><input id="opt-gain-D" type="number" min="1" max="25.5" step="0.1" value="1.0" data-group="D" aria-label="D 区增益倍率" /><small>×</small></label
+            ><label class="opt-v9-num"
+              ><input id="opt-margin-D" type="number" min="0" max="99" step="1" value="50" data-group="D" aria-label="D 区阈值余量" /><small>%</small></label
+            >
+            <span class="opt-v9-group"><i class="zone-dot" data-group="E"></i>E</span
+            ><label class="opt-v9-check"
+              ><input id="opt-gain-on-E" type="checkbox" data-group="E" /><span
+                class="visually-hidden"
+                >E 区固定增益</span
+              ></label
+            ><label class="opt-v9-num"
+              ><input id="opt-gain-E" type="number" min="1" max="25.5" step="0.1" value="1.0" data-group="E" aria-label="E 区增益倍率" /><small>×</small></label
+            ><label class="opt-v9-num"
+              ><input id="opt-margin-E" type="number" min="0" max="99" step="1" value="40" data-group="E" aria-label="E 区阈值余量" /><small>%</small></label
+            >
+          </div>
+          <div class="opt-v9-row">
+            <button id="opt-gain-restore" type="button" class="prime-edit" disabled>
+              恢复当前值
+            </button>
+            <small class="hint"
+              >取各分区当前增益中位数填入倍率，不会自动勾选。</small
+            >
+          </div>
+          <div class="opt-v9-row">
+            <label class="opt-v9-toggle"
+              ><input id="opt-edge-recheck" type="checkbox" checked /><span
+                >A/B 边缘二次校准（半轮）</span
+              ></label
+            ><label class="opt-v9-num"
+              >二次余量<input id="opt-edge-margin" type="number" min="0" max="99" step="1" value="10" /><small>%</small></label
+            >
+            <button id="opt-v9-reset" type="button" class="text-button">
+              恢复默认预设
+            </button>
+          </div>
+        </div>
+      </details>
       <div id="opt-live" class="opt-live is-waiting" hidden>
         <div class="opt-live-head">
           <span id="opt-feedback" role="status" aria-live="polite">等待按压…</span>
@@ -1730,6 +2590,52 @@
         ><button id="opt-skip" hidden>跳过此区</button
         ><button id="opt-start" class="primary">开始</button
         ><button id="opt-apply" class="primary" hidden>应用并保存</button>
+      </div>
+    </dialog>
+    <!-- Curva zero-drift (spec §2.2): 3 s "hands off" countdown, then a
+         confirmed-empty 16-frame baseline. data-phase: idle | counting |
+         sampling | ok | fail. Failed zones come from cal_fault_mask. -->
+    <dialog
+      id="curva-zero-drift-dialog"
+      class="studio-dialog curva-ito-dialog curva-zd-dialog"
+      aria-labelledby="curva-zd-title"
+      data-phase="idle"
+    >
+      <div class="card-heading">
+        <div>
+          <span class="page-badge">确认空载 16 帧</span>
+          <h2 id="curva-zd-title">零漂复位</h2>
+        </div>
+        <span id="curva-zd-phase" class="pill">准备</span>
+      </div>
+      <div class="zd-stage">
+        <div class="zd-ring" aria-hidden="true">
+          <span id="curva-zd-countdown" class="zd-countdown">3</span>
+        </div>
+        <div class="zd-copy">
+          <strong id="curva-zd-prompt" role="status" aria-live="assertive"
+            >请双手离开面板</strong
+          >
+          <p class="hint">
+            倒计时结束后固件确认 16 帧空载才写入新基线；任一区 16 帧极差超过
+            T/2 即判为失败并保留旧基线。
+          </p>
+        </div>
+      </div>
+      <label class="zd-save-ref"
+        ><input id="curva-zd-save-ref" type="checkbox" disabled /><span
+          >同时写入 Flash 可信空载参考（发货 / 换线后再勾选）</span
+        ></label
+      >
+      <div id="curva-zd-result" class="zd-result" hidden>
+        <p id="curva-zd-result-text"></p>
+        <ul id="curva-zd-faults" class="zd-faults" role="list"></ul>
+      </div>
+      <div class="dialog-actions">
+        <button id="curva-zd-cancel" type="button">取消</button
+        ><button id="curva-zd-start" type="button" class="primary" disabled>
+          开始 3 秒倒计时
+        </button>
       </div>
     </dialog>
     <dialog
@@ -1862,6 +2768,134 @@
         <button id="color-cancel">取消</button
         ><button id="color-confirm" class="primary">使用颜色</button>
       </div>
+    </dialog>
+    <!-- ArcDeck Studio self-update (§四): opened from the badge or banner. -->
+    <dialog
+      id="studio-update-dialog"
+      class="studio-dialog update-dialog"
+      aria-labelledby="studio-update-title"
+    >
+      <span id="studio-update-drill" class="drill-watermark" aria-hidden="true" hidden
+        >演练</span
+      >
+      <div class="card-heading">
+        <div>
+          <span class="page-badge">ArcDeck Studio</span>
+          <h2 id="studio-update-title">上位机更新</h2>
+        </div>
+        <span id="studio-update-state" class="pill" data-state="latest">已是最新</span>
+      </div>
+      <div class="version-line">
+        <div>
+          <span>当前版本</span><strong id="studio-update-current">0.1.0-alpha.13</strong>
+        </div>
+        <span class="version-arrow" aria-hidden="true">→</span>
+        <div>
+          <span>最新版本</span><strong id="studio-update-latest">—</strong>
+        </div>
+      </div>
+      <p id="studio-update-meta" class="hint"></p>
+      <section class="fw-changelog" aria-labelledby="studio-changelog-title">
+        <h3 id="studio-changelog-title">更新日志</h3>
+        <ul id="studio-update-changelog" class="update-changelog"></ul>
+      </section>
+      <ol
+        id="studio-update-stages"
+        class="update-stages"
+        aria-label="更新进度：下载、校验、准备重启"
+        hidden
+      ></ol>
+      <p id="studio-update-status" class="hint" role="status" aria-live="polite"></p>
+      <p class="hint">
+        用户配置、校准基准与备份保存在 %LOCALAPPDATA%\ArcDeck，更新不会丢失；新版本连续启动失败会自动回滚。
+      </p>
+      <div class="dialog-actions">
+        <button id="studio-update-close" type="button">稍后更新</button
+        ><button id="studio-update-start" type="button" class="primary">立即更新</button>
+      </div>
+    </dialog>
+    <!-- Firmware version history (reversible downgrade): right drawer in
+         landscape, bottom drawer in portrait. -->
+    <dialog
+      id="fw-history-drawer"
+      class="studio-dialog fw-history-drawer"
+      aria-labelledby="fw-history-title"
+    >
+      <div class="card-heading">
+        <div>
+          <span class="page-badge">可逆降级</span>
+          <h2 id="fw-history-title">固件版本历史</h2>
+        </div>
+        <button
+          id="fw-history-close"
+          type="button"
+          class="icon-button"
+          title="关闭版本历史"
+          aria-label="关闭版本历史"
+        >
+          ✕
+        </button>
+      </div>
+      <p id="fw-history-device" class="hint"></p>
+      <ul id="fw-history-list" class="fw-history-list" role="list"></ul>
+      <p class="hint">
+        只列出最新已签名清单中的版本；低于最低可降级版本的固件与当前硬件修订不兼容，不可选择。
+      </p>
+    </dialog>
+    <!-- Second confirmation before any online flash (§3.2 危险操作). -->
+    <dialog
+      id="fw-flash-confirm"
+      class="studio-dialog fw-flash-confirm"
+      aria-labelledby="fw-confirm-title"
+      data-mode="update"
+    >
+      <div class="card-heading">
+        <div>
+          <span class="page-badge">二次确认</span>
+          <h2 id="fw-confirm-title">在线更新固件</h2>
+        </div>
+        <span id="fw-confirm-version" class="pill">v0.0.0</span>
+      </div>
+      <p id="fw-confirm-summary"></p>
+      <div id="fw-confirm-downgrade" class="fw-downgrade-warn" role="note" hidden>
+        <strong>降级提示</strong>
+        <p>
+          降级会写入较旧的固件，新版本专属的设置项可能被重置。刷写前 Studio
+          会按序列号自动备份当前配置，并优先恢复该版本的本地快照。
+        </p>
+        <button id="fw-confirm-export" type="button">一键导出配置</button>
+      </div>
+      <label class="setting-check"
+        ><input id="fw-confirm-ack" type="checkbox" /><span
+          ><strong id="fw-confirm-ack-text">我已确认写入期间不会拔线或断电</strong
+          ><small
+            >设备会自动重启进入 BOOTSEL，写入后自动重连并核对型号与版本。</small
+          ></span
+        ></label
+      >
+      <p class="hint">取消不会更改设备固件或配置。</p>
+      <div class="dialog-actions">
+        <button id="fw-confirm-cancel" type="button" autofocus>取消</button
+        ><button id="fw-confirm-go" type="button" class="primary" disabled>
+          开始更新
+        </button>
+      </div>
+    </dialog>
+    <!-- "请勿拔线": modal while the board is flashed and re-verified; Esc is
+         swallowed, navigation and window close are blocked by renderer.js. -->
+    <dialog
+      id="fw-flash-lock"
+      class="studio-dialog fw-flash-lock"
+      aria-labelledby="fw-flash-lock-title"
+      aria-describedby="fw-flash-lock-text"
+    >
+      <span id="fw-flash-lock-drill" class="drill-watermark" aria-hidden="true" hidden
+        >演练</span
+      >
+      <span class="fw-lock-icon" aria-hidden="true">!</span>
+      <h2 id="fw-flash-lock-title">请勿拔线</h2>
+      <p id="fw-flash-lock-text">正在写入固件，完成重连验证前请不要拔线、断电或关闭 Studio。</p>
+      <ol id="fw-flash-lock-stages" class="update-stages is-compact" aria-label="更新进度"></ol>
     </dialog>
     <script src="ui-model.js"></script>
     <script src="color-model.js"></script>

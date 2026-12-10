@@ -9,6 +9,7 @@ namespace arcdeck {
 
 using Path = std::filesystem::path;
 Bytes read_file(const Path &path, size_t limit);
+uint32_t update_crc32(std::span<const uint8_t> data);
 std::string file_text(const Path &path, size_t limit);
 std::string digest(std::span<const uint8_t> bytes, const wchar_t *algorithm);
 inline std::string sha256(std::span<const uint8_t> bytes) { return digest(bytes, L"SHA256"); }

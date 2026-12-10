@@ -26,7 +26,9 @@ using Microsoft::WRL::ComPtr;
 constexpr wchar_t page[] = L"https://app.arcdeck/index.html";
 constexpr wchar_t window_class[] = L"ArcDeckStudioHost";
 constexpr UINT outgoing_message = WM_APP + 1;
+constexpr UINT file_message = WM_APP + 2;
 constexpr UINT startup_timer = 1;
+constexpr UINT health_timer = 2;
 constexpr size_t max_request = 4 * 1024 * 1024;
 
 template<class Interface, class Fn, class... Args>
@@ -108,14 +110,26 @@ class StudioHost {
   ComPtr<ICoreWebView2Controller> controller_;
   ComPtr<ICoreWebView2> view_;
   Path assets_, helper_;
-  bool smoke_, navigated_{}, hello_{}, inventory_{};
+  bool smoke_, navigated_{}, hello_{}, inventory_{}, healthy_{};
+  std::string health_attempt_;
   int exit_code_{1};
-  std::atomic<bool> busy_{};
+  std::atomic<bool> busy_{}, updating_{};
   std::mutex mutex_;
   std::condition_variable_any ready_;
   std::deque<std::string> incoming_;
   struct Outgoing { Json message; std::string checked_op; };
   std::deque<Outgoing> outgoing_;
+  struct FileResult { Path path; std::string error; };
+  struct FileRequest {
+    uint32_t request_id;
+    uint64_t connection_generation;
+    std::string op;
+    FileOperation operation;
+    std::optional<FileResult> result;
+  };
+  std::optional<FileRequest> file_;
+  FilePicker picker_;
+  bool showing_picker_{}, closing_{};
   std::jthread worker_;
 
   void queue(Json message, std::string checked_op = {}) {
@@ -127,46 +141,144 @@ class StudioHost {
   }
 
   void event(const char *op, Json value) {
+    if (std::string_view(op) == "update-result" && !value.get("jobId").null()) updating_.store(false);
     queue(Object{{"v", 1}, {"t", "evt"}, {"op", op}, {"data", std::move(value)}});
+  }
+
+  void error_response(uint32_t id, const char *message, const char *code = nullptr) {
+    Object error{{"message", message}};
+    if (code) error["code"] = code;
+    queue(Object{{"v", 1}, {"t", "res"}, {"id", id}, {"ok", false}, {"error", std::move(error)}});
+  }
+
+  void post_file(FileRequest request) {
+    const auto id = request.request_id;
+    std::lock_guard guard(mutex_);
+    if (closing_) throw std::runtime_error("窗口已关闭");
+    file_ = std::move(request);
+    if (!PostMessageW(window_, file_message, id, 0)) {
+      file_.reset();
+      throw std::runtime_error("无法投递文件选择请求");
+    }
+  }
+
+  void show_file(uint32_t id) {
+    FileDialogSpec spec{};
+    {
+      std::lock_guard guard(mutex_);
+      if (showing_picker_ || closing_ || !file_ || file_->request_id != id || file_->result) return;
+      spec = file_->operation.dialog;
+    }
+    showing_picker_ = true;
+    FileResult result;
+    try { result.path = picker_.show(window_, spec); }
+    catch (const std::exception &e) { result.error = e.what(); }
+    showing_picker_ = false;
+    {
+      std::lock_guard guard(mutex_);
+      if (!file_ || file_->request_id != id) return;
+      file_->result = closing_ ? FileResult{} : std::move(result);
+    }
+    ready_.notify_one();
+  }
+
+  void close_window(HWND hwnd) {
+    bool pending;
+    {
+      std::lock_guard guard(mutex_);
+      pending = file_.has_value();
+      if (updating_.load() || (!pending && busy_.load())) return;
+      closing_ = true;
+      if (pending && !showing_picker_ && file_->operation.resume)
+        file_->result = FileResult{};
+    }
+    if (showing_picker_) picker_.cancel();
+    else if (pending) ready_.notify_one();
+    else DestroyWindow(hwnd);
   }
 
   void run(std::stop_token stop) {
     const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(com)) { event("fault", "无法初始化 Windows 原生服务"); return; }
     {
-      StudioBackend backend(window_, helper_, [&](const char *op, Json data) { event(op, std::move(data)); });
+      StudioBackend backend(window_, helper_, assets_.parent_path(),
+                            [&](const char *op, Json data) { event(op, std::move(data)); });
       while (!stop.stop_requested()) {
         std::string message;
+        std::optional<FileRequest> completed;
         {
           std::unique_lock guard(mutex_);
-          ready_.wait_for(guard, stop, std::chrono::milliseconds(5), [&] { return !incoming_.empty(); });
-          if (!incoming_.empty() && !stop.stop_requested()) {
+          ready_.wait_for(guard, stop, std::chrono::milliseconds(5), [&] {
+            return (file_ && file_->result) || (!closing_ && !incoming_.empty());
+          });
+          if (stop.stop_requested()) break;
+          if (file_ && file_->result) {
+            completed.emplace(FileRequest{file_->request_id, file_->connection_generation, file_->op,
+                                          std::move(file_->operation), std::move(file_->result)});
+            file_->operation.resume = {};
+            file_->result.reset();
+            busy_.store(true);
+          } else if (!closing_ && !incoming_.empty()) {
             message = std::move(incoming_.front());
             incoming_.pop_front();
             busy_.store(true);
           }
         }
-        if (stop.stop_requested()) break;
-        if (!message.empty()) {
+        if (completed) {
+          const auto id = completed->request_id;
+          try {
+            auto &result = *completed->result;
+            if (!result.error.empty()) throw std::runtime_error(result.error);
+            if (!result.path.empty() && completed->connection_generation != backend.connection_generation())
+              throw std::runtime_error("连接已变化，请重新发起文件操作");
+            queue(Object{{"v", 1}, {"t", "res"}, {"id", id}, {"ok", true},
+                         {"result", completed->operation.resume(result.path)}}, smoke_ ? completed->op : "");
+          } catch (const std::exception &e) { error_response(id, e.what()); }
+          {
+            std::lock_guard guard(mutex_);
+            file_.reset();
+            busy_.store(false);
+            if (closing_) PostMessageW(window_, WM_CLOSE, 0, 0);
+          }
+        } else if (!message.empty()) {
           uint32_t id{};
-          bool responded = false;
+          bool responded = false, starting_update = false;
           try {
             const auto request = Json::parse(message);
             if (request.get("v").integer() == 1 && request.get("t").string() == "req") {
               id = request.get("id").integer(1);
               const auto op = request.get("op").string();
+              if (op == "studio-update-start" || op == "firmware-online-flash") {
+                std::lock_guard guard(mutex_);
+                if (file_ || updating_.exchange(true))
+                  throw UpdateFailure("busy", "另一个文件操作或更新任务正在运行");
+                starting_update = true;
+              }
               const auto respond = [&](Json result) {
                 if (responded) return;
                 responded = true;
                 queue(Object{{"v", 1}, {"t", "res"}, {"id", id}, {"ok", true}, {"result", std::move(result)}},
-                      smoke_ ? op : "");
+                      op == "hello" || op == "inventory" ? op : "");
               };
-              respond(backend.dispatch(op, request.get("args"), respond));
+              if (backend.picks_file(op)) {
+                bool pending;
+                {
+                  std::lock_guard guard(mutex_);
+                  pending = file_.has_value();
+                }
+                if (pending) error_response(id, "busy", "busy");
+                else post_file({id, backend.connection_generation(), op,
+                                backend.prepare_file(op, request.get("args")), {}});
+              } else {
+                respond(backend.dispatch(op, request.get("args"), respond, stop));
+              }
             }
+          } catch (const UpdateFailure &e) {
+            if (starting_update && !responded) updating_.store(false);
+            if (id && !responded) error_response(id, e.what(), e.code);
           } catch (const std::exception &e) {
-            if (id && !responded)
-              queue(Object{{"v", 1}, {"t", "res"}, {"id", id}, {"ok", false},
-                           {"error", Object{{"message", e.what()}}}});
+            if (starting_update && !responded) updating_.store(false);
+            if (id && !responded) error_response(id, e.what());
           }
           busy_.store(false);
         }
@@ -202,9 +314,20 @@ class StudioHost {
       if (msg.checked_op == "hello") hello_ = true;
       if (msg.checked_op == "inventory") inventory_ = true;
     }
-    if (smoke_ && navigated_ && hello_ && inventory_) {
+    acknowledge_ready();
+  }
+
+  void acknowledge_ready() {
+    if (!navigated_ || !hello_ || !inventory_) return;
+    if (smoke_) {
       exit_code_ = 0;
       DestroyWindow(window_);
+    } else if (!healthy_) {
+      try {
+        write_studio_health(health_attempt_);
+        healthy_ = true;
+        KillTimer(window_, health_timer);
+      } catch (const std::exception &) { SetTimer(window_, health_timer, 500, nullptr); }
     }
   }
 
@@ -277,10 +400,8 @@ class StudioHost {
           ShowWindow(window_, SW_SHOWNORMAL);
           UpdateWindow(window_);
           event("window-state", Object{{"maximized", bool(IsZoomed(window_))}});
-        } else if (hello_ && inventory_) {
-          exit_code_ = 0;
-          DestroyWindow(window_);
         }
+        acknowledge_ready();
         return S_OK;
       });
     if (FAILED(view_->add_NavigationStarting(navigate.Get(), &token)) ||
@@ -313,16 +434,30 @@ class StudioHost {
       }
       case WM_TIMER:
         if (wp == startup_timer) { host->error(L"ArcDeck Studio 初始化超时，请重新启动。"); return 0; }
+        if (wp == health_timer) { host->acknowledge_ready(); return 0; }
         break;
       case outgoing_message:
         host->flush();
         return 0;
-      case WM_CLOSE:
-        if (host->busy_.load()) return 0;
+      case file_message:
+        host->show_file(uint32_t(wp));
+        return 0;
+      case studio_update_exit_message:
+        host->flush();
         DestroyWindow(hwnd);
         return 0;
+      case WM_CLOSE:
+        host->close_window(hwnd);
+        return 0;
       case WM_DESTROY:
+        {
+          std::lock_guard guard(host->mutex_);
+          host->closing_ = true;
+          host->file_.reset();
+        }
+        host->picker_.cancel();
         KillTimer(hwnd, startup_timer);
+        KillTimer(hwnd, health_timer);
         PostQuitMessage(host->exit_code_);
         return 0;
       default: break;
@@ -331,8 +466,9 @@ class StudioHost {
   }
 
 public:
-  StudioHost(Path assets, Path helper, bool smoke)
-    : assets_(std::move(assets)), helper_(std::move(helper)), smoke_(smoke) {}
+  StudioHost(Path assets, Path helper, bool smoke, std::string health_attempt)
+    : assets_(std::move(assets)), helper_(std::move(helper)), smoke_(smoke),
+      health_attempt_(std::move(health_attempt)) {}
 
   int open(HINSTANCE instance, decltype(&CreateCoreWebView2EnvironmentWithOptions) create, const Path &profile) {
     WNDCLASSEXW type{};
@@ -389,8 +525,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   int argc{};
   auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   const bool smoke = argv && argc == 2 && std::wstring_view(argv[1]) == L"--smoke-test";
-  if (argv) LocalFree(argv);
+  struct Args { LPWSTR *value; ~Args() { if (value) LocalFree(value); } } args{argv};
   try {
+    std::string health_attempt;
+    if (argv && argc == 3 && std::wstring_view(argv[1]) == L"--update-health") {
+      health_attempt = utf8(argv[2]);
+      if (!valid_update_token(health_attempt)) throw std::runtime_error("更新启动令牌无效");
+    }
     const auto directory = exe_path();
     const auto loader_path = directory / L"WebView2Loader.dll";
     const auto loader = LoadLibraryExW(loader_path.c_str(), nullptr,
@@ -406,7 +547,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!std::filesystem::is_regular_file(assets / L"index.html")) throw std::runtime_error("ArcDeck Studio 的 web 资源缺失");
     const auto profile = app_data() / L"WebView2";
     std::filesystem::create_directories(profile);
-    StudioHost host(assets, directory / L"ArcDeckPortHelper.exe", smoke);
+    StudioHost host(assets, directory / L"ArcDeckPortHelper.exe", smoke, std::move(health_attempt));
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
       throw std::runtime_error("无法初始化 Windows 窗口服务");
     struct ComScope { ~ComScope() { CoUninitialize(); } } com;

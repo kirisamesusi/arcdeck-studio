@@ -12,6 +12,8 @@ using PrimePacket = std::array<uint8_t, 64>;
 Json prime_json(const Prime &prime);
 Prime prime_by_hid(const std::wstring &path);
 Array a_delays(std::span<const uint8_t> reply);
+bool prime_reply_complete(uint8_t command, std::span<const uint8_t> data);
+uint8_t prime_memory_class(size_t size);
 
 class PrimeChannel {
   Prime device_;

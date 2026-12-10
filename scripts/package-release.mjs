@@ -10,6 +10,8 @@
 //   --subset-noto     subset NotoSansSC.woff2 to GB2312 + UI text (fontTools)
 //   --allow-missing   keep the incomplete staging folder for inspection when
 //                     required artifacts are missing (exit code stays non-zero)
+//   --allow-stale-firmware  only warn (instead of failing) when a picked UF2
+//                     is older than the newest file under firmware/src
 //
 // The package is assembled in release/ArcDeckStudio-win64.staging/ and only
 // replaces release/ArcDeckStudio-win64/ after every gate has passed, so a
@@ -69,6 +71,7 @@ const LEGACY_TEXT =
   /CurvaComHelper|CurvaStudio|curva-rp2040-zero|curva-studio|window\.curva\b|Curva(Topology|UI|Color)\b|CURVA\.UF2/;
 const fontSrc = path.join(root, "desktop", "src", "fonts");
 const fontLicenses = path.join(root, "licenses", "fonts");
+const updaterExe = path.join(root, "io", "out", "ArcDeckUpdater.exe");
 
 const log = (...m) => console.log("[package]", ...m);
 const missing = [];
@@ -94,6 +97,10 @@ function assets() {
     [path.join(root, "io", "out", "arcdeck_io.dll"), "arcdeck_io.dll"],
     [path.join(root, "desktop", "native", "bin", "ArcDeckDiscover.exe"), "ArcDeckDiscover.exe"],
     [path.join(root, "desktop", "native", "bin", "ArcDeckPortHelper.exe"), "ArcDeckPortHelper.exe"],
+    // Self-updater: optional until io/ produces it, then shipped automatically
+    // (copied, listed in release-manifest.json, checked by --verify and the
+    // 15 MB size gate like every other file).
+    ...(fs.existsSync(updaterExe) ? [[updaterExe, "ArcDeckUpdater.exe"]] : []),
     ...FRONTEND.map((name) => [path.join(root, "desktop", "src", name), path.join("app", name)]),
     ...CARDS.map((name) => [
       path.join(root, "desktop", "src", "cards", name),
@@ -140,6 +147,10 @@ function walk(dir) {
   });
 }
 const sizeOf = (dir) => walk(dir).reduce((n, f) => n + fs.statSync(f).size, 0);
+// The single source of the release version (written into and verified
+// against release-manifest.json).
+const desktopVersion = () =>
+  JSON.parse(fs.readFileSync(path.join(root, "desktop", "package.json"), "utf8")).version;
 // Native outputs older than any of their sources would ship yesterday's host
 // (e.g. without rolePreflight / bootselVerify): those need --build first.
 function staleNative() {
@@ -156,11 +167,51 @@ function staleNative() {
   return [
     [path.join(root, "io", "out", "ArcDeckStudio.exe"), ioTime],
     [path.join(root, "io", "out", "arcdeck_io.dll"), ioTime],
+    [updaterExe, ioTime],
     [path.join(nativeDir, "bin", "ArcDeckDiscover.exe"), ioTime],
     [path.join(nativeDir, "bin", "ArcDeckPortHelper.exe"), csTime],
   ]
     .filter(([bin, source]) => fs.existsSync(bin) && fs.statSync(bin).mtimeMs < source)
     .map(([bin]) => `${rel(bin)} is older than its sources; run with --build`);
+}
+// P2-06: a UF2 older than any firmware build input would ship firmware that
+// misses the latest change (e.g. a forgotten rebuild after a core.c fix or a
+// CMakeLists.txt / linker-script edit). --allow-stale-firmware downgrades
+// this gate to a warning (e.g. right after a fresh git checkout reset every
+// mtime).
+const firmwareDir = path.join(root, "firmware");
+const firmwareSrc = path.join(firmwareDir, "src");
+// Build files next to firmware/src (firmware/build/ holds outputs, not inputs).
+const FIRMWARE_BUILD_FILE = /^CMakeLists\.txt$|\.(cmake|ld|py)$/i;
+function firmwareInputs() {
+  const files = fs.existsSync(firmwareSrc) ? walk(firmwareSrc) : [];
+  if (fs.existsSync(firmwareDir))
+    for (const e of fs.readdirSync(firmwareDir, { withFileTypes: true }))
+      if (e.isFile() && FIRMWARE_BUILD_FILE.test(e.name)) files.push(path.join(firmwareDir, e.name));
+  return files;
+}
+function staleFirmware(images) {
+  let newest = null;
+  for (const f of firmwareInputs()) {
+    const t = fs.statSync(f).mtimeMs;
+    if (!newest || t > newest.t) newest = { f, t };
+  }
+  if (!newest) return [];
+  return images
+    .filter(({ source }) => fs.existsSync(source) && fs.statSync(source).mtimeMs < newest.t)
+    .map(
+      ({ source }) =>
+        `${rel(source)} is older than firmware source ${rel(newest.f)} ` +
+        `(${new Date(fs.statSync(source).mtimeMs).toISOString()} < ${new Date(newest.t).toISOString()}); ` +
+        "rebuild the firmware (powershell -File scripts/build-firmware.ps1) before packaging",
+    );
+}
+function firmwareGate(images, sink) {
+  const stale = staleFirmware(images);
+  if (!stale.length) return;
+  if (args.has("--allow-stale-firmware"))
+    for (const s of stale) console.warn("[package] WARNING (--allow-stale-firmware):", s);
+  else sink.push(...stale);
 }
 
 // GB2312 level 1 + 2 hanzi and symbols, plus every character the UI uses.
@@ -346,6 +397,7 @@ function verify() {
   const noto = path.join(dest, "app", "fonts", "NotoSansSC.woff2");
   if (!fs.existsSync(noto)) stale.push("app/fonts/NotoSansSC.woff2: missing");
   const firmware = pickFirmware();
+  firmwareGate(firmware.images, stale);
   for (const { source, sidecar, entry } of firmware.images) {
     if (!sameFile(source, path.join(dest, "firmware", entry.file)))
       stale.push(`firmware/${entry.file}: differs from ${rel(source)}`);
@@ -362,10 +414,17 @@ function verify() {
   if (!fs.existsSync(fwManifest) || fs.readFileSync(fwManifest, "utf8") !== firmware.manifest)
     stale.push("firmware/firmware-manifest.json: does not list the current UF2 images");
   for (const m of missing) stale.push(`missing: ${m}`);
-  // release-manifest.json must describe exactly the files on disk.
+  // release-manifest.json must describe exactly the files on disk, and carry
+  // the version desktop/package.json declares now (a bump re-packages).
   let listed = [];
   try {
-    listed = JSON.parse(fs.readFileSync(path.join(dest, "release-manifest.json"), "utf8")).files;
+    const releaseManifest = JSON.parse(fs.readFileSync(path.join(dest, "release-manifest.json"), "utf8"));
+    listed = Array.isArray(releaseManifest.files) ? releaseManifest.files : [];
+    const version = desktopVersion();
+    if (releaseManifest.version !== version)
+      stale.push(
+        `release-manifest.json: version ${JSON.stringify(releaseManifest.version)} does not match desktop/package.json ${JSON.stringify(version)}`,
+      );
   } catch {
     stale.push("release-manifest.json: missing or unreadable");
   }
@@ -462,6 +521,7 @@ if (args.has("--subset-noto") || sizeOf(out) > NOTO_SUBSET_AT) {
 
 // ---- gates ----
 problems.push(...staleNative());
+firmwareGate(firmware.images, problems);
 for (const { entry } of firmware.images) problems.push(...checkSidecar(path.join(out, "firmware"), entry.file));
 for (const [name, bytes] of Object.entries(CUTE_FONTS)) {
   const a = path.join(fontSrc, name),
@@ -485,7 +545,7 @@ const manifestFiles = walk(out)
     sha256: sha256(f),
   }))
   .sort((a, b) => a.path.localeCompare(b.path));
-const version = JSON.parse(fs.readFileSync(path.join(root, "desktop", "package.json"), "utf8")).version;
+const version = desktopVersion();
 fs.writeFileSync(
   path.join(out, "release-manifest.json"),
   JSON.stringify(

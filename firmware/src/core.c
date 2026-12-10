@@ -2,12 +2,55 @@
 #include "board_pins.h"
 #include <math.h>
 #include <string.h>
+enum {
+  TOUCH_Q8 = 256,
+  CAL_TIMEOUT_MS = 200,
+  CAL_RETRY_MS = 1000,
+  CAL_BOOT_LIMIT_MS = 10000,
+  VALLEY_LOCK = 0x80,
+};
+#define ALL_ZONES ((UINT64_C(1) << CHANNELS) - 1)
+
 static uint16_t rd16(const uint8_t *p) {
   return (uint16_t)p[0] | (uint16_t)p[1] << 8;
 }
 static void wr16(uint8_t *p, uint16_t v) {
   p[0] = v;
   p[1] = v >> 8;
+}
+static uint32_t rd32(const uint8_t *p) {
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+         (uint32_t)p[3] << 24;
+}
+static void wr32(uint8_t *p, uint32_t v) {
+  for (unsigned i = 0; i < 4; i++)
+    p[i] = v >> (8 * i);
+}
+static bool map_valid(const uint8_t map[CHANNELS]) {
+  uint64_t seen = 0;
+  for (unsigned i = 0; i < CHANNELS; i++) {
+    if (map[i] >= CHANNELS || (seen & (UINT64_C(1) << map[i])))
+      return false;
+    seen |= UINT64_C(1) << map[i];
+  }
+  return true;
+}
+bool touch_config_valid(const Config *c) {
+  if (!map_valid(c->map))
+    return false;
+  for (unsigned i = 0; i < CHANNELS; i++)
+    if (!c->threshold[i])
+      return false;
+  return true;
+}
+bool touch_config_migrate_ito(Config *c) {
+  bool changed = false;
+  for (unsigned i = 0; i < CHANNELS; i++)
+    if (!c->threshold[i]) {
+      c->threshold[i] = 1;
+      changed = true;
+    }
+  return changed;
 }
 void config_defaults(Config *c) {
   memset(c, 0, sizeof(*c));
@@ -36,12 +79,8 @@ bool config_decode(Config *c, const uint8_t *p, size_t n) {
   if (n != CONFIG_SIZE || p[116] < 1 || p[116] > 2 || rd16(p + 117) > 0x3fff ||
       p[119] > 20 || p[120] > 1)
     return false;
-  uint64_t seen = 0;
-  for (int i = 0; i < 34; i++) {
-    if (p[68 + i] >= 34 || (seen & (1ull << p[68 + i])))
-      return false;
-    seen |= 1ull << p[68 + i];
-  }
+  if (!map_valid(p + 68))
+    return false;
   for (int i = 0; i < 14; i++)
     if (p[102 + i] > 0xdd)
       return false;
@@ -75,6 +114,32 @@ uint32_t crc32(const uint8_t *p, size_t n) {
   }
   return ~c;
 }
+bool touch_record_decode(TouchSettings *s, const uint8_t in[TOUCH_RECORD_SIZE]) {
+  if (memcmp(in, "CVT1", 4) || in[4] > TOUCH_ITO || in[5] > 1 ||
+      in[6] || in[7] || rd32(in + TOUCH_RECORD_SIZE - 4) !=
+                            crc32(in, TOUCH_RECORD_SIZE - 4))
+    return false;
+  TouchSettings next = {.mode = in[4], .have_ref = in[5]};
+  if (next.have_ref) {
+    for (unsigned p = 0; p < CHANNELS; p++) {
+      uint32_t value = rd32(in + 8 + 4 * p);
+      next.ref_base[p] = value <= INT32_MAX ? (int32_t)value
+                           : -1 - (int32_t)(UINT32_MAX - value);
+    }
+  }
+  *s = next;
+  return true;
+}
+void touch_record_encode(const TouchSettings *s, uint8_t out[TOUCH_RECORD_SIZE]) {
+  memset(out, 0, TOUCH_RECORD_SIZE);
+  memcpy(out, "CVT1", 4);
+  out[4] = s->mode;
+  out[5] = s->have_ref;
+  if (s->have_ref)
+    for (unsigned p = 0; p < CHANNELS; p++)
+      wr32(out + 8 + 4 * p, s->ref_base[p]);
+  wr32(out + TOUCH_RECORD_SIZE - 4, crc32(out, TOUCH_RECORD_SIZE - 4));
+}
 void touch_release(Touch *t) {
   memset(t->active, 0, 34);
   memset(t->held_frames, 0, sizeof t->held_frames);
@@ -84,6 +149,8 @@ void touch_release(Touch *t) {
   memset(t->cooldown, 0, sizeof t->cooldown);
   memset(t->release_count, 0, sizeof t->release_count);
   memset(t->recovery, 0, sizeof t->recovery);
+  memset(t->valley, 0, sizeof t->valley);
+  memset(t->below, 0, sizeof t->below);
   t->processed_frames = t->frames;
 }
 void touch_calibrate(Touch *t) {
@@ -92,27 +159,495 @@ void touch_calibrate(Touch *t) {
   touch_release(t);
   t->calibrated = true;
 }
+static bool have_ref(const Touch *t) {
+  return t->settings && t->settings->have_ref;
+}
+static bool reference_valid(int32_t value) {
+  return value >= TOUCH_Q8 && value <= (UINT16_MAX - 1) * TOUCH_Q8;
+}
+static bool raw_valid(uint16_t raw) {
+  return raw && raw < UINT16_MAX;
+}
+static uint64_t zone_bit(unsigned zone) {
+  return UINT64_C(1) << zone;
+}
+static bool zone_disabled(const Touch *t, const Config *c, unsigned i) {
+  return t->mode == TOUCH_ITO && c->threshold[i] == UINT16_MAX;
+}
+static void history_push(TouchHistory *h, const uint16_t raw[CHANNELS]) {
+  memcpy(h->raw[h->pos], raw, sizeof h->raw[0]);
+  h->pos = (h->pos + 1) % TOUCH_CAL_FRAMES;
+  if (h->count < TOUCH_CAL_FRAMES)
+    h->count++;
+}
+static void restore_reference(Touch *t) {
+  for (unsigned p = 0; p < CHANNELS; p++) {
+    int32_t base = t->settings->ref_base[p];
+    if (!reference_valid(base))
+      continue;
+    if (t->mode == TOUCH_ITO) {
+      t->base_q8[p] = base;
+      t->base_sources |= zone_bit(p);
+    } else {
+      t->baseline[p] = t->original[p] = (uint16_t)(base / TOUCH_Q8);
+    }
+  }
+  t->have_base = (t->base_sources & ~t->disabled_sources) != 0;
+  t->calibrated = t->mode != TOUCH_ITO;
+}
+static void start_cal_round(Touch *t, uint32_t now) {
+  t->cal_start_ms = now;
+  t->cal_n = 0;
+  t->calibrating = true;
+}
+static void clear_cal_faults(Touch *t) {
+  t->cal_fault_mask = 0;
+  memset(t->cal_fault_code, 0, sizeof t->cal_fault_code);
+}
+void touch_apply_config(Touch *t, const Config *c, uint32_t now) {
+  touch_release(t);
+  t->disabled_mask = t->disabled_sources = 0;
+  for (unsigned i = 0; i < CHANNELS; i++)
+    if (zone_disabled(t, c, i)) {
+      t->disabled_mask |= zone_bit(i);
+      t->disabled_sources |= zone_bit(c->map[i]);
+    }
+  t->have_base = (t->base_sources & ~t->disabled_sources) != 0;
+  t->recovery_history.count = 0;
+  clear_cal_faults(t);
+  if (t->disabled_mask == ALL_ZONES)
+    t->calibrating = t->cal_retry = false;
+  else if (t->calibrating)
+    start_cal_round(t, now);
+}
+bool touch_configure(Touch *t, const Config *c, const TouchSettings *s,
+                     uint32_t now) {
+  return touch_configure_mode(t, c, s, s->mode, now);
+}
+bool touch_configure_mode(Touch *t, const Config *c, const TouchSettings *s,
+                          uint8_t mode, uint32_t now) {
+  if (mode > TOUCH_ITO ||
+      (mode == TOUCH_ITO ? !touch_config_valid(c) : !map_valid(c->map)))
+    return false;
+  t->settings = s;
+  t->mode = mode;
+  t->calibrated = t->have_base = t->have_confirmed = false;
+  t->cal_succeeded = t->cal_blocked = false;
+  t->calibrating = t->cal_retry = false;
+  t->base_sources = t->pending_sources = t->confirmed_sources = 0;
+  t->stream_seen = t->stream_lost = false;
+  t->stream_frames = t->frames;
+  memset(t->base_q8, 0, sizeof t->base_q8);
+  memset(t->baseline, 0, sizeof t->baseline);
+  touch_apply_config(t, c, now);
+  if (t->mode == TOUCH_ITO && s->have_ref) {
+    restore_reference(t);
+    t->pending_sources = ALL_ZONES & ~t->base_sources;
+    for (unsigned i = 0; i < CHANNELS; i++)
+      if (!(t->disabled_mask & zone_bit(i)) &&
+          (t->base_sources & zone_bit(c->map[i]))) {
+        t->cal_retry = true;
+        t->cal_boot_ms = now;
+        start_cal_round(t, now);
+        break;
+      }
+  }
+  return true;
+}
+void touch_start_calibration(Touch *t, uint32_t now) {
+  touch_release(t);
+  t->have_confirmed = t->cal_succeeded = t->cal_retry = false;
+  t->confirmed_sources = 0;
+  clear_cal_faults(t);
+  if (t->disabled_mask != ALL_ZONES)
+    start_cal_round(t, now);
+}
+static void cal_failed(Touch *t) {
+  t->calibrating = false;
+  if (t->cal_retry)
+    return;
+  if (have_ref(t)) {
+    restore_reference(t);
+    t->cal_blocked = false;
+  } else {
+    t->calibrated = t->have_base = false;
+    t->base_sources = 0;
+    t->cal_blocked = true;
+  }
+}
+static void cal_timeout(Touch *t) {
+  t->cal_fault_mask = ALL_ZONES & ~t->disabled_mask;
+  for (unsigned i = 0; i < CHANNELS; i++)
+    t->cal_fault_code[i] = t->disabled_mask & zone_bit(i)
+                               ? TOUCH_FAULT_OK : TOUCH_FAULT_TIMEOUT;
+  cal_failed(t);
+}
+bool touch_reference_for_save(const Touch *t, const Config *c,
+                              TouchSettings *next) {
+  if (!t->have_confirmed)
+    return false;
+  TouchSettings candidate = *next;
+  bool updated = false;
+  for (unsigned i = 0; i < CHANNELS; i++) {
+    unsigned p = c->map[i];
+    if (zone_disabled(t, c, i) || !(t->confirmed_sources & zone_bit(p)))
+      continue;
+    if (!reference_valid(t->confirmed_base[p]))
+      return false;
+    candidate.ref_base[p] = t->confirmed_base[p];
+    updated = true;
+  }
+  if (!updated)
+    return false;
+  candidate.have_ref = true;
+  *next = candidate;
+  return true;
+}
+void touch_poll(Touch *t, uint32_t now) {
+  if (t->stream_seen) {
+    uint32_t gap = now - t->stream_ms;
+    if (gap > 8 && !t->gap_8ms_seen) {
+      t->gap_8ms_seen = true;
+      t->gap_8ms_count++;
+      t->recovery_history.count = 0;
+      t->cal_n = 0;
+      memset(t->below, 0, sizeof t->below);
+    }
+    if (gap > 100 && !t->gap_100ms_seen) {
+      t->gap_100ms_seen = true;
+      t->gap_100ms_count++;
+      t->stream_lost = true;
+      memset(t->active, 0, sizeof t->active);
+      if (t->calibrating)
+        cal_timeout(t);
+    }
+  }
+  // A queued sample may have arrived just before an explicit calibration.
+  if (t->calibrating && (int32_t)(now - t->cal_start_ms) > CAL_TIMEOUT_MS)
+    cal_timeout(t);
+  if (t->cal_retry) {
+    if ((int32_t)(now - t->cal_boot_ms) >= CAL_BOOT_LIMIT_MS) {
+      if (t->calibrating && !t->cal_fault_mask)
+        cal_timeout(t);
+      t->calibrating = t->cal_retry = false; // Use the untouched Flash seed.
+    } else if (!t->calibrating && now - t->cal_start_ms >= CAL_RETRY_MS) {
+      start_cal_round(t, now);
+    }
+  }
+}
+void touch_stream_reset(Touch *t, uint32_t now) {
+  touch_poll(t, now);
+  touch_release(t);
+  if (t->calibrating)
+    cal_timeout(t);
+  t->stream_seen = false;
+  t->stream_lost = true;
+  t->stream_frames = t->frames;
+  t->recovery_history.count = 0;
+  if (t->mode != TOUCH_ITO)
+    t->calibrated = false;
+  t->last_frame_ms = now - 101;
+}
+static void calibrate_frame(Touch *t, const Config *c, uint32_t now) {
+  if ((int32_t)(now - t->cal_start_ms) < 0)
+    return;
+  for (unsigned i = 0; i < CHANNELS; i++) {
+    unsigned p = c->map[i];
+    if (zone_disabled(t, c, i) ||
+        (t->cal_retry && !reference_valid(t->settings->ref_base[p])))
+      continue;
+    uint16_t raw = t->raw[p];
+    if (!t->cal_n) {
+      t->cal_sum[p] = t->cal_lo[p] = t->cal_hi[p] = raw;
+    } else {
+      t->cal_sum[p] += raw;
+      if (raw < t->cal_lo[p])
+        t->cal_lo[p] = raw;
+      if (raw > t->cal_hi[p])
+        t->cal_hi[p] = raw;
+    }
+  }
+  if (++t->cal_n < TOUCH_CAL_FRAMES)
+    return;
+  clear_cal_faults(t);
+  int32_t mean[CHANNELS] = {0};
+  uint64_t sources = 0;
+  for (unsigned i = 0; i < CHANNELS; i++) {
+    unsigned p = c->map[i];
+    if (zone_disabled(t, c, i) ||
+        (t->cal_retry && !reference_valid(t->settings->ref_base[p])))
+      continue;
+    sources |= zone_bit(p);
+    unsigned half = c->threshold[i] / 2u;
+    mean[p] = (int32_t)(t->cal_sum[p] * (TOUCH_Q8 / TOUCH_CAL_FRAMES));
+    int32_t tolerance = (int32_t)half * TOUCH_Q8;
+    int32_t delta = t->cal_retry ? mean[p] - t->settings->ref_base[p] : 0;
+    if (!raw_valid(t->cal_lo[p]) || !raw_valid(t->cal_hi[p]))
+      t->cal_fault_code[i] = TOUCH_FAULT_BAD_VALUE;
+    else if ((unsigned)(t->cal_hi[p] - t->cal_lo[p]) > half)
+      t->cal_fault_code[i] = TOUCH_FAULT_RANGE;
+    else if (delta < -tolerance || delta > tolerance)
+      t->cal_fault_code[i] = TOUCH_FAULT_DRIFT;
+    if (t->cal_fault_code[i])
+      t->cal_fault_mask |= zone_bit(i);
+  }
+  if (t->cal_fault_mask) {
+    cal_failed(t);
+    return;
+  }
+  for (unsigned p = 0; p < CHANNELS; p++)
+    if (sources & zone_bit(p)) {
+      if (t->mode == TOUCH_ITO)
+        t->base_q8[p] = mean[p];
+      else
+        t->baseline[p] = t->original[p] = (uint16_t)(mean[p] / TOUCH_Q8);
+    }
+  t->base_sources |= sources;
+  t->pending_sources &= ~sources;
+  t->have_base = (t->base_sources & ~t->disabled_sources) != 0;
+  t->calibrated = t->mode != TOUCH_ITO;
+  if (!t->cal_retry) {
+    memcpy(t->confirmed_base, mean, sizeof mean);
+    t->confirmed_sources = sources;
+    t->have_confirmed = sources != 0;
+  }
+  t->calibrating = t->cal_retry = t->cal_blocked = false;
+  t->cal_success_ms = now;
+  t->cal_succeeded = true;
+}
+static void recover_references(Touch *t, const Config *c) {
+  TouchHistory *h = &t->recovery_history;
+  history_push(h, t->raw);
+  if (h->count < TOUCH_CAL_FRAMES)
+    return;
+  for (unsigned i = 0; i < CHANNELS; i++) {
+    unsigned p = c->map[i];
+    uint64_t bit = zone_bit(p);
+    if (!(t->pending_sources & bit) || zone_disabled(t, c, i))
+      continue;
+    uint16_t lo = UINT16_MAX, hi = 0;
+    uint32_t sum = 0;
+    for (unsigned j = 0; j < TOUCH_CAL_FRAMES; j++) {
+      uint16_t raw = h->raw[j][p];
+      if (raw < lo)
+        lo = raw;
+      if (raw > hi)
+        hi = raw;
+      sum += raw;
+    }
+    if (!raw_valid(lo) || !raw_valid(hi) ||
+        (unsigned)(hi - lo) > c->threshold[i] / 2u)
+      continue;
+    t->base_q8[p] = (int32_t)(sum * (TOUCH_Q8 / TOUCH_CAL_FRAMES));
+    t->base_sources |= bit;
+    t->pending_sources &= ~bit;
+    t->have_base = true;
+  }
+}
+static void ito_touch(Touch *t, const Config *c) {
+  for (unsigned i = 0; i < CHANNELS; i++) {
+    unsigned p = c->map[i];
+    if (zone_disabled(t, c, i) || !(t->base_sources & zone_bit(p)) ||
+        !raw_valid(t->raw[p])) {
+      t->active[i] = t->below[i] = 0;
+      continue;
+    }
+    int32_t d = (int32_t)t->raw[p] * TOUCH_Q8 - t->base_q8[p];
+    int32_t on = (int32_t)c->threshold[i] * TOUCH_Q8;
+    if (t->active[i]) {
+      if (20 * d >= 13 * on)
+        t->below[i] = 0;
+      else if (++t->below[i] == 2) {
+        t->active[i] = 0;
+        t->below[i] = 0;
+      }
+      continue; // The release frame also freezes the baseline.
+    }
+    if (d > on) {
+      t->active[i] = 1;
+      continue;
+    }
+    uint32_t mag = (uint32_t)(d < 0 ? -d : d);
+    uint32_t step_q8 = (mag + 255u) >> 8;
+    int32_t step = step_q8 > 16u ? 16 : (int32_t)step_q8;
+    t->base_q8[p] += d < 0 ? -step : step;
+  }
+}
+bool touch_has_base(const Touch *t) {
+  return t->mode == TOUCH_ITO ? t->have_base : t->calibrated;
+}
+uint16_t touch_baseline_raw(const Touch *t, unsigned p) {
+  return t->mode == TOUCH_ITO ? (uint16_t)(t->base_q8[p] / TOUCH_Q8)
+                              : t->baseline[p];
+}
+static int32_t baseline_q8(const Touch *t, unsigned p) {
+  return t->mode == TOUCH_ITO ? t->base_q8[p]
+                              : (int32_t)t->baseline[p] * TOUCH_Q8;
+}
+void touch_encode_base(const Touch *t, uint8_t out[4 * CHANNELS]) {
+  for (unsigned p = 0; p < CHANNELS; p++)
+    wr32(out + 4 * p, baseline_q8(t, p));
+}
+void touch_telemetry(const Touch *t, uint8_t out[TOUCH_TELEMETRY_SIZE],
+                     uint32_t edge_ms, uint16_t edge_mask, uint16_t buttons) {
+  touch_telemetry_view(t, out, edge_ms, edge_mask, buttons, false);
+}
+void touch_telemetry_view(const Touch *t, uint8_t out[TOUCH_TELEMETRY_SIZE],
+                         uint32_t edge_ms, uint16_t edge_mask, uint16_t buttons,
+                         bool confirmed) {
+  out[0] = t->mode;
+  out[1] = touch_has_base(t);
+  out[2] = t->calibrating;
+  out[3] = (have_ref(t) ? 1 : 0) | (t->cal_retry ? 2 : 0) |
+           (t->cal_blocked ? 4 : 0) | (t->have_confirmed ? 8 : 0);
+  wr32(out + 4, (uint32_t)t->cal_fault_mask);
+  wr32(out + 8, (uint32_t)(t->cal_fault_mask >> 32));
+  wr32(out + 12, t->gap_8ms_count);
+  wr32(out + 16, t->gap_100ms_count);
+  for (unsigned p = 0; p < CHANNELS; p++) {
+    int32_t base = confirmed && t->have_confirmed ? t->confirmed_base[p]
+                                                   : baseline_q8(t, p);
+    int32_t delta = (int32_t)t->raw[p] * TOUCH_Q8 - base;
+    wr32(out + 20 + 4 * p, base);
+    wr32(out + 20 + 4 * (CHANNELS + p), delta);
+    wr32(out + 20 + 4 * (2 * CHANNELS + p),
+         have_ref(t) ? t->settings->ref_base[p] : 0);
+  }
+  uint8_t *edges = out + 20 + 13 * CHANNELS;
+  memcpy(edges - CHANNELS, t->below, CHANNELS);
+  wr32(edges, edge_ms);
+  wr16(edges + 4, edge_mask);
+  wr16(edges + 6, buttons);
+}
+static uint8_t touch_fault_code(const Touch *t, const Config *c, unsigned zone) {
+  if (zone_disabled(t, c, zone))
+    return TOUCH_FAULT_OK;
+  uint8_t code = t->cal_fault_code[zone];
+  if (t->stream_lost || code == TOUCH_FAULT_TIMEOUT)
+    return TOUCH_FAULT_TIMEOUT;
+  unsigned p = c->map[zone];
+  if ((t->pending_sources & zone_bit(p)) ||
+      (t->mode == TOUCH_ITO && t->stream_seen && !raw_valid(t->raw[p])))
+    return TOUCH_FAULT_BAD_VALUE;
+  return code;
+}
+size_t touch_telemetry_request(const Touch *t, const Config *c, uint8_t *out,
+                               uint32_t edge_ms, uint16_t edge_mask,
+                               uint16_t buttons, const uint8_t *request,
+                               size_t len) {
+  const uint8_t flags = len == 1 ? request[0] : 0;
+  if (len && (len != 1 || !flags ||
+              flags & ~(MGMT_TOUCH_VIEW_CONFIRMED | MGMT_TOUCH_VIEW_FAULTS)))
+    return 0;
+  touch_telemetry_view(t, out, edge_ms, edge_mask, buttons,
+                       flags & MGMT_TOUCH_VIEW_CONFIRMED);
+  bool extended = flags & MGMT_TOUCH_VIEW_FAULTS;
+  uint8_t *codes = out + TOUCH_TELEMETRY_SIZE;
+  if (extended)
+    memset(codes, 0, TOUCH_FAULT_SIZE);
+  uint64_t mask = 0;
+  for (unsigned i = 0; i < CHANNELS; i++) {
+    uint8_t code = touch_fault_code(t, c, i);
+    if (code)
+      mask |= zone_bit(i);
+    if (extended)
+      codes[i / 2] |= code << (4 * (i % 2));
+  }
+  wr32(out + 4, (uint32_t)mask);
+  wr32(out + 8, (uint32_t)(mask >> 32));
+  return extended ? TOUCH_TELEMETRY_EXT_SIZE : TOUCH_TELEMETRY_SIZE;
+}
+void touch_window_break(TouchWindow *w) {
+  w->seen = false;
+  w->history.count = 0;
+  w->broken = true;
+}
+void touch_window_sample(TouchWindow *w, const Touch *t, const Config *c,
+                         uint32_t now) {
+  if (w->seen && now - w->last_ms > 8)
+    touch_window_break(w);
+  w->seen = true;
+  w->last_ms = now;
+  if (!w->samples) {
+    w->sources = ALL_ZONES;
+    for (unsigned i = 0; i < CHANNELS; i++)
+      if (zone_disabled(t, c, i))
+        w->sources &= ~zone_bit(c->map[i]);
+    w->peak_sources = t->mode == TOUCH_ITO ? t->base_sources :
+                      t->calibrated ? ALL_ZONES : 0;
+    for (unsigned p = 0; p < CHANNELS; p++)
+      w->base_q8[p] = baseline_q8(t, p);
+  }
+  if (w->samples < UINT16_MAX)
+    w->samples++;
+  history_push(&w->history, t->raw);
+  if (w->broken)
+    return;
+  for (unsigned p = 0; p < CHANNELS; p++) {
+    uint64_t bit = zone_bit(p);
+    if (!(w->sources & bit))
+      continue;
+    if ((w->peak_sources & bit) &&
+        (t->mode != TOUCH_ITO || raw_valid(t->raw[p]))) {
+      int32_t delta_q8 = (int32_t)t->raw[p] * TOUCH_Q8 - w->base_q8[p];
+      if (delta_q8 > (int32_t)w->peak[p] * TOUCH_Q8)
+        w->peak[p] = (uint16_t)(delta_q8 / TOUCH_Q8);
+    }
+    if (w->history.count == TOUCH_CAL_FRAMES) {
+      uint16_t lo = UINT16_MAX, hi = 0;
+      for (unsigned j = 0; j < TOUCH_CAL_FRAMES; j++) {
+        uint16_t raw = w->history.raw[j][p];
+        if (raw < lo)
+          lo = raw;
+        if (raw > hi)
+          hi = raw;
+      }
+      if ((t->mode != TOUCH_ITO || (raw_valid(lo) && raw_valid(hi))) &&
+          hi - lo > w->range16[p])
+        w->range16[p] = hi - lo;
+    }
+  }
+}
+void touch_window_encode(TouchWindow *w, uint8_t out[TOUCH_WINDOW_SIZE],
+                         uint32_t seq, uint32_t now) {
+  if (w->seen && now - w->last_ms > 8)
+    touch_window_break(w);
+  bool valid = w->samples && !w->broken && w->sources;
+  wr32(out, seq);
+  wr16(out + 4, w->samples);
+  out[6] = valid;
+  for (unsigned p = 0; p < CHANNELS; p++) {
+    wr16(out + 7 + 2 * p, valid ? w->peak[p] : 0);
+    wr16(out + 7 + 2 * (CHANNELS + p), valid ? w->range16[p] : 0);
+  }
+  w->samples = 0;
+  w->broken = false;
+  memset(w->peak, 0, sizeof w->peak);
+  memset(w->range16, 0, sizeof w->range16);
+}
 static uint16_t peak_follow(uint16_t previous, uint16_t target) {
   if (previous < target)
     return previous + ((uint32_t)target - previous + 1) / 2;
   return previous - ((uint32_t)previous - target + 3) / 4;
 }
-static void dynamic_baseline(Touch *t, unsigned d, unsigned source,
-                             uint16_t value) {
+static bool dynamic_baseline(Touch *t, unsigned d, unsigned source,
+                             uint16_t value, unsigned slow_limit) {
   uint32_t baseline = t->baseline[source];
+  bool slow_follow = baseline + 128 < value && value < baseline + slow_limit;
   if (baseline >= value) {
     baseline = (4 * baseline + value) / 5;
   } else if (t->recovery[d]) {
     t->recovery[d]--;
-    return;
+    return slow_follow;
   } else if (value <= baseline + 128) {
     baseline = (49 * baseline + value) / 50;
   } else {
-    return;
+    return slow_follow;
   }
   t->baseline[source] = baseline > 60000 ? 60000 : baseline;
+  return false;
 }
-static void dynamic_touch(Touch *t, const Config *c, unsigned logical,
+static bool dynamic_touch(Touch *t, const Config *c, unsigned logical,
                           unsigned d) {
   unsigned source = c->map[logical];
   uint16_t value = t->raw[source], threshold = c->threshold[logical];
@@ -125,25 +660,41 @@ static void dynamic_touch(Touch *t, const Config *c, unsigned logical,
     t->original[source] = baseline;
     if (t->peak[d])
       t->peak[d] = peak_follow(t->peak[d], half);
-    if (t->cooldown[d]) {
-      t->cooldown[d]--;
-    } else if ((int32_t)value - baseline > threshold) {
-      uint16_t level = (uint32_t)(value - baseline) * 7 / 8;
+    int32_t offset = (int32_t)value - baseline;
+    bool press = offset > threshold;
+    if (t->mode == TOUCH_ENHANCED && t->cooldown[d] == VALLEY_LOCK) {
+      if (!press) {
+        t->cooldown[d] = 0;
+      } else {
+        if (offset < t->valley[d])
+          t->valley[d] = (uint16_t)offset;
+        press = offset - t->valley[d] > threshold / 4;
+      }
+    } else if (t->cooldown[d]) {
+      press = false;
+      if (!--t->cooldown[d] && t->mode == TOUCH_ENHANCED) {
+        t->cooldown[d] = VALLEY_LOCK;
+        t->valley[d] = UINT16_MAX;
+      }
+    }
+    if (press) {
+      uint16_t level = (uint32_t)offset * 7 / 8;
       t->peak[d] = level > half ? level : half;
       t->dynamic_threshold[d] = t->peak[d];
       t->held_frames[d] = 1;
       t->release_count[d] = t->cooldown[d] = 0;
       t->state[d] = t->active[logical] = 1;
       t->recovery[d] = 8;
-      return;
+      return false;
     }
     t->release_count[d] = 0;
     t->held_frames[d] = 0;
     t->active[logical] = 0;
     t->dynamic_threshold[d] = t->peak[d] > half ? t->peak[d] : half;
-    dynamic_baseline(t, d, source, value);
+    bool slow_follow = dynamic_baseline(
+        t, d, source, value, t->mode == TOUCH_ENHANCED ? threshold / 2u : 0);
     t->original[source] = t->baseline[source];
-    return;
+    return slow_follow;
   }
   uint16_t offset = value > t->original[source]
                         ? value - t->original[source] : 0;
@@ -164,7 +715,7 @@ static void dynamic_touch(Touch *t, const Config *c, unsigned logical,
       t->state[d] = t->active[logical] = 0;
       t->recovery[d] = 8;
       t->original[source] = baseline;
-      return;
+      return false;
     }
   } else {
     t->release_count[d] = t->cooldown[d] = 0;
@@ -173,8 +724,9 @@ static void dynamic_touch(Touch *t, const Config *c, unsigned logical,
   t->active[logical] = 1;
   if (t->held_frames[d] < 10000)
     t->held_frames[d]++;
+  return false;
 }
-void touch_tick(Touch *t, const Config *c, uint32_t now) {
+static void classic_tick(Touch *t, const Config *c, uint32_t now) {
   if (!t->frames || now - t->last_frame_ms > 100) {
     touch_release(t);
     t->calibrated = false;
@@ -187,9 +739,11 @@ void touch_tick(Touch *t, const Config *c, uint32_t now) {
   if (t->processed_frames == t->frames)
     return;
   t->processed_frames = t->frames;
+  uint64_t slow_follow = 0;
   for (int i = 0; i < 34; i++) {
     if (i < 8 || (i >= 18 && i < 26)) {
-      dynamic_touch(t, c, i, i < 8 ? i : i - 10);
+      if (dynamic_touch(t, c, i, i < 8 ? i : i - 10))
+        slow_follow |= UINT64_C(1) << i;
       continue;
     }
     unsigned source = c->map[i];
@@ -204,6 +758,40 @@ void touch_tick(Touch *t, const Config *c, uint32_t now) {
     t->baseline[source] = baseline;
     t->active[i] = (int32_t)value - baseline > c->threshold[i];
   }
+  if (slow_follow) {
+    for (unsigned i = 0; i < CHANNELS; i++)
+      if (t->active[i])
+        return;
+    // Defer this step until every zone's decision for the frame is known.
+    for (unsigned i = 0; i < CHANNELS; i++)
+      if (slow_follow & (UINT64_C(1) << i)) {
+        unsigned p = c->map[i];
+        t->original[p] = ++t->baseline[p];
+      }
+  }
+}
+void touch_tick(Touch *t, const Config *c, uint32_t now) {
+  bool collecting = t->calibrating;
+  touch_poll(t, now);
+  if (t->stream_frames != t->frames) {
+    t->stream_frames = t->frames;
+    t->stream_ms = now;
+    t->stream_seen = true;
+    t->stream_lost = t->gap_8ms_seen = t->gap_100ms_seen = false;
+  }
+  if (t->mode != TOUCH_ITO && !collecting && !t->cal_blocked) {
+    classic_tick(t, c, now);
+    return;
+  }
+  if (t->processed_frames == t->frames)
+    return;
+  t->processed_frames = t->frames;
+  if (t->pending_sources & ~t->disabled_sources)
+    recover_references(t, c);
+  if (t->calibrating)
+    calibrate_frame(t, c, now);
+  else if (t->mode == TOUCH_ITO && t->have_base && !t->cal_retry)
+    ito_touch(t, c);
 }
 bool psoc_feed(PsocParser *p, Touch *t, uint8_t b, uint32_t us,
                uint8_t format) {
@@ -245,7 +833,9 @@ bool psoc_feed(PsocParser *p, Touch *t, uint8_t b, uint32_t us,
 }
 size_t mgmt_encode(uint8_t *out, uint8_t cmd, uint8_t seq, const uint8_t *data,
                    uint16_t n) {
-  if (n > MGMT_MAX)
+  if (n > MGMT_ENCODE_MAX)
+    return 0;
+  if (n > MGMT_MAX && cmd != 0x40 && cmd != (MGMT_TOUCH_TELEMETRY | 0x80))
     return 0;
   out[0] = 'C';
   out[1] = 'V';
@@ -288,4 +878,40 @@ void touch_pack5(const Touch *t, uint8_t out[7]) {
   for (int i = 0; i < 34; i++)
     if (t->active[i])
       out[i / 5] |= 1u << (i % 5);
+}
+void touch_pack5_with_a(const Touch *t, uint8_t a_mask, uint8_t out[7]) {
+  touch_pack5(t, out);
+  out[0] = a_mask & 0x1f;
+  out[1] = (out[1] & ~0x07u) | (a_mask >> 5);
+}
+uint8_t touch_a_mask(const Touch *t) {
+  uint8_t mask = 0;
+  for (unsigned i = 0; i < 8; i++)
+    if (t->active[i])
+      mask |= 1u << i;
+  return mask & (uint8_t)~t->disabled_mask;
+}
+void touch_delay_reset(TouchDelay *d) {
+  memset(d, 0, sizeof *d);
+}
+void touch_delay_tick(TouchDelay *d, uint8_t mask, uint32_t elapsed) {
+  if (!elapsed)
+    return;
+  if (elapsed > INPUT_DELAY_SLOTS)
+    elapsed = INPUT_DELAY_SLOTS;
+  uint8_t previous = d->samples[d->pos];
+  // Hold the last sample across a stall, then record the new state.
+  for (uint32_t s = 1; s < elapsed; s++) {
+    d->pos = (d->pos + 1) & (INPUT_DELAY_SLOTS - 1);
+    d->samples[d->pos] = previous;
+  }
+  d->pos = (d->pos + 1) & (INPUT_DELAY_SLOTS - 1);
+  d->samples[d->pos] = mask;
+}
+uint8_t touch_delay_output(const TouchDelay *d, const Touch *t,
+                            uint16_t delay_ms) {
+  if (!delay_ms)
+    return touch_a_mask(t);
+  return d->samples[(d->pos - delay_ms) & (INPUT_DELAY_SLOTS - 1)] &
+         (uint8_t)~t->disabled_mask;
 }

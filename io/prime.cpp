@@ -16,9 +16,9 @@ int response_size(uint8_t cmd) {
     case 0x18: case 0x44: case 0x45: return 1;
     case 0x31: case 0x46: case 0x4d: case 0x51: case 0x55: return 2;
     case 0x21: case 0x43: case 0x4e: case 0x53: return 3;
-    case 0x36: return 4;
+    case 0x36: case 0x48: return 4;
     case 0x4b: case 0x4c: case 0x50: case 0x5c: return 5;
-    case 0x48: case 0x56: case 0x5a: return 6;
+    case 0x56: case 0x5a: return 6;
     case 0x33: return 7;
     case 0x59: return 8;
     case 0x20: case 0x34: return 9;
@@ -27,7 +27,7 @@ int response_size(uint8_t cmd) {
     case 0x4f: return 20;
     case 0x41: case 0x42: case 0x47: case 0x49: case 0x4a: case 0x52: case 0x54: return 35;
     case 0x57: return 36;
-    default: throw std::runtime_error("不支持的 PRIME AP 命令");
+    default: return 0;
   }
 }
 
@@ -109,6 +109,21 @@ Array a_delays(std::span<const uint8_t> reply) {
   return result;
 }
 
+bool prime_reply_complete(uint8_t command, std::span<const uint8_t> data) {
+  if (data.empty()) return false;
+  if (data.front() != 0x80) return true;
+  const auto expected = size_t(response_size(command));
+  if (!expected) return true;
+  if (data.size() < expected) return false;
+  if (data.size() == expected || (command == 0x48 && data.size() == 6) ||
+      (command == 0x5b && data.size() == 17)) return true;
+  throw std::runtime_error("PRIME 命令应答长度不匹配");
+}
+
+uint8_t prime_memory_class(size_t size) {
+  return size > 131072 ? 5 : size > 65536 ? 4 : size > 32768 ? 3 : size > 16384 ? 2 : 1;
+}
+
 PrimeChannel::PrimeChannel(Prime device, Event event) : device_(std::move(device)), event_(std::move(event)) {}
 
 PrimeChannel::~PrimeChannel() {
@@ -157,7 +172,6 @@ bool PrimeChannel::stream_packet(const PrimePacket &packet) {
 
 Bytes PrimeChannel::reply(DWORD timeout, uint8_t command) {
   const auto deadline = GetTickCount64() + timeout;
-  const auto expected = command ? size_t(response_size(command)) : 0;
   Bytes data;
   PrimePacket packet{};
   for (auto now = GetTickCount64(); now < deadline; now = GetTickCount64()) {
@@ -167,12 +181,7 @@ Bytes PrimeChannel::reply(DWORD timeout, uint8_t command) {
     if (!count || count > packet.size() - 2 || data.size() + count > 256)
       throw std::runtime_error("PRIME HID 回包长度无效");
     data.insert(data.end(), packet.begin() + 2, packet.begin() + 2 + count);
-    if (!expected || data.front() != 0x80 || data.size() >= expected) {
-      if (command && data.front() == 0x80 &&
-          (command == 0x5b ? data.size() != 16 && data.size() != 17 : data.size() != expected))
-        throw std::runtime_error("PRIME 命令应答长度不匹配");
-      return data;
-    }
+    if (prime_reply_complete(command, data)) return data;
   }
   throw std::runtime_error("PRIME HID 应答超时");
 }
@@ -191,7 +200,7 @@ Bytes PrimeChannel::exchange(const PrimePacket &packet) {
       std::any_of(packet.begin() + 2 + length, packet.end(), [](auto b) { return b != 0; }))
     throw std::runtime_error("PRIME HID 命令帧无效");
   const auto cmd = packet[2];
-  static_cast<void>(response_size(cmd));
+  if (!response_size(cmd)) throw std::runtime_error("不支持的 PRIME AP 命令");
   if (cmd == 0x46) {
     if (length != 2 || packet[3] > 1) throw std::runtime_error("PRIME 流开关无效");
     return stream(packet[3] != 0);
@@ -311,9 +320,8 @@ void PrimeChannel::flash(std::span<const uint8_t> image, const Json &expected, c
       throw std::runtime_error("PRIME Bootloader 未通过 0x77 校验，已禁止擦除");
     if (prime_game_active(device_)) throw std::runtime_error("游戏串口已被占用，未擦除 PRIME 固件");
     const auto size = image.size();
-    const uint8_t memory_class = size <= 8192 ? 1 : size <= 16384 ? 2 : size <= 32768 ? 3 : size <= 65536 ? 4 : 5;
     progress("erase", 5);
-    transact(literal({0x82, 0x8a, memory_class, 0x77}), 15000);
+    transact(literal({0x82, 0x8a, prime_memory_class(size), 0x77}), 15000);
     size_t previous{};
     for (size_t offset = 0; offset < size; offset += 56) {
       const auto part = image.subspan(offset, std::min(size - offset, size_t(56)));
@@ -349,7 +357,7 @@ void PrimeChannel::flash(std::span<const uint8_t> image, const Json &expected, c
     const bool compared = check_prime_internal_version(release, running);
     if (event_)
       event_("prime-flash-progress", Object{{"stage", "done"}, {"percent", 100}, {"runningVersion", running},
-        {"versionVerified", compared},
+        {"versionVerified", compared}, {"coolDownSec", 10},
         {"note", compared ? "写入与运行版本均已校验（内部版本 " + running + "）"
                           : "写入已校验，但白名单未提供内部版本，运行版本 " + running + " 未比对"}});
   } catch (...) {

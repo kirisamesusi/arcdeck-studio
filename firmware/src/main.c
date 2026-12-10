@@ -24,6 +24,7 @@
 #define LED_WS2812_SM 0
 #define STATUS_LED_SM 1
 #define CFG_OFFSET (PICO_FLASH_SIZE_BYTES - 8192)
+#define TOUCH_RECORD_OFFSET FLASH_PAGE_SIZE
 #define MGMT_TIMEOUT_MS 5000u
 /* The game DLLs send a 0x11 heartbeat every 250 ms. A game is treated as gone
    only after HEARTBEAT_TIMEOUT_MS of silence (three consecutive missed beats),
@@ -49,7 +50,14 @@ static IoFade io_fade;
 static uint8_t billboard[24];
 static uint8_t io_commands[8][64], io_replies[8][64];
 static uint8_t io_command_head, io_command_tail, io_reply_head, io_reply_tail;
-static bool live, maintenance, dirty;
+enum { STREAM_OFF, STREAM_LEGACY, STREAM_EXTENDED, STREAM_PERIOD_MS = 20 };
+static uint8_t live;
+static bool maintenance, dirty;
+static uint32_t stream_at;
+static uint8_t stream_tx[MGMT_ENCODE_MAX + MGMT_FRAME_OVERHEAD];
+static size_t stream_tx_len;
+static uint8_t management_tx[MGMT_ENCODE_MAX + MGMT_FRAME_OVERHEAD];
+static size_t management_tx_len;
 static LightPolicy light_policy;
 static LightRuntime light_runtime;
 /* Last values known to be in flash, per independently saved section. A
@@ -60,6 +68,8 @@ static LightPolicy persisted_light_policy;
 static uint32_t persisted_psoc_baud = 230400;
 static uint16_t persisted_button_delay_ms, persisted_touch_delay_ms;
 static uint8_t persisted_nfc_light[NFC_LIGHT_RECORD_SIZE];
+static TouchSettings persisted_touch = {.mode = TOUCH_ITO};
+_Static_assert(TOUCH_RECORD_SIZE <= FLASH_PAGE_SIZE, "Touch record exceeds page");
 enum {
   SAVE_CONFIG = 1u << 0,
   SAVE_LIGHT = 1u << 1,
@@ -68,13 +78,14 @@ enum {
   SAVE_NFC_LIGHT = 1u << 4,
 };
 static bool light_dirty;
-#define INPUT_DELAY_MAX_MS 1000u
-#define DELAY_RING_MASK 1023u
+#define DELAY_RING_MASK (INPUT_DELAY_SLOTS - 1)
 static uint16_t button_delay_ms, touch_delay_ms;
 static bool delay_dirty;
-static uint8_t btn_delay_ring[1024];
+static uint8_t btn_delay_ring[INPUT_DELAY_SLOTS];
 #if !ARCDECK_PRIME_KEYS
-static uint8_t touch_a_delay_ring[1024];
+static TouchDelay touch_a_delay;
+static TouchWindow touch_window;
+static uint32_t stream_seq;
 #endif
 static uint16_t delay_ring_pos;
 static uint8_t loaded_slot = 1;
@@ -90,6 +101,10 @@ static void stop_legacy_fade(void);
 #if !ARCDECK_PRIME_KEYS
 static Touch touch;
 static PsocParser psoc;
+static uint32_t button_edge_ms, cal_chord_ms;
+static uint16_t button_edge_mask;
+static bool cal_chord_held, cal_chord_fired;
+enum { CAL_CHORD = (1 << 8) | (1 << 9), CAL_CHORD_MS = 3000 };
 static bool heartbeat_seen, scan, link_dirty;
 static uint32_t heartbeat_ms;
 static void set_psoc_baud(uint32_t baud, uint32_t now);
@@ -176,6 +191,7 @@ static void load_config(void) {
   if (va || vb) {
     const uint8_t *p =
         (const uint8_t *)(XIP_BASE + CFG_OFFSET + loaded_slot * 4096 + 140);
+    touch_record_decode(&persisted_touch, p - 140 + TOUCH_RECORD_OFFSET);
     lighting_record_decode(&light_policy, p);
     nfc_light_record_decode(p + 52);
     const uint8_t *link = p + 20;
@@ -205,8 +221,8 @@ static void load_config(void) {
    runtime value; all others are copied from their persisted_* snapshot. Only
    the named sections' snapshots and dirty flags change, and only after the
    programmed page has been read back intact. */
-static bool save_record(unsigned sections) {
-  uint8_t page[256];
+static bool save_record(unsigned sections, const TouchSettings *new_touch) {
+  uint8_t page[FLASH_PAGE_SIZE], touch_page[FLASH_PAGE_SIZE];
   memset(page, 0xff, sizeof page);
   memcpy(page, "CVR1", 4);
   wr32(page + 4, 1);
@@ -235,21 +251,29 @@ static bool save_record(unsigned sections) {
     nfc_light_record_encode(page + 192);
   else
     memcpy(page + 192, persisted_nfc_light, NFC_LIGHT_RECORD_SIZE);
+  memset(touch_page, 0xff, sizeof touch_page);
+  touch_record_encode(new_touch ? new_touch : &persisted_touch, touch_page);
   int slot = 1 - loaded_slot;
+  uint32_t offset = CFG_OFFSET + slot * FLASH_SECTOR_SIZE;
+  const uint8_t *written = (const uint8_t *)(XIP_BASE + offset);
   /* Only core 0 is running. Interrupts are disabled while XIP is unavailable.
      The other sector remains valid if power fails during erase/program. */
   uint32_t ints = save_and_disable_interrupts();
-  flash_range_erase(CFG_OFFSET + slot * 4096, 4096);
-  flash_range_program(CFG_OFFSET + slot * 4096, page, 256);
+  flash_range_erase(offset, FLASH_SECTOR_SIZE);
+  flash_range_program(offset + TOUCH_RECORD_OFFSET, touch_page, sizeof touch_page);
+  // CVR1 is the journal commit marker. Program it after the extension is intact.
+  bool extension_ok = !memcmp(written + TOUCH_RECORD_OFFSET, touch_page,
+                              sizeof touch_page);
+  if (extension_ok)
+    flash_range_program(offset, page, sizeof page);
   restore_interrupts(ints);
   Config check;
   uint32_t seq;
   /* Compare the whole programmed page, CVR1 (0..136) included: a failed
      erase/program can leave an older CRC-valid record that record_read()
      would accept. Unused gaps are 0xff in both the page and erased flash. */
-  const uint8_t *written =
-      (const uint8_t *)(XIP_BASE + CFG_OFFSET + slot * 4096);
-  if (memcmp(written, page, sizeof page) || !record_read(slot, &check, &seq))
+  if (!extension_ok || memcmp(written, page, sizeof page) ||
+      !record_read(slot, &check, &seq))
     return false;
   sequence = seq;
   loaded_slot = slot;
@@ -275,25 +299,33 @@ static bool save_record(unsigned sections) {
     memcpy(persisted_nfc_light, page + 192, NFC_LIGHT_RECORD_SIZE);
     nfc_light_saved();
   }
+  if (new_touch)
+    persisted_touch = *new_touch;
   return true;
 }
-static void send_cdc(uint8_t port, const uint8_t *p, size_t n) {
+static bool send_cdc(uint8_t port, const uint8_t *p, size_t n) {
   if (tud_ready() && tud_cdc_n_write_available(port) >= n) {
     tud_cdc_n_write(port, p, n);
     tud_cdc_n_write_flush(port);
+    return true;
   }
+  return false;
+}
+static void management_flush(void) {
+  if (management_tx_len && send_cdc(1, management_tx, management_tx_len))
+    management_tx_len = 0;
 }
 static void reply(uint8_t cmd, uint8_t seq, uint8_t status, const uint8_t *p,
                   uint16_t n) {
-  uint8_t data[MGMT_MAX], out[MGMT_MAX + 9];
+  static uint8_t data[MGMT_REPLY_MAX];
   data[0] = status;
   if (n)
     memcpy(data + 1, p, n);
-  size_t len = mgmt_encode(out, cmd | 0x80, seq, data, n + 1);
-  send_cdc(1, out, len);
+  management_tx_len = mgmt_encode(management_tx, cmd | 0x80, seq, data, n + 1);
+  management_flush();
 }
-static void snapshot(uint8_t out[164], uint32_t now) {
-  memset(out, 0, 164);
+static void snapshot(uint8_t out[TOUCH_SNAPSHOT_SIZE], uint32_t now) {
+  memset(out, 0, TOUCH_SNAPSHOT_SIZE);
   wr32(out, now);
   out[20] = buttons;
   out[21] = buttons >> 8;
@@ -306,23 +338,74 @@ static void snapshot(uint8_t out[164], uint32_t now) {
   wr32(out + 8, touch.errors + uart_errors);
   wr32(out + 12, uart_dropped);
   wr32(out + 16, touch.frames ? now - touch.last_frame_ms : 0xffffffff);
-  out[22] |= touch.calibrated ? 1 : 0;
+  out[22] |= touch_has_base(&touch) ? 1 : 0;
   for (int i = 0; i < 34; i++) {
+    uint16_t base = touch_baseline_raw(&touch, i);
     out[23 + 2 * i] = touch.raw[i];
     out[24 + 2 * i] = touch.raw[i] >> 8;
-    out[91 + 2 * i] = touch.baseline[i];
-    out[92 + 2 * i] = touch.baseline[i] >> 8;
+    out[91 + 2 * i] = base;
+    out[92 + 2 * i] = base >> 8;
     if (touch.active[i])
       out[159 + i / 8] |= 1 << (i % 8);
   }
 #endif
 }
+static void stream_tick(uint32_t now) {
+  if (!live || (int32_t)(now - stream_at) < STREAM_PERIOD_MS)
+    return;
+  uint32_t windows = (now - stream_at) / STREAM_PERIOD_MS;
+  stream_at += windows * STREAM_PERIOD_MS;
+  uint8_t data[TOUCH_SNAPSHOT_EXT_SIZE];
+  snapshot(data, now);
+  uint16_t size = TOUCH_SNAPSHOT_SIZE;
+#if !ARCDECK_PRIME_KEYS
+  if (live == STREAM_EXTENDED) {
+    stream_seq += windows;
+    if (windows > 1) {
+      touch_window_break(&touch_window);
+      touch_window.samples = 0;
+    }
+    touch_window_encode(&touch_window, data + size, stream_seq, stream_at);
+    size = TOUCH_SNAPSHOT_EXT_SIZE;
+  }
+#endif
+  stream_tx_len = mgmt_encode(stream_tx, 0x40, 0, data, size);
+}
+static void stream_flush(void) {
+  // Keep only the latest unsent snapshot. Leave room for a full management
+  // response while an already-started stream frame finishes on the wire.
+  _Static_assert(TOUCH_SNAPSHOT_EXT_SIZE + MGMT_REPLY_MAX +
+                     2 * MGMT_FRAME_OVERHEAD <= CFG_TUD_CDC_TX_BUFSIZE,
+                 "CDC queue must reserve capacity for a management response");
+  if (stream_tx_len && !management_tx_len && !tud_cdc_n_available(1) &&
+      tud_cdc_n_write_available(1) == CFG_TUD_CDC_TX_BUFSIZE &&
+      send_cdc(1, stream_tx, stream_tx_len))
+    stream_tx_len = 0;
+}
+static void stream_set(uint8_t mode, uint32_t now) {
+  if (mode == live)
+    return;
+  live = mode;
+  stream_at = now;
+  stream_tx_len = 0;
+#if !ARCDECK_PRIME_KEYS
+  stream_seq = 0;
+  memset(&touch_window, 0, sizeof touch_window);
+  touch_delay_reset(&touch_a_delay);
+#endif
+  light_runtime.detection_session = live;
+}
 static void delay_rings_reset(void) {
   memset(btn_delay_ring, 0, sizeof btn_delay_ring);
 #if !ARCDECK_PRIME_KEYS
-  memset(touch_a_delay_ring, 0, sizeof touch_a_delay_ring);
+  touch_delay_reset(&touch_a_delay);
 #endif
   delay_ring_pos = 0;
+}
+static void maintenance_set(bool enabled) {
+  if (maintenance != enabled)
+    delay_rings_reset();
+  maintenance = enabled;
 }
 static uint16_t delayed_buttons(void) {
   if (!button_delay_ms)
@@ -331,24 +414,48 @@ static uint16_t delayed_buttons(void) {
   return (uint16_t)((buttons & 0xff00u) | btn_delay_ring[idx]);
 }
 #if !ARCDECK_PRIME_KEYS
-static uint8_t current_touch_a(void) {
-  uint8_t mask = 0;
-  for (int i = 0; i < 8; i++)
-    if (touch.active[i])
-      mask |= (uint8_t)(1u << i);
-  return mask;
+static void touch_path_invalidate(void) {
+  touch_delay_reset(&touch_a_delay);
+  if (live == STREAM_EXTENDED) {
+    touch_window_break(&touch_window);
+    stream_tx_len = 0;
+  }
+}
+static void reset_psoc_stream(uint32_t now) {
+  touch_stream_reset(&touch, now);
+  touch_path_invalidate();
 }
 static uint8_t delayed_touch_a(void) {
-  if (!touch_delay_ms)
-    return current_touch_a();
-  return touch_a_delay_ring[(delay_ring_pos - touch_delay_ms) & DELAY_RING_MASK];
+  return touch_delay_output(&touch_a_delay, &touch, touch_delay_ms);
 }
 static void touch_pack5_delayed(const Touch *t, uint8_t out[7]) {
-  touch_pack5(t, out);
-  if (touch_delay_ms) {
-    uint8_t a_mask = delayed_touch_a();
-    out[0] = (out[0] & ~0x1fu) | (a_mask & 0x1fu);
-    out[1] = (out[1] & ~0x07u) | ((a_mask >> 5) & 0x07u);
+  touch_pack5_with_a(t, delayed_touch_a(), out);
+}
+static bool touches_idle(void) {
+  for (unsigned i = 0; i < CHANNELS; i++)
+    if (touch.active[i])
+      return false;
+  return true;
+}
+static void start_touch_calibration(uint32_t now) {
+  touch_start_calibration(&touch, now);
+  touch_path_invalidate();
+}
+static void touch_chord_tick(uint32_t now) {
+  if ((buttons & CAL_CHORD) != CAL_CHORD)
+    cal_chord_fired = false;
+  if (buttons != CAL_CHORD || candidate != CAL_CHORD || game_busy(now) ||
+      touch.calibrating || !touches_idle() || cal_chord_fired) {
+    cal_chord_held = false;
+    return;
+  }
+  if (!cal_chord_held) {
+    cal_chord_held = true;
+    cal_chord_ms = now;
+  } else if (now - cal_chord_ms >= CAL_CHORD_MS) {
+    cal_chord_held = false;
+    cal_chord_fired = true;
+    start_touch_calibration(now);
   }
 }
 #endif
@@ -371,7 +478,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   mgmt_ms = now;
   // The management payload reserves one byte for status. snprintf also needs
   // one byte for a terminator, which is excluded from the transmitted JSON.
-  uint8_t out[MGMT_MAX];
+  static uint8_t out[TOUCH_TELEMETRY_EXT_SIZE];
   uint16_t len = 0;
   uint8_t status = 0;
   /* A restart/BOOTSEL request is already acknowledged: refuse everything else
@@ -385,19 +492,25 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     char id[2 * PICO_UNIQUE_BOARD_ID_SIZE_BYTES + 1];
     pico_get_unique_board_id_string(id, sizeof id);
     int written = snprintf(
-        (char *)out, sizeof out,
+        (char *)out, MGMT_MAX,
                    "{\"product\":\"%s\",\"version\":\"%s\",\"serial\":\"%s\","
                    "\"protocol\":1,\"schema\":1,\"flash\":%u,\"bootRole\":%u,"
                    "\"inputPresenceMask\":1023,\"lightingPolicy\":1,\"ioHid\":1,"
 #if ARCDECK_PRIME_KEYS
                    "\"psocLink\":0,\"touchSupported\":0,\"hwRole\":\"prime-keys\""
 #else
-                   "\"psocLink\":1,\"touchSupported\":1,\"touchModel\":161"
+                   "\"psocLink\":1,\"touchSupported\":1,\"touchModel\":%u,"
+                   "\"capMask\":%u"
 #endif
                    ",\"nfc\":1}",
         arcdeck_fw_product, arcdeck_fw_meta.version, id, PICO_FLASH_SIZE_BYTES,
-        boot_role);
-    if (written < 0 || (size_t)written >= sizeof out)
+        boot_role
+#if !ARCDECK_PRIME_KEYS
+        , touch.mode == TOUCH_CLASSIC ? 161u : touch.mode == TOUCH_ENHANCED ? 180u : 200u,
+        (unsigned)(MGMT_CAP_TOUCH_STREAM | MGMT_CAP_TOUCH_DISABLE)
+#endif
+    );
+    if (written < 0 || (size_t)written >= MGMT_MAX)
       status = 2;
     else
       len = written;
@@ -405,29 +518,35 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   }
   case 2:
     snapshot(out, now);
-    len = 164;
+    len = TOUCH_SNAPSHOT_SIZE;
     break;
   case 3:
     config_encode(&config, out);
     len = CONFIG_SIZE;
     break;
   case 4: {
+    Config next;
 #if !ARCDECK_PRIME_KEYS
     uint8_t previous_format = config.psoc_format;
 #endif
     if (!maintenance)
       status = 3;
-    else if (!config_decode(&config, p, n))
+    else if (!config_decode(&next, p, n)
+#if !ARCDECK_PRIME_KEYS
+             || (touch.mode == TOUCH_ITO && !touch_config_valid(&next))
+#endif
+    )
       status = 2;
     else {
+      config = next;
       dirty = true;
 #if !ARCDECK_PRIME_KEYS
-      touch_release(&touch);
+      touch_apply_config(&touch, &config, now);
+      touch_path_invalidate();
       if (previous_format != config.psoc_format) {
-        psoc.used = 0;
-        psoc.discard = true;
-        touch.calibrated = false;
-        touch.last_frame_ms = now - 101;
+        tail = head;
+        psoc = (PsocParser){.discard = true, .last_us = time_us_32()};
+        reset_psoc_stream(now);
       }
 #endif
       inputs_configure();
@@ -440,6 +559,12 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 3;
     else if (!touch.frames || now - touch.last_frame_ms > 100)
       status = 4;
+    else if (touch.mode == TOUCH_ITO) {
+      if (game_busy(now) || buttons || candidate || !touches_idle())
+        status = 3;
+      else
+        start_touch_calibration(now);
+    }
     else
       touch_calibrate(&touch);
     break;
@@ -447,7 +572,11 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   case 6:
     if (!maintenance || flash_busy(now))
       status = 3;
-    else if (!save_record(SAVE_CONFIG))
+#if !ARCDECK_PRIME_KEYS
+    else if (persisted_touch.mode == TOUCH_ITO && !touch_config_valid(&config))
+      status = 2;
+#endif
+    else if (!save_record(SAVE_CONFIG, NULL))
       status = 5;
     break;
   case 7:
@@ -471,12 +600,10 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     }
     break;
   case 9:
-    if (n != 1 || p[0] > 1)
+    if (n != 1 || p[0] > (ARCDECK_PRIME_KEYS ? STREAM_LEGACY : STREAM_EXTENDED))
       status = 2;
-    else {
-      live = p[0];
-      light_runtime.detection_session = live;
-    }
+    else
+      stream_set(p[0], now);
     break;
   case 10:
     if (n != 1 || p[0] > 1)
@@ -484,7 +611,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     else if (p[0] && (flash_busy(now) || buttons))
       status = 3;
     else {
-      maintenance = p[0];
+      maintenance_set(p[0]);
 #if !ARCDECK_PRIME_KEYS
       touch_release(&touch);
 #endif
@@ -516,7 +643,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   case 13:
     if (!maintenance || flash_busy(now))
       status = 3;
-    else if (light_dirty && !save_record(SAVE_LIGHT))
+    else if (light_dirty && !save_record(SAVE_LIGHT, NULL))
       status = 5;
     break;
 #if !ARCDECK_PRIME_KEYS
@@ -543,7 +670,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 3;
     else if (n)
       status = 2;
-    else if (link_dirty && !save_record(SAVE_LINK))
+    else if (link_dirty && !save_record(SAVE_LINK, NULL))
       status = 5;
     break;
 #endif
@@ -600,7 +727,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 3;
     else if (n)
       status = 2;
-    else if (delay_dirty && !save_record(SAVE_DELAY))
+    else if (delay_dirty && !save_record(SAVE_DELAY, NULL))
       status = 5;
     break;
   case 21:
@@ -631,9 +758,83 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 2;
     else if (!maintenance || flash_busy(now))
       status = 3;
-    else if (nfc_light_dirty() && !save_record(SAVE_NFC_LIGHT))
+    else if (nfc_light_dirty() && !save_record(SAVE_NFC_LIGHT, NULL))
       status = 5;
     break;
+#if !ARCDECK_PRIME_KEYS
+  case MGMT_TOUCH_MODE_READ:
+    if (n)
+      status = 2;
+    else {
+      out[0] = touch.mode;
+      len = 1;
+    }
+    break;
+  case MGMT_TOUCH_MODE_SET: {
+    // The original one-byte form always persists. A second byte selects save.
+    if ((n != 1 && n != 2) || p[0] > TOUCH_ITO || (n == 2 && p[1] > 1)) {
+      status = 2;
+      break;
+    }
+    bool save = n == 1 || p[1];
+    if (!maintenance || flash_busy(now))
+      status = 3;
+    else if (p[0] == TOUCH_ITO &&
+             (!touch_config_valid(&config) ||
+              (save && !touch_config_valid(&persisted_config))))
+      status = 2;
+    else {
+      TouchSettings next = persisted_touch;
+      next.mode = p[0];
+      if (save && next.mode != persisted_touch.mode && !save_record(0, &next))
+        status = 5;
+      else if (next.mode != touch.mode) {
+        touch_configure_mode(&touch, &config, &persisted_touch, next.mode,
+                             to_ms_since_boot(get_absolute_time()));
+        touch_path_invalidate();
+      }
+    }
+    break;
+  }
+  case MGMT_TOUCH_REF_SAVE: {
+    if (n)
+      status = 2;
+    else if (!maintenance || flash_busy(now))
+      status = 3;
+    else {
+      TouchSettings next = persisted_touch;
+      if (!touch_reference_for_save(&touch, &config, &next))
+        status = 4;
+      else if ((!persisted_touch.have_ref ||
+                memcmp(persisted_touch.ref_base, next.ref_base,
+                       sizeof next.ref_base)) &&
+               !save_record(0, &next))
+        status = 5;
+    }
+    break;
+  }
+  case MGMT_TOUCH_CAL_START:
+    // Request {1} includes the baseline at the instant calibration starts.
+    if (n && (n != 1 || p[0] != 1))
+      status = 2;
+    else if (game_busy(now) || buttons || candidate || !touches_idle() ||
+             (touch.calibrating && !touch.cal_retry))
+      status = 3;
+    else {
+      if (n) {
+        touch_encode_base(&touch, out);
+        len = 4 * CHANNELS;
+      }
+      start_touch_calibration(now);
+    }
+    break;
+  case MGMT_TOUCH_TELEMETRY:
+    len = touch_telemetry_request(&touch, &config, out, button_edge_ms,
+                                  button_edge_mask, buttons, p, n);
+    if (!len)
+      status = 2;
+    break;
+#endif
   default:
     status = 1;
     break;
@@ -693,7 +894,7 @@ static void game_command(const uint8_t *b, uint32_t now) {
     break;
   case 3:
     scan = true;
-    maintenance = false;
+    maintenance_set(false);
     break;
   case 4:
     scan = false;
@@ -712,8 +913,16 @@ static void game_command(const uint8_t *b, uint32_t now) {
   }
   case 6:
     if (n == 3 && b[3] < 34 && !game_busy(now)) {
-      config.threshold[b[3]] = b[4] | b[5] << 8;
-      dirty = true;
+      uint16_t threshold = b[4] | b[5] << 8;
+      if (touch.mode == TOUCH_ITO && !threshold)
+        break;
+      if (config.threshold[b[3]] != threshold) {
+        config.threshold[b[3]] = threshold;
+        if (touch.mode == TOUCH_ITO || touch.calibrating)
+          touch_apply_config(&touch, &config, now);
+        touch_path_invalidate();
+        dirty = true;
+      }
       legacy_reply(cmd, &v, 1);
     }
     break;
@@ -727,6 +936,9 @@ static void game_command(const uint8_t *b, uint32_t now) {
       config_encode(&config, tmp);
       memcpy(tmp + 68, b + 3, 34);
       if (config_decode(&config, tmp, CONFIG_SIZE)) {
+        if (touch.mode == TOUCH_ITO || touch.calibrating)
+          touch_apply_config(&touch, &config, now);
+        touch_path_invalidate();
         dirty = true;
         legacy_reply(cmd, &v, 1);
       }
@@ -804,7 +1016,7 @@ static void game_feed(uint8_t b, uint32_t now) {
     if (b == '}') {
       if (gn == 6 && !memcmp(gamebuf, "{STAT}", 6)) {
         scan = true;
-        maintenance = false;
+        maintenance_set(false);
       } else if (gn == 6 && !memcmp(gamebuf, "{HALT}", 6)) {
         scan = false;
         lighting_closed(&light_runtime, now);
@@ -1063,6 +1275,55 @@ static void status_led_tick(uint32_t now) {
   status_led_last = now;
   pio_sm_put(pio0, STATUS_LED_SM, status_led_pixel(now));
 }
+#if !ARCDECK_PRIME_KEYS
+enum { CAL_LED_LEVEL = 51, CAL_READY_MS = 2500 };
+static uint8_t cal_breath(uint32_t elapsed) {
+  uint32_t phase = (elapsed + 1500) % 3000;
+  uint32_t ramp = phase <= 1500 ? phase : 3000 - phase;
+  return 3 + (CAL_LED_LEVEL - 3) * ramp * ramp / (1500 * 1500);
+}
+static uint8_t cal_fault_leds(uint64_t faults) {
+  // The strip has eight button groups, each driven as a pair of pixels.
+  // A/B line up with the buttons; D/E and the centers straddle two groups.
+  uint8_t aligned = (uint8_t)faults | (uint8_t)(faults >> 8);
+  uint8_t between = (uint8_t)(faults >> 18) | (uint8_t)(faults >> 26);
+  if (faults & (UINT64_C(1) << 16))
+    between |= 1u << 2; // C1, between buttons 2 and 3.
+  if (faults & (UINT64_C(1) << 17))
+    between |= 1u << 6; // C2, between buttons 6 and 7.
+  return aligned | between | (between >> 1) | (between << 7);
+}
+static void cal_led_overlay(uint32_t now) {
+  uint32_t fill = 0;
+  bool replace_ring = true;
+  if (cal_chord_held) {
+    unsigned remaining = 3 - (now - cal_chord_ms) / 1000;
+    for (unsigned i = 0; i < 8; i++)
+      led_pixels[2 * i] = led_pixels[2 * i + 1] =
+          i < remaining ? CAL_LED_LEVEL * 0x01010100u : 0;
+    return;
+  } else if (touch.cal_blocked && !touch.calibrating) {
+    fill = (uint32_t)cal_breath(now - touch.cal_start_ms) << 16;
+  } else if (touch.calibrating) {
+    fill = cal_breath(now - touch.cal_start_ms) * 0x01010100u;
+  } else if (touch.cal_succeeded && now - touch.cal_success_ms < CAL_READY_MS) {
+    fill = CAL_LED_LEVEL << 24; // Green in DMA's GRB order.
+  } else {
+    replace_ring = touch.cal_retry;
+  }
+  uint8_t amber = touch.cal_blocked && !touch.calibrating
+                      ? 0 : cal_fault_leds(touch.cal_fault_mask);
+  uint32_t phase = now % 1200;
+  bool flash = phase < 120 || (phase >= 240 && phase < 360);
+  for (unsigned i = 0; i < 8; i++) {
+    if (amber & (1u << i))
+      led_pixels[2 * i] = led_pixels[2 * i + 1] =
+          flash ? (25u << 24) | (CAL_LED_LEVEL << 16) : 0;
+    else if (replace_ring)
+      led_pixels[2 * i] = led_pixels[2 * i + 1] = fill;
+  }
+}
+#endif
 static void leds_tick(uint32_t now) {
   if (now - led_last < 10 || dma_channel_is_busy(led_dma))
     return;
@@ -1103,6 +1364,9 @@ static void leds_tick(uint32_t now) {
     }
     led_pixels[2 * i] = led_pixels[2 * i + 1] = ((g << 16) | (r << 8) | b) << 8;
   }
+#if !ARCDECK_PRIME_KEYS
+  cal_led_overlay(now);
+#endif
   dma_channel_set_read_addr(led_dma, led_pixels, false);
   dma_channel_set_trans_count(led_dma, 16, true);
 }
@@ -1123,11 +1387,11 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
 #endif
   } else if (itf == 1) {
     nfc_reader_stop_studio();
-    light_runtime.detection_session = false;
-    live = false;
+    stream_set(STREAM_OFF, now);
     management.used = 0;
+    management_tx_len = 0;
     if (maintenance) {
-      maintenance = false;
+      maintenance_set(false);
       stop_lights();
     }
   } else if (itf == 2) {
@@ -1142,7 +1406,8 @@ void tud_umount_cb(void) {
   nfc_reader_stop_studio();
   nfc_reader_disconnected();
   memset(&light_runtime, 0, sizeof light_runtime);
-  maintenance = live = false;
+  stream_set(STREAM_OFF, to_ms_since_boot(get_absolute_time()));
+  maintenance_set(false);
 #if !ARCDECK_PRIME_KEYS
   scan = heartbeat_seen = false;
   gn = 0;
@@ -1150,6 +1415,7 @@ void tud_umount_cb(void) {
   io_seen = false;
   io_command_head = io_command_tail = io_reply_head = io_reply_tail = 0;
   management.used = 0;
+  management_tx_len = 0;
   delay_rings_reset();
   stop_lights();
 }
@@ -1173,7 +1439,7 @@ uint16_t curva_hid_input_get(uint8_t *p, uint16_t n) {
   io_input_report(p, maintenance ? 0 : delayed_buttons(), input_touch,
                   io_sequence);
 #if !ARCDECK_PRIME_KEYS
-  if (input_touch && touch_delay_ms)
+  if (input_touch)
     p[4] = delayed_touch_a();
 #endif
   return IO_INPUT_BYTES;
@@ -1207,12 +1473,10 @@ static void set_psoc_baud(uint32_t baud, uint32_t now) {
   uart_set_baudrate(uart0, baud);
   uint32_t flags = save_and_disable_interrupts();
   tail = head;
-  memset(&psoc, 0, sizeof psoc);
-  touch_release(&touch);
-  touch.calibrated = false;
-  touch.last_frame_ms = now - 101;
+  psoc = (PsocParser){.discard = true, .last_us = time_us_32()};
   psoc_baud = baud;
   restore_interrupts(flags);
+  reset_psoc_stream(now);
   uart_set_irq_enables(uart0, true, false);
 }
 #endif
@@ -1240,60 +1504,94 @@ int main(void) {
   gpio_set_function(PIN_GAME_UART_RX, GPIO_FUNC_UART);
   gpio_pull_up(PIN_GAME_UART_RX);
   leds_init();
-  uint32_t tick = to_ms_since_boot(get_absolute_time()), stream = 0;
+  uint32_t tick = to_ms_since_boot(get_absolute_time());
   nfc_light_init(tick);
   nfc_reader_init(tick);
   tusb_init();
   watchdog_enable(2000, true);
 #if !ARCDECK_PRIME_KEYS
   uint32_t game_tick = 0;
+  // Migrate the old zero threshold in RAM. The journal copy remains available
+  // for independent section saves.
+  if (persisted_touch.mode == TOUCH_ITO)
+    dirty = touch_config_migrate_ito(&config);
+  touch_configure(&touch, &config, &persisted_touch,
+                  to_ms_since_boot(get_absolute_time()));
 #endif
   uint8_t previous_keys[14] = {0};
   bool hid_sent = false;
   while (true) {
     watchdog_update();
     tud_task();
+    management_flush();
     uint32_t now = to_ms_since_boot(get_absolute_time());
     if (now - mgmt_ms > MGMT_TIMEOUT_MS) {
       nfc_reader_stop_studio();
-      live = false;
+      stream_set(STREAM_OFF, now);
       if (maintenance) {
-        maintenance = false;
+        maintenance_set(false);
         stop_lights();
       }
     }
 #if !ARCDECK_PRIME_KEYS
+    // Samples queued after this watermark may still be waiting in the UART ring
+    // when the loop reaches the USB writer.
+    uint32_t sample_watermark = now;
     static uint32_t dropped, errors;
     if (dropped != uart_dropped || errors != uart_errors) {
-      psoc.used = 0;
-      psoc.discard = true;
       tail = head;
-      psoc.last_us = time_us_32();
+      psoc = (PsocParser){.discard = true, .last_us = time_us_32()};
       dropped = uart_dropped;
       errors = uart_errors;
-      touch_release(&touch);
-      touch.calibrated = false;
+      reset_psoc_stream(now);
     }
     while (tail != head) {
       uint16_t pos = tail;
       __dmb();
+      uint32_t frame_ms = now;
+      if (psoc.used == sizeof psoc.data - 1) {
+        // Recover the actual sample timestamp across the IRQ clock's 32-bit wrap.
+        uint64_t sample_us = time_us_64();
+        uint32_t age_us = (uint32_t)sample_us - ring[pos].us;
+        frame_ms = (uint32_t)((sample_us - age_us) / 1000u);
+        if (live == STREAM_EXTENDED)
+          stream_tick(frame_ms);
+      }
+      uint32_t previous_errors = touch.errors;
       if (psoc_feed(&psoc, &touch, ring[pos].byte, ring[pos].us,
                     config.psoc_format)) {
-        touch.last_frame_ms = now;
-        touch_tick(&touch, &config, now);
+        if (live == STREAM_EXTENDED)
+          touch_window_sample(&touch_window, &touch, &config, frame_ms);
+        touch.last_frame_ms = frame_ms;
+        uint32_t gaps = touch.gap_100ms_count;
+        touch_tick(&touch, &config, frame_ms);
+        if (gaps != touch.gap_100ms_count)
+          touch_delay_reset(&touch_a_delay);
+      } else if (previous_errors != touch.errors) {
+        reset_psoc_stream(frame_ms);
       }
       tail = (pos + 1) & 511;
     }
+    now = to_ms_since_boot(get_absolute_time());
+    uint32_t gaps = touch.gap_100ms_count;
+    touch_poll(&touch, now);
+    if (gaps != touch.gap_100ms_count)
+      touch_delay_reset(&touch_a_delay);
 #endif
     uint8_t b[64];
     // Prime-Keys keeps CDC0 enumerated for USB compatibility.
     for (int port = ARCDECK_PRIME_KEYS ? 1 : 0; port < 3; port++)
-      if (tud_cdc_n_available(port)) {
+      if (port == 1) {
+        for (unsigned i = 0; i < sizeof b && !management_tx_len; i++) {
+          int byte = tud_cdc_n_read_char(1);
+          if (byte < 0)
+            break;
+          mgmt_feed(&management, (uint8_t)byte, now, manage, &now);
+        }
+      } else if (tud_cdc_n_available(port)) {
         uint32_t n = tud_cdc_n_read(port, b, sizeof b);
         for (uint32_t i = 0; i < n; i++) {
-          if (port == 1)
-            mgmt_feed(&management, b[i], now, manage, &now);
-          else if (port == 2)
+          if (port == 2)
             light_feed(0, b[i], now);
 #if !ARCDECK_PRIME_KEYS
           else
@@ -1311,10 +1609,12 @@ int main(void) {
     if (now != tick) {
       uint32_t elapsed = now - tick;
       tick = now;
-      if (elapsed > 1024)
-        elapsed = 1024;
+      if (elapsed > INPUT_DELAY_SLOTS)
+        elapsed = INPUT_DELAY_SLOTS;
 #if !ARCDECK_PRIME_KEYS
-      touch_tick(&touch, &config, now);
+      if (touch.mode != TOUCH_ITO && !touch.calibrating)
+        touch_tick(&touch, &config, now);
+      uint16_t previous_buttons = buttons;
 #endif
       for (size_t i = 0; i < sizeof pins; i++) {
         bool v = gpio_get(pins[i]) == !!(config.active_high & (1 << i));
@@ -1329,26 +1629,26 @@ int main(void) {
             buttons &= ~(1 << i);
         }
       }
+#if !ARCDECK_PRIME_KEYS
+      if (buttons != previous_buttons) {
+        button_edge_ms = now;
+        button_edge_mask = buttons ^ previous_buttons;
+      }
+      touch_chord_tick(now);
+#endif
       uint8_t cur_btn = buttons & 0xffu;
       uint8_t prev_btn = btn_delay_ring[delay_ring_pos];
 #if !ARCDECK_PRIME_KEYS
-      uint8_t cur_a = current_touch_a();
-      uint8_t prev_a = touch_a_delay_ring[delay_ring_pos];
+      touch_delay_tick(&touch_a_delay, touch_a_mask(&touch), elapsed);
 #endif
       // Hold previous samples across any stalled milliseconds so new transitions
       // land only in the current slot and never fire early.
       for (uint32_t s = 1; s < elapsed; s++) {
         delay_ring_pos = (delay_ring_pos + 1) & DELAY_RING_MASK;
         btn_delay_ring[delay_ring_pos] = prev_btn;
-#if !ARCDECK_PRIME_KEYS
-        touch_a_delay_ring[delay_ring_pos] = prev_a;
-#endif
       }
       delay_ring_pos = (delay_ring_pos + 1) & DELAY_RING_MASK;
       btn_delay_ring[delay_ring_pos] = cur_btn;
-#if !ARCDECK_PRIME_KEYS
-      touch_a_delay_ring[delay_ring_pos] = cur_a;
-#endif
       uint16_t out_buttons = delayed_buttons();
       uint8_t keys[14] = {0};
       if (!maintenance && !game_busy(now))
@@ -1392,12 +1692,12 @@ int main(void) {
       }
     }
 #endif
-    if (live && now - stream >= 20) {
-      uint8_t data[164], out[173];
-      snapshot(data, now);
-      send_cdc(1, out, mgmt_encode(out, 0x40, 0, data, 164));
-      stream = now;
-    }
+#if !ARCDECK_PRIME_KEYS
+    stream_tick(live == STREAM_EXTENDED ? sample_watermark : now);
+#else
+    stream_tick(now);
+#endif
+    stream_flush();
     leds_tick(now);
     status_led_tick(now);
     nfc_reader_task(now);

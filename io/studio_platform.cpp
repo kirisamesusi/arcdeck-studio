@@ -63,8 +63,8 @@ std::string run_helper(const Path &helper, const std::vector<std::wstring> &args
 }
 }
 
-Path file_dialog(HWND owner, const wchar_t *title, const wchar_t *pattern,
-                 const wchar_t *default_name, bool folder) {
+Path FilePicker::show(HWND owner, const FileDialogSpec &spec) {
+  const auto &[title, pattern, default_name, folder] = spec;
   ComPtr<IFileDialog> dialog;
   auto status = CoCreateInstance(default_name ? CLSID_FileSaveDialog : CLSID_FileOpenDialog,
                                  nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
@@ -83,7 +83,9 @@ Path file_dialog(HWND owner, const wchar_t *title, const wchar_t *pattern,
     const auto extension = Path(default_name).extension().wstring();
     if (extension.size() > 1) dialog->SetDefaultExtension(extension.c_str() + 1);
   }
+  active_ = dialog.Get();
   status = dialog->Show(owner);
+  active_ = nullptr;
   if (status == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return {};
   if (FAILED(status)) throw std::runtime_error("Windows 文件对话框失败");
   ComPtr<IShellItem> item;
@@ -93,6 +95,10 @@ Path file_dialog(HWND owner, const wchar_t *title, const wchar_t *pattern,
   const Path result(path);
   CoTaskMemFree(path);
   return result;
+}
+
+void FilePicker::cancel() {
+  if (active_) active_->Close(HRESULT_FROM_WIN32(ERROR_CANCELLED));
 }
 
 Json port_helper(const Path &helper, const std::vector<std::wstring> &args, const Json &input) {

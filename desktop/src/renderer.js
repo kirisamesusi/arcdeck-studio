@@ -21,6 +21,27 @@ let prime = null, // last PRIME params read back from the touch board
   primeImage = null,
   primeLevels = null, // last 0xC1 stream frame: { levels[34], active[34] }
   lastInteraction = Date.now();
+let primeCooldownTimer = null,
+  // Fullscreen TEST session (shared overlay); `curva: true` = Curva view.
+  primeTest = null,
+  // A PRIME link dropped while RAM-only edits were pending (P2-04).
+  primeUnsavedBeforeDrop = false;
+// Curva ITO (FE-3a): last `curva-ito-status` reply (null = unknown or old
+// firmware without the command), optional idle stats / crosstalk arrows fed
+// to the health card, and the zero-drift countdown session.
+let curvaItoStatus = null,
+  curvaItoEpoch = 0,
+  curvaLastIdleStats = null,
+  curvaLastArrows = [],
+  curvaHealthCard = null,
+  curvaZd = null, // { timer, remaining, running }
+  // Firmware 20 ms / 300 Hz stream (snapshot.curvaStream; null = old
+  // firmware or mock fallback): dedupe state and the optimiser's capture sink
+  // { frames, breaks, available } (breaks++ on gap / generation change).
+  curvaStreamState = null,
+  curvaStreamSink = null,
+  // connection.capabilities of the current link (curvaZoneDisable, …).
+  connCaps = {};
 let imageKind = null,
   wizard = null,
   optimiser = null,
@@ -102,6 +123,24 @@ let touchSelection = null,
 let comAvailable = false;
 let currentCom = null;
 let connInfo = null; // RP2040 INFO of the current connection
+const onlineUpdate = {
+  phase: "idle",
+  result: null,
+  error: null,
+  request: null,
+  reconnectQueued: false,
+  refreshAfter: 0,
+  manualLocal: false,
+  announced: "",
+  drillSkip: "",
+  bannerTimer: null,
+  bannerRemaining: 0,
+  bannerStarted: 0,
+  confirmation: null,
+  active: null,
+  firmware: null,
+  studio: null,
+};
 let comEpoch = 0;
 let psocLinkReady = false;
 let inventory = { boards: [], primes: [] },
@@ -244,12 +283,8 @@ const readerInitialState = () => ({
   lightSaving: false,
   lightSent: "", // JSON of the last NfcLightRequest the device holds
 });
-// pickerOrigin / pickerPreview: colour-picker live preview for GP6 (survive
-// resetReader so an open dialog still closes cleanly).
 const reader = {
   epoch: 0,
-  pickerOrigin: null,
-  pickerPreview: null,
   ...readerInitialState(),
 };
 let prefs = M.preferences(),
@@ -288,7 +323,7 @@ function toast(message, error = false) {
   }, 5000);
 }
 async function run(fn) {
-  if (busy) return;
+  if (busy || onlineUpdate.active) return;
   busy = true;
   controls();
   try {
@@ -382,7 +417,52 @@ function updateControls() {
     "psoc-format",
   ])
     $(id).disabled = !rp || busy || !curva;
-  $("prime-optimise").disabled = !primeReady || busy;
+  const curvaReady = connected && curva && !!config,
+    itoReady = curvaReady && !!curvaItoStatus,
+    zdRunning = !!curvaZd;
+  $("curva-touch-mode").disabled = !itoReady || busy || zdRunning || !!optimiser;
+  $("curva-zero-drift-btn").disabled = $("curva-health-zero-drift").disabled =
+    !itoReady || busy || zdRunning || !!last?.game;
+  $("curva-fullscreen-test").disabled =
+    !rp || !curva || busy || !!last?.game || !!primeTest;
+  $("curva-health-refresh").disabled = !curvaReady || busy;
+  $("curva-health-export").disabled = !curvaHealthCard;
+  $("curva-zd-start").disabled =
+    !itoReady || busy || zdRunning || !!last?.game;
+  $("curva-zd-save-ref").disabled = !itoReady || busy || zdRunning;
+  $("curva-cal-track").hidden = optimiser?.mode !== "curva";
+  document.querySelectorAll('input[name="curva-cal-track"]').forEach(
+    (radio) =>
+      (radio.disabled =
+        optimiser?.mode !== "curva" ||
+        busy ||
+        !!optimiser.running ||
+        !!optimiser.applying ||
+        !!optimiser.curvaPlan),
+  );
+  // Caps re-shows every [data-cap] node; the TEST countdown only shows while
+  // a zero-drift countdown runs on top of the Curva TEST view.
+  $("curva-zero-drift-countdown").hidden = !(
+    primeTest?.curva && curvaZd?.timer
+  );
+  const curvaTest = !!primeTest?.curva;
+  for (const id of ["curva-test-panel", "curva-test-bars", "curva-test-threshold-field"])
+    $(id).hidden = !curvaTest;
+  $("prime-test-meter").querySelectorAll(".pt-meter-on, .pt-meter-off")
+    .forEach((mark) => (mark.hidden = !curvaTest));
+  if (curvaTest) {
+    $("prime-test-save").disabled = $("curva-test-threshold").disabled =
+      !rp || busy || !!last?.game;
+    if (curvaZoneOff(primeTest.index)) $("curva-test-threshold").disabled = true;
+  }
+  $("prime-optimise").disabled = !primeReady || busy || primeCooldownTimer !== null;
+  $("prime-fullscreen-test").disabled = !primeReady || busy || !!last?.game;
+  $("opt-v9-settings").hidden =
+    !touchPrime || optimiser?.mode !== "prime" || !!optimiser?.verified;
+  $("opt-v9-settings").inert =
+    $("opt-v9-settings").hidden || !!optimiser?.running || !!optimiser?.applying;
+  $("opt-gain-restore").disabled =
+    !primeReady || !!optimiser?.running || !!optimiser?.applying;
   const presetOk = presetAvailable() && !busy;
   $("prime-presets").classList.toggle("is-disabled", !presetOk);
   document
@@ -436,15 +516,23 @@ function updateControls() {
   document
     .querySelectorAll(".zone-threshold, [id^=threshold-].edit, [id^=map-].edit")
     .forEach((el) => (el.disabled = !rp || busy || !curva));
+  // A disabled zone's sensitivity inputs stay greyed ("已禁用") until the
+  // zone is re-enabled through its switch.
+  if (rp && curva)
+    for (let i = 0; i < 34; i++)
+      if (curvaZoneOff(i, draft) || curvaZoneOff(i))
+        $("threshold-" + i).disabled = $("zone-threshold-" + i).disabled = true;
+  renderZoneDisableSwitches();
   document
     .querySelectorAll(".zone-prime-threshold")
     .forEach((el) => (el.disabled = !primeReady || busy));
   /* DEV_PREVIEW_START */
   document
     .querySelectorAll("#dev-preview-bar button")
-    .forEach((b) => (b.disabled = busy || primeFlashing));
+    .forEach((b) => (b.disabled = busy || primeFlashing || !!onlineUpdate.active));
   /* DEV_PREVIEW_END */
   renderReader();
+  renderOnlineUpdate();
 }
 function activeMask() {
   return M.presence(reportedPresence, observedPresence, prefs);
@@ -453,7 +541,7 @@ function activeMask() {
 // (prime-levels) and is redrawn by renderPrimeLevels().
 function clearLive() {
   document
-    .querySelectorAll(".sensor")
+    .querySelectorAll("#topology .sensor")
     .forEach((el) => el.classList.remove("button-on"));
   document
     .querySelectorAll(".function-key, .key-test")
@@ -463,7 +551,7 @@ function clearLive() {
     return;
   }
   document
-    .querySelectorAll(".sensor")
+    .querySelectorAll("#topology .sensor")
     .forEach((el) => el.classList.remove("touch-on"));
   for (let i = 0; i < 34; i++) {
     text("sensor-intensity-" + i, "—");
@@ -473,32 +561,38 @@ function clearLive() {
   touchFrame = null;
   renderTouchStats();
   text("stat-link", "已断开");
+  if (primeTest?.curva) renderCurvaTestLevels();
 }
 // PRIME HID stream (0x46) runs only while live data is on screen; it is
 // released when the user leaves the overview/config pages, goes idle, hides
 // the window or the host reports a game session (§5.4 mutual exclusion).
 const PRIME_IDLE_MS = 60000,
   PRIME_RETRY_MS = 10000;
-let primeStreamFailed = 0;
-function updatePrimeStream() {
+let primeStreamFailed = 0,
+  primeStreamRequest = 0;
+function updatePrimeStream(forceStop = false) {
   const want =
+    forceStop !== true &&
     connected &&
     caps.has("touch-prime") &&
     !!primeDraft &&
+    !onlineUpdate.active &&
     !optimiser &&
     !primeFlashing &&
     !last?.game &&
     !document.hidden &&
-    (page === "overview" || page === "config" || meter.active) &&
-    (meter.active || Date.now() - lastInteraction < PRIME_IDLE_MS) &&
+    (!!primeTest ||
+      ((page === "overview" || page === "config" || meter.active) &&
+        (meter.active || Date.now() - lastInteraction < PRIME_IDLE_MS))) &&
     Date.now() - primeStreamFailed > PRIME_RETRY_MS;
   if (want === primeStreamWanted) return;
   primeStreamWanted = want;
-  const epoch = editEpoch;
+  const epoch = editEpoch,
+    request = ++primeStreamRequest;
   api
     .call("prime-stream", want)
     .then(() => {
-      if (epoch !== editEpoch) return;
+      if (epoch !== editEpoch || request !== primeStreamRequest) return;
       primeStreaming = want && primeStreamWanted;
       if (!primeStreaming) {
         primeLevels = null;
@@ -506,15 +600,18 @@ function updatePrimeStream() {
       }
     })
     .catch((e) => {
-      if (epoch !== editEpoch) return;
+      if (epoch !== editEpoch || request !== primeStreamRequest) return;
       primeStreamWanted = primeStreaming = false;
       if (want) {
         primeStreamFailed = Date.now();
+        renderPrimeTestLevels(false);
+        if (isPrimeGameFault(e.message)) closePrimeTest();
         toast(e.message, true);
       }
     });
 }
 function choosePage(name) {
+  if (onlineUpdate.active) return;
   if (name !== "overview" && presetDrag) cancelPresetDrag();
   if (listening !== null) {
     listening = null;
@@ -543,12 +640,16 @@ function choosePage(name) {
       update: "固件与更新",
     }[name],
   );
-  if (name === "advanced") draw();
+  if (name === "advanced") {
+    draw();
+    refreshCurvaIto();
+  }
   // Entering 基础设置 re-reads the ports once (MI_09 may have appeared late).
   if (name === "settings" && comTracked() && !comAdapting)
     refreshCurrentCom({ keepStatus: true }).catch(() => {});
   updatePrimeStream();
   updateReaderPolling();
+  if (name === "update") renderOnlineUpdate();
 }
 function addSVG(tag, attrs, parent) {
   const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -810,6 +911,12 @@ function makeInlineEditor(group, index, x, y) {
       clearSel();
       return;
     }
+    // Blurred because the overview switch is disabling (busy) or just disabled
+    // this zone: keep it selected so the same switch can re-enable it.
+    if (input.disabled && (busy || curvaZoneOff(index, draft))) {
+      pendingInline.delete(index);
+      return;
+    }
     if (input.value === "" || !input.checkValidity()) {
       pendingInline.delete(index);
       input.value = M.thresholdDisplay(draft.threshold[index]) || "";
@@ -867,9 +974,11 @@ async function flushInline() {
       if (display !== M.thresholdDisplay(config.threshold[index]))
         next.threshold[index] = M.thresholdRaw(display);
     try {
+      const before = [...config.threshold];
       const actual = await api.call("action", "apply", next);
       if (epoch !== editEpoch) return;
       config = structuredClone(actual);
+      rebaseCurvaAfterEdit(before, actual.threshold);
       for (const [index] of changed)
         draft.threshold[index] = actual.threshold[index];
       if (save) {
@@ -923,6 +1032,7 @@ function makeUI() {
       path.isPointInFill(point),
     );
     if (zone) selectTouch(Number(zone.parentElement.dataset.index));
+    else clearIdleTouchSelection();
   });
   addSVG(
     "circle",
@@ -999,6 +1109,20 @@ function makeUI() {
     g.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
+        // A selected disabled zone keeps focus on its own <g> (its inline
+        // editor cannot take it): Enter there deselects instead of
+        // re-selecting, mirroring the global Enter / Escape handler.
+        if (
+          e.key === "Enter" &&
+          touchSelection === i &&
+          caps.has("touch-curva") &&
+          curvaZoneOff(i)
+        ) {
+          touchSelection = null;
+          refreshSelection();
+          g.blur();
+          return;
+        }
         selectTouch(i);
       }
     });
@@ -1091,6 +1215,25 @@ function makeUI() {
         renderThresholds();
       }
     });
+    // Per-zone disable switch (P2-02): writes 65535 to device RAM, like the
+    // batch tools on this page; unchecking restores the stored base.
+    const disable = document.createElement("input");
+    Object.assign(disable, {
+      type: "checkbox",
+      id: "disable-" + i,
+      className: "zone-disable-check",
+      disabled: true,
+    });
+    disable.setAttribute("aria-label", "禁用 " + names[i]);
+    disable.addEventListener("change", () =>
+      toggleCurvaZone(i, disable, { source: "draft" }),
+    );
+    const disableLabel = document.createElement("label");
+    disableLabel.className = "zone-disable-toggle is-compact";
+    disableLabel.append(disable, Object.assign(document.createElement("span"), { textContent: "禁用" }));
+    const thresholdCell = document.createElement("div");
+    thresholdCell.className = "threshold-cell";
+    thresholdCell.append(threshold, disableLabel);
     const primeCell = (field, min, max, label) => {
       const input = document.createElement("input");
       Object.assign(input, {
@@ -1111,7 +1254,7 @@ function makeUI() {
       check,
       names[i],
       mapping,
-      threshold,
+      thresholdCell,
       primeCell("thresholds", 0, 255, "PRIME 阈值"),
       primeCell("gates", 0, P.GATE_MAX, "死区"),
       primeCell("gains", P.GAIN_MIN, P.GAIN_MAX, "增益"),
@@ -1557,15 +1700,25 @@ function renderMapping() {
 }
 function renderThresholds() {
   if (!draft) return;
+  const sensors = document.querySelectorAll("#topology .sensor");
   for (let i = 0; i < 34; i++) {
-    const d = M.thresholdDisplay(draft.threshold[i]);
+    // 65535 is the disable sentinel: show "已禁用", never the raw value.
+    const off = curvaZoneOff(i, draft),
+      d = off ? 0 : M.thresholdDisplay(draft.threshold[i]);
     $("threshold-" + i).value = d || "";
-    $("threshold-" + i).placeholder = d ? "" : "停用";
-    text("sensor-value-" + i, d || "停用");
+    $("threshold-" + i).placeholder = off ? "已禁用" : "";
+    $("row-" + i).classList.toggle("zone-off", off);
+    $("row-" + i).classList.toggle("is-disabled", off);
+    sensors[i]?.classList.toggle("is-disabled", curvaZoneOff(i));
+    text("sensor-value-" + i, off ? "已禁用" : d);
     const editor = $("zone-threshold-" + i);
+    editor.placeholder = off ? "已禁用" : "";
+    if (off) pendingInline.delete(i);
     if (!pendingInline.has(i) && document.activeElement !== editor)
       editor.value = d || "";
   }
+  renderZoneDisableSwitches();
+  renderTouchStats();
   if (caps.has("touch-curva")) renderPresetBar();
 }
 function renderFunctionKeys() {
@@ -1624,7 +1777,7 @@ function renderPresence() {
   renderFunctionKeys();
 }
 function refreshSelection() {
-  document.querySelectorAll(".sensor").forEach((el, i) => {
+  document.querySelectorAll("#topology .sensor").forEach((el, i) => {
     const touch = touchSelection === i,
       checked = selected.has(i);
     el.classList.toggle("selected", touch);
@@ -1640,6 +1793,19 @@ function toggleSelection(i) {
   if (selected.has(i)) selected.delete(i);
   else selected.add(i);
   refreshSelection();
+}
+// A selected zone whose inline editor cannot hold focus (a disabled Curva
+// zone: its <input> is disabled) never gets the editor's blur, which is what
+// normally clears the selection. Blank clicks and Enter / Escape use this.
+function clearIdleTouchSelection() {
+  if (!Number.isInteger(touchSelection)) return false;
+  const editor = $(
+    (caps.has("touch-prime") ? "zone-prime-" : "zone-threshold-") + touchSelection,
+  );
+  if (editor && !editor.disabled && document.activeElement === editor) return false;
+  touchSelection = null;
+  refreshSelection();
+  return true;
 }
 function selectTouch(i) {
   if (touchSelection !== i) document.activeElement?.blur();
@@ -1802,19 +1968,58 @@ function getCurvaBase() {
         arr.length === 34 &&
         arr.every((v) => Number.isInteger(v) && v >= 0 && v <= 999)
       )
-        return arr;
+        // Legacy bases stored a disabled zone as 0: read it as the default.
+        return M.curvaNormalizeBase(arr);
     }
   } catch {}
-  return Array(34).fill(M.CURVA_DEFAULT_DISPLAY_THRESHOLD);
+  return M.curvaNormalizeBase(null);
 }
-function saveCurvaBase(rawThresholds34) {
+// Per-zone patch (P2-02): only `zones` that were calibrated and are enabled
+// on the device take the new value; disabled / failed zones keep their old
+// non-zero base so "取消禁用" can always restore a real sensitivity.
+function saveCurvaBase(rawThresholds34, zones) {
   if (!Array.isArray(rawThresholds34) || rawThresholds34.length !== 34) return;
   try {
     window.localStorage?.setItem(
       curvaBaseKey(),
-      JSON.stringify(rawThresholds34.map((r) => M.thresholdDisplay(r))),
+      JSON.stringify(M.curvaPatchBase(getCurvaBase(), rawThresholds34, zones)),
     );
   } catch {}
+}
+// -5..+5 level the user last picked on this device (reset to 0 by manual
+// per-zone edits). It is preferred whenever it still matches the device:
+// clamped thresholds (all at 1 / 999) make several levels look identical,
+// and without it the match would fall back to 0 — wrong highlight, and a
+// re-enabled zone would come back at the level-0 base.
+let curvaPresetLevel = { key: "", level: 0 };
+function curvaPickedLevel() {
+  return curvaPresetLevel.key === curvaBaseKey() ? curvaPresetLevel.level : null;
+}
+function curvaMatchCurrent() {
+  return config
+    ? M.curvaMatchPreset(config.threshold, curvaEffectiveBase(), curvaPickedLevel())
+    : null;
+}
+function curvaCurrentLevel() {
+  const derived = curvaMatchCurrent();
+  if (derived !== null) return derived;
+  return curvaPickedLevel() ?? 0;
+}
+// Manual per-zone edits (overview inline, config page, fullscreen TEST) make
+// the user's current values the new level-0 base: the candy bar returns to 0
+// and later -5..+5 shift from the hand-tuned values instead of erasing them.
+// Disabled zones keep their previous non-zero base.
+function rebaseCurvaAfterEdit(beforeRaw34, afterRaw34) {
+  if (!caps.has("touch-curva") || !M.curvaSensitivityEdited(beforeRaw34, afterRaw34))
+    return false;
+  try {
+    window.localStorage?.setItem(
+      curvaBaseKey(),
+      JSON.stringify(M.curvaRebaseFromThresholds(getCurvaBase(), afterRaw34)),
+    );
+  } catch {}
+  curvaPresetLevel = { key: curvaBaseKey(), level: 0 };
+  return true;
 }
 function presetAvailable() {
   if (!connected) return false;
@@ -1822,8 +2027,8 @@ function presetAvailable() {
   if (caps.has("touch-curva")) return !!config && !!draft;
   return false;
 }
-function curvaEffectiveBase() {
-  const base = getCurvaBase();
+function curvaEffectiveBase(stored = null) {
+  const base = stored ?? getCurvaBase();
   if (!config) return base;
   return base.map((d, i) =>
     config.threshold[i] === 65535
@@ -1838,9 +2043,7 @@ function activePresetLevel() {
   if (caps.has("touch-prime"))
     return primePresetUncertain ? null : presetLevel(prime);
   if (caps.has("touch-curva"))
-    return config
-      ? M.curvaMatchPreset(config.threshold, curvaEffectiveBase())
-      : null;
+    return curvaMatchCurrent();
   return null;
 }
 function renderPresetBar() {
@@ -1948,12 +2151,26 @@ async function applyPreset(level) {
       );
     }
     const epoch = editEpoch;
+    // Unapplied hand-tuned sensitivities on the config page (draft differs
+    // from the device on an enabled zone) become the new level-0 base first,
+    // so the preset shifts them instead of silently discarding them.
+    // The rebase is persisted only once the device accepted the preset.
+    const baseKey = curvaBaseKey(),
+      keptDraft = M.curvaSensitivityEdited(config.threshold, draft.threshold),
+      base = keptDraft
+        ? M.curvaRebaseFromThresholds(getCurvaBase(), draft.threshold)
+        : null;
     const next = structuredClone(config);
-    next.threshold = M.curvaPresetThresholds(curvaEffectiveBase(), level);
+    next.threshold = M.curvaPresetThresholds(curvaEffectiveBase(base), level);
     const actual = await api.call("action", "apply", next);
     if (epoch !== editEpoch) return;
+    if (base && baseKey === curvaBaseKey())
+      try {
+        window.localStorage?.setItem(baseKey, JSON.stringify(base));
+      } catch {}
     config = structuredClone(actual);
     draft.threshold = [...actual.threshold];
+    curvaPresetLevel = { key: curvaBaseKey(), level };
     if (save) {
       try {
         await api.call("action", "save");
@@ -1970,9 +2187,10 @@ async function applyPreset(level) {
     }
     renderThresholds();
     toast(
-      save
+      (save
         ? `已应用全局灵敏度 ${level === 0 ? "标准档" : levelText(level)} 并保存生效`
-        : `已将全局灵敏度 ${level === 0 ? "标准档" : levelText(level)} 应用到 RAM`,
+        : `已将全局灵敏度 ${level === 0 ? "标准档" : levelText(level)} 应用到 RAM`) +
+        (keptDraft ? "（已保留参数页未应用的灵敏度手调值作为基准）" : ""),
     );
     return;
   }
@@ -2065,6 +2283,422 @@ async function applyPrimeBatch(indices) {
   );
   toast("已修改 " + indices.length + " 个分区；保存到设备后断电保留。");
 }
+const PORTRAIT_ALIGN_KEY = "arcdeck.portraitAlign.v1";
+const portraitAlignVars = {
+  "align-top-offset": "--portrait-top-offset",
+  "align-top-max-h": "--portrait-top-max-h",
+  "align-circle-offset": "--portrait-circle-offset-y",
+  "align-circle-scale": "--portrait-circle-scale",
+};
+function updatePortraitAlign(saved) {
+  const values = {};
+  for (const [id, variable] of Object.entries(portraitAlignVars)) {
+    const input = $(id);
+    if (saved)
+      input.value = Number.isFinite(saved[id]) ? saved[id] : input.defaultValue;
+    const value = (values[id] = input.valueAsNumber);
+    const scale = id === "align-circle-scale";
+    const unlimited = id === "align-top-max-h" && value === Number(input.max);
+    document.documentElement.style.setProperty(
+      variable,
+      scale ? String(value / 100) : unlimited ? "100dvh" : value + "px",
+    );
+    text(id + "-value", scale ? value + "%" : unlimited ? "不限" : value + " px");
+  }
+  return values;
+}
+function showPortraitAlign(open) {
+  const panel = $("layout-align-panel");
+  const trigger = $(primeTest ? "prime-test-align-btn" : "layout-align-btn");
+  const restoreFocus = !open && panel.contains(document.activeElement);
+  panel.hidden = !open;
+  for (const id of ["layout-align-btn", "prime-test-align-btn"])
+    $(id).setAttribute("aria-expanded", String(open && $(id) === trigger));
+  if (open) $("align-top-offset").focus();
+  else if (restoreFocus) trigger.focus();
+}
+function clearPrimeCooldown() {
+  clearInterval(primeCooldownTimer);
+  primeCooldownTimer = null;
+  $("prime-cooldown-banner").hidden = true;
+}
+function startPrimeCooldown(seconds = 10, reason = "设备启动") {
+  clearPrimeCooldown();
+  const duration = Number.isFinite(seconds) ? Math.max(0, seconds) : 10;
+  const deadline = Date.now() + duration * 1000;
+  const tick = () => {
+    const secondsLeft = Math.max(0, (deadline - Date.now()) / 1000);
+    const remaining = Math.ceil(secondsLeft);
+    $("prime-cooldown-fill").style.width = duration ? `${(secondsLeft / duration) * 100}%` : "0%";
+    text("prime-cooldown-seconds", remaining);
+    text("prime-cooldown-title", "请勿触碰触摸面板 · 禁触保护中");
+    text(
+      "prime-cooldown-detail",
+      `${reason}后基线正在收敛，请移开双手，剩余 ${remaining} 秒。若断开前刚修改过参数且未保存，重连后可能已恢复为板内保存值，请核对后重新应用并保存。`,
+    );
+    if (!remaining) {
+      clearPrimeCooldown();
+      controls();
+    }
+  };
+  if (duration > 0) {
+    $("prime-cooldown-banner").hidden = false;
+    primeCooldownTimer = setInterval(tick, 1000);
+  }
+  tick();
+  controls();
+}
+function isPrimeGameFault(message) {
+  return /游戏.*(?:正在运行|正在使用|占用)|(?:game session|game port).*(?:running|active|in use)/i.test(message);
+}
+function selectPrimeTestZone(index) {
+  primeTest.index = (index + 34) % 34;
+  const i = primeTest.index;
+  text("prime-test-zone", names[i]);
+  if (primeTest.curva) {
+    const view = M.curvaThresholdView(config?.threshold?.[i]);
+    $("curva-test-threshold").value = view.display ?? "";
+    $("curva-test-threshold").placeholder = view.disabled ? "已禁用" : "";
+    renderCurvaTestLevels();
+    controls();
+    return;
+  }
+  const gateMax = P.gateMax(prime.fw);
+  $("prime-test-gate").max = gateMax;
+  document.querySelector('label[for="prime-test-gate"] small').textContent = `0–${gateMax}`;
+  $("prime-test-threshold").value = prime.thresholds[i];
+  $("prime-test-gate").value = prime.gates[i];
+  $("prime-test-gain").value = (prime.gains[i] / 10).toFixed(1);
+  renderPrimeTestLevels(!!primeLevels && Date.now() - primeReceived < 500);
+}
+function renderPrimeTestLevels(fresh) {
+  if (!primeTest) return;
+  if (primeTest.curva) return renderCurvaTestLevels();
+  const i = primeTest.index;
+  const frame = fresh ? primeLevels : null;
+  const level = frame?.levels[i];
+  text("prime-test-level", level ?? "—");
+  const raw = frame?.raw ?? (Date.now() - primeTest.rawReceived < 500 ? primeTest.raw : null);
+  text("prime-test-raw", (frame && raw?.[i]) ?? "—");
+  text("prime-test-trigger", frame ? (frame.active?.[i] ? "已触发" : "未触发") : "—");
+  const link = $("prime-test-link");
+  link.textContent = frame ? "实时流" : primeStreamWanted ? "等待实时流" : "实时流已暂停";
+  link.dataset.tone = frame ? "on" : "off";
+  const meter = $("prime-test-meter");
+  meter.querySelector(".pt-meter-fill").style.width = ((level ?? 0) / 255) * 100 + "%";
+  meter.querySelector(".pt-meter-mark").style.left =
+    (Number($("prime-test-threshold").value) / 255) * 100 + "%";
+  $("prime-test-topology").querySelectorAll(".sensor").forEach((zone, index) => {
+    zone.classList.remove("is-disabled");
+    zone.classList.toggle("touch-on", !!frame?.active?.[index]);
+    zone.classList.toggle("selected", i === index);
+    zone.setAttribute("aria-pressed", String(i === index));
+  });
+}
+async function refreshPrimeTestRaw(session) {
+  if (busy || session.rawPending || Date.now() < session.rawPollAt) return;
+  session.rawPending = true;
+  session.rawPollAt = Date.now() + 250;
+  try {
+    const { raw } = await api.call("prime-raw");
+    if (primeTest !== session || !primeStreamWanted || raw?.length !== 34) return;
+    session.raw = raw;
+    session.rawReceived = Date.now();
+    renderPrimeTestLevels(!!primeLevels && Date.now() - primeReceived < 500);
+  } catch (e) {
+    if (primeTest === session && isPrimeGameFault(e.message)) {
+      primeStreamFailed = Date.now();
+      closePrimeTest();
+      updatePrimeStream();
+    }
+  } finally {
+    session.rawPending = false;
+  }
+}
+function ensureTestTopology() {
+  const svg = $("prime-test-topology");
+  if (svg.childElementCount) return;
+  for (const node of $("topology").children) {
+    const copy = node.cloneNode(true);
+    copy.querySelectorAll("foreignObject, [id]").forEach((el) => el.remove());
+    copy.classList.remove("button-on", "touch-on", "selected", "is-disabled");
+    svg.append(copy);
+  }
+}
+async function enterTestFullscreen(session) {
+  try {
+    if (document.fullscreenElement) return;
+    await document.documentElement.requestFullscreen?.();
+    if (document.fullscreenElement !== document.documentElement) return;
+    if (primeTest === session) session.fullscreen = true;
+    else await document.exitFullscreen?.();
+  } catch {}
+}
+// The overlay is PRIME-first markup; the Curva view swaps these in place
+// (PRIME dead-zone/gain fields and the Curva d strip are toggled by caps).
+const TEST_READOUT_LABELS = {
+  prime: ["电平", "原始", "触发"],
+  curva: ["d", "灵敏度", "触发"],
+};
+function setTestView(curva) {
+  const overlay = $("prime-test-overlay");
+  overlay.dataset.mode = curva ? "curva" : "prime";
+  text("prime-test-title", curva ? "Curva 全屏 TEST" : "全屏 TEST 模式");
+  overlay
+    .querySelectorAll(".pt-readout dt")
+    .forEach(
+      (dt, i) =>
+        (dt.textContent = TEST_READOUT_LABELS[curva ? "curva" : "prime"][i]),
+    );
+  $("prime-test-apply").hidden = curva;
+  $("prime-test-meter").querySelector(".pt-meter-mark").hidden = curva;
+  if (!curva) $("prime-test-meter").style.removeProperty("--t");
+}
+async function openPrimeTest() {
+  if (primeTest || $("prime-fullscreen-test").disabled) return;
+  ensureTestTopology();
+  showPortraitAlign(false);
+  const session = (primeTest = {
+    index: touchSelection ?? 0,
+    streamWasOn:
+      page === "overview" &&
+      primeStreamWanted &&
+      Date.now() - lastInteraction < PRIME_IDLE_MS,
+    fullscreen: false,
+    rawPollAt: 0,
+    rawReceived: 0,
+  });
+  setTestView(false);
+  const overlay = $("prime-test-overlay");
+  // Keep the shared controls inside the active ARIA modal while testing.
+  overlay.append($("layout-align-panel"));
+  overlay.hidden = false;
+  text("prime-test-status", "点选圆盘上的区块即可切换调参目标。");
+  controls();
+  updatePrimeStream();
+  selectPrimeTestZone(session.index);
+  $("prime-test-exit").focus();
+  await enterTestFullscreen(session);
+}
+// Curva TEST: live d per zone from the RP2040 snapshot (raw - firmware
+// baseline), T_on from the running config, the 0.65 T release line is
+// display-only (firmware fixed). No extra device traffic.
+async function openCurvaTest() {
+  if (primeTest || $("curva-fullscreen-test").disabled) return;
+  ensureTestTopology();
+  showPortraitAlign(false);
+  const session = (primeTest = {
+    curva: true,
+    index: touchSelection ?? 0,
+    streamWasOn: false,
+    fullscreen: false,
+  });
+  setTestView(true);
+  const overlay = $("prime-test-overlay");
+  overlay.append($("layout-align-panel"));
+  overlay.hidden = false;
+  text(
+    "prime-test-status",
+    "逐区按压验收：读数越过实线（灵敏度）即触发，跌破虚线（释放值）即释放（固件固定）。点选区块查看读数。",
+  );
+  controls();
+  selectPrimeTestZone(session.index);
+  $("prime-test-exit").focus();
+  await enterTestFullscreen(session);
+}
+function curvaTestZone(z, s) {
+  const T = config?.threshold?.[z],
+    ch = config?.map?.[z],
+    enabled = Number.isInteger(T) && T > 0 && T < 65535,
+    d =
+      s && Number.isInteger(ch) && Number.isFinite(s.raw?.[ch]) && Number.isFinite(s.baseline?.[ch])
+        ? Math.round(s.raw[ch] - s.baseline[ch])
+        : null,
+    // T_on sits at mid-scale so every bar reads the same way.
+    scale = enabled ? T * 2 : 1000;
+  return {
+    d,
+    T: enabled ? T : null,
+    release: enabled ? Math.round((T * 13) / 20) : null,
+    on: !!s?.active?.[z],
+    dScale: d === null ? 0 : Math.max(0, Math.min(1, d / scale)),
+    tScale: enabled ? 0.5 : 0,
+  };
+}
+function renderCurvaTestLevels() {
+  if (!primeTest?.curva) return;
+  const i = primeTest.index,
+    s = last,
+    fresh =
+      connected &&
+      !!config &&
+      !!s?.psocOnline &&
+      Date.now() - received < 500 &&
+      Array.isArray(s.raw) &&
+      Array.isArray(s.baseline),
+    frame = fresh ? s : null,
+    // Firmware fault codes (or legacy faultZones); disabled zones never warn.
+    faults = M.curvaFaultZoneSet(curvaItoStatus, config?.threshold);
+  const current = curvaTestZone(i, frame);
+  for (const bar of $("curva-test-bars").children) {
+    const z = Number(bar.dataset.zone),
+      view = z === i ? current : curvaTestZone(z, frame),
+      off = curvaZoneOff(z);
+    bar.style.setProperty("--d", view.dScale.toFixed(3));
+    bar.style.setProperty("--t", String(view.tScale));
+    bar.dataset.on = String(view.on);
+    bar.classList.toggle("is-disabled", off);
+    if (faults.has(z)) bar.dataset.level = "red";
+    else delete bar.dataset.level;
+    if (z === i) bar.setAttribute("aria-current", "true");
+    else bar.removeAttribute("aria-current");
+    bar.title = `${names[z]} · 灵敏度 ${M.curvaThresholdView(config?.threshold?.[z]).text}`;
+  }
+  // 1..999 scale only: never the raw firmware d.
+  text("prime-test-level", M.curvaDeltaDisplay(current.d) ?? "—");
+  text("prime-test-raw", M.curvaThresholdView(config?.threshold?.[i]).text);
+  text("prime-test-trigger", frame ? (current.on ? "已触发" : "未触发") : "—");
+  const link = $("prime-test-link");
+  link.textContent = frame ? "实时流" : "等待实时流";
+  link.dataset.tone = frame ? "on" : "off";
+  const meter = $("prime-test-meter");
+  meter.style.setProperty("--t", String(current.tScale));
+  meter.querySelector(".pt-meter-fill").style.width = current.dScale * 100 + "%";
+  $("prime-test-topology").querySelectorAll(".sensor").forEach((zone, index) => {
+    zone.classList.toggle("is-disabled", curvaZoneOff(index));
+    zone.classList.toggle("touch-on", !!frame?.active?.[index]);
+    zone.classList.toggle("selected", i === index);
+    zone.setAttribute("aria-pressed", String(i === index));
+  });
+}
+function closePrimeTest(updateStream = true) {
+  if (!primeTest) return;
+  const { streamWasOn, fullscreen, curva } = primeTest;
+  showPortraitAlign(false);
+  primeTest = null;
+  const overlay = $("prime-test-overlay");
+  overlay.hidden = true;
+  overlay.after($("layout-align-panel"));
+  if (curva) setTestView(false);
+  if (fullscreen && document.fullscreenElement === document.documentElement)
+    document.exitFullscreen?.().catch(() => {});
+  if (updateStream && !curva) {
+    if (!streamWasOn) lastInteraction = 0;
+    updatePrimeStream(!streamWasOn);
+  }
+  controls();
+  $(curva ? "curva-fullscreen-test" : "prime-fullscreen-test").focus();
+}
+function saveCurvaTest() {
+  if (!primeTest?.curva || busy) return;
+  const session = primeTest,
+    epoch = editEpoch,
+    index = session.index,
+    display = $("curva-test-threshold").valueAsNumber;
+  const feedback = (message) => {
+    if (primeTest === session) text("prime-test-status", message);
+  };
+  runAfterInline(async () => {
+    if (primeTest !== session || epoch !== editEpoch) return;
+    try {
+      if (last?.game) throw Error("游戏运行中，请先退出游戏再保存灵敏度");
+      // A disabled zone keeps its sentinel; only persist the RAM state.
+      const off = curvaZoneOff(index);
+      if (!off && (!Number.isInteger(display) || display < 1 || display > 999))
+        throw Error("请输入 1～999 的整数灵敏度。");
+      const threshold = off ? config.threshold[index] : M.thresholdRaw(display);
+      if (!off && M.thresholdDisplay(config.threshold[index]) !== display) {
+        const next = structuredClone(config);
+        next.threshold[index] = threshold;
+        const before = [...config.threshold];
+        const actual = await api.call("action", "apply", next);
+        if (epoch !== editEpoch) return;
+        config = structuredClone(actual);
+        rebaseCurvaAfterEdit(before, actual.threshold);
+        draft.threshold[index] = actual.threshold[index];
+        otherRamDirty = true;
+        renderThresholds();
+        refreshSelection();
+        renderCurvaTestLevels();
+        if (actual.threshold[index] !== threshold)
+          throw Error("设备回读阈值与写入值不一致");
+      }
+      feedback("正在保存到设备 Flash…");
+      await saveRp2040();
+      if (epoch !== editEpoch) return;
+      feedback("已保存到设备 Flash，断电保留。");
+    } catch (e) {
+      feedback("保存失败 · " + e.message);
+      throw e;
+    }
+  });
+}
+async function savePrimeParams(epoch) {
+  try {
+    await api.call("prime-save");
+  } catch (error) {
+    if (epoch !== editEpoch || !connected) throw error;
+    try {
+      const actual = await api.call("prime-read");
+      if (epoch === editEpoch && connected) {
+        adoptPrime(actual);
+        if (primeTest) selectPrimeTestZone(primeTest.index);
+      }
+    } catch (readError) {
+      throw Error(`${error.message}；重新读取设备参数失败：${readError.message}`);
+    }
+    throw error;
+  }
+  if (epoch !== editEpoch || !connected || !prime || !primeDraft) return false;
+  prime.dirty = primeDraft.dirty = false;
+  otherRamDirty = false;
+  inlineSavePending = false;
+  renderPrime();
+  return true;
+}
+function changePrimeTestParams(save) {
+  if (primeTest?.curva) return save && saveCurvaTest();
+  if (!primeTest || !prime || busy) return;
+  const session = primeTest, epoch = editEpoch;
+  run(async () => {
+    const feedback = (message) => {
+      if (primeTest === session) text("prime-test-status", message);
+    };
+    try {
+      const values = ["threshold", "gate", "gain"].map((name) => {
+        const input = $("prime-test-" + name);
+        if (!Number.isFinite(input.valueAsNumber) || !input.checkValidity())
+          throw Error("请输入有效的阈值、死区与增益。");
+        return input.valueAsNumber;
+      });
+      const [threshold, gate, gain] = values;
+      const index = session.index, gainTenths = Math.round(gain * 10);
+      const changed =
+        threshold !== prime.thresholds[index] ||
+        gate !== prime.gates[index] ||
+        gainTenths !== prime.gains[index];
+      if (!save || changed) {
+        const zones = [{ index, threshold, gate, gain: gainTenths }];
+        feedback("正在应用本区参数…");
+        const { actual, bad } = await writePrimeZones(zones, false);
+        if (epoch !== editEpoch) return;
+        otherRamDirty = true;
+        adoptPrime(actual, zones);
+        if (primeTest === session && session.index === index) selectPrimeTestZone(index);
+        if (bad) throw Error("回读与写入值不一致，请检查本区参数。");
+      }
+      if (save) {
+        feedback("正在保存并校验…");
+        if (await savePrimeParams(epoch)) feedback("已保存到触摸板 Flash，回读校验通过。");
+      } else {
+        feedback("本区参数已即时生效，保存后断电保留。");
+      }
+    } catch (e) {
+      feedback((save ? "保存失败 · " : "应用失败 · ") + e.message);
+      if (isPrimeGameFault(e.message)) closePrimeTest();
+    }
+  });
+}
 function onPrimeLevels(frame) {
   if (!connected || !caps.has("touch-prime") || !primeStreamWanted) return;
   if (!Array.isArray(frame?.levels) || frame.levels.length !== 34) return;
@@ -2072,6 +2706,7 @@ function onPrimeLevels(frame) {
   primeLevels = frame;
   primeReceived = Date.now();
   renderPrimeLevels();
+  if (primeTest && !frame.raw) refreshPrimeTestRaw(primeTest);
   if (meter.active && prime) {
     const aDown = !!frame.active?.slice(0, 8).some(Boolean);
     onMeterTouchFrame(aDown, performance.now());
@@ -2080,11 +2715,12 @@ function onPrimeLevels(frame) {
 }
 function renderPrimeLevels() {
   const fresh = !!primeLevels && Date.now() - primeReceived < 500;
+  renderPrimeTestLevels(fresh);
   text(
     "stat-link",
     fresh ? "实时流" : primeStreamWanted ? "等待实时流" : "实时流已暂停",
   );
-  document.querySelectorAll(".sensor").forEach((el, i) => {
+  document.querySelectorAll("#topology .sensor").forEach((el, i) => {
     el.classList.toggle("touch-on", fresh && !!primeLevels.active?.[i]);
     const v = fresh ? primeLevels.levels[i] : null;
     text("sensor-intensity-" + i, v ?? "—");
@@ -2181,18 +2817,63 @@ function setOptLive(mode, message, holdPct = 0, holdText = "") {
   $("opt-hold").value = Math.max(0, Math.min(100, Math.round(holdPct)));
   text("opt-hold-label", holdText);
 }
-function renderOptProfileButtons(profile) {
-  document.querySelectorAll("#opt-profiles button").forEach((b) => {
-    b.setAttribute("aria-pressed", String(b.dataset.profile === profile));
-  });
-}
 function setOptApplyLocked(locked) {
   $("opt-apply").disabled = locked;
   $("opt-start").disabled = locked;
   $("opt-cancel").disabled = locked;
-  document
-    .querySelectorAll("#opt-profiles button")
-    .forEach((b) => (b.disabled = locked));
+}
+function requirePrimeOptimiserReady() {
+  if (!connected || !primeDraft) throw Error("请先连接 PRIME 触摸板");
+  if (primeCooldownTimer !== null) {
+    const remaining = $("prime-cooldown-seconds").textContent;
+    throw Error(`触摸板禁触保护中，请移开双手，剩余 ${remaining} 秒`);
+  }
+  if (last?.game) throw Error("游戏运行中，请先退出游戏再优化");
+}
+function setPrimeOptimiserStep(step) {
+  for (const item of $("opt-v9-steps").children) {
+    const active = item.dataset.step === step;
+    if (active) item.setAttribute("aria-current", "step");
+    else item.removeAttribute("aria-current");
+    item.style.fontWeight = active ? "bold" : "";
+    item.style.opacity = active || !step ? "" : "0.65";
+  }
+}
+function resetPrimeOptimiserSettings() {
+  const preset = P.DEFAULT_AUTO_TUNE_PRESET;
+  for (const group of Object.keys(P.GROUP_RANGES)) {
+    const fixed = preset.fixedGains[group];
+    $("opt-gain-on-" + group).checked = fixed.enabled;
+    $("opt-gain-" + group).value = (fixed.gain / 10).toFixed(1);
+    $("opt-margin-" + group).value = preset.marginPctByGroup[group];
+  }
+  $("opt-edge-recheck").checked = preset.edgeRecheck;
+  $("opt-edge-margin").value = preset.edgeMarginPct;
+  text("opt-v9-summary", "V9 默认预设 · 可直接开始");
+}
+function readPrimeOptimiserSettings() {
+  const value = (id, label) => {
+    const input = $(id);
+    if (!Number.isFinite(input.valueAsNumber) || !input.checkValidity()) {
+      $("opt-v9-settings").open = true;
+      input.reportValidity();
+      throw Error(`${label}应为 ${input.min} 至 ${input.max}，步进 ${input.step}`);
+    }
+    return input.valueAsNumber;
+  };
+  const groups = Object.fromEntries(
+    Object.keys(P.GROUP_RANGES).map((group) => [
+      group,
+      {
+        fixedGain: $("opt-gain-on-" + group).checked
+          ? Math.round(value("opt-gain-" + group, `${group} 区固定增益`) * 10)
+          : undefined,
+        marginPct: value("opt-margin-" + group, `${group} 区阈值余量`),
+      },
+    ]),
+  );
+  const edge = $("opt-edge-recheck").checked;
+  return { groups, edge, edgeMargin: edge ? value("opt-edge-margin", "二次余量") : null };
 }
 function openOptimiser(mode = "prime") {
   cancelPresetDrag();
@@ -2206,17 +2887,18 @@ function openOptimiser(mode = "prime") {
     if (JSON.stringify(draft) !== JSON.stringify(config))
       throw Error("还有未应用的参数修改，请先应用或从设备读取");
   } else {
-    if (!primeDraft) throw Error("请先连接 PRIME 触摸板");
+    requirePrimeOptimiserReady();
     if (primeChanges().length)
       throw Error("还有未应用的 PRIME 参数修改，请先应用或从设备读取");
   }
-  const zones = selected.size
-    ? [...selected].sort((a, b) => a - b)
-    : Array.from({ length: 34 }, (_, i) => i);
+  const zones =
+    isCurva && selected.size
+      ? [...selected].sort((a, b) => a - b)
+      : Array.from({ length: 34 }, (_, i) => i);
   optimiser = {
     mode,
-    profile: "standard",
     baseThresholds: isCurva ? [...config.threshold] : null,
+    quickZones: isCurva ? zones : null,
     zones,
     results: new Map(),
     cancelled: false,
@@ -2227,26 +2909,37 @@ function openOptimiser(mode = "prime") {
     skipRelease: false,
   };
   if (!isCurva) updatePrimeStream(); // raw sampling (0x47) never overlaps the 0x46 stream
+  $("opt-v9-steps").hidden = isCurva;
+  $("opt-v9-settings").hidden = isCurva;
+  if (!isCurva) {
+    $("opt-v9-settings").open = false;
+    $("opt-v9-settings").oninput = () => text("opt-v9-summary", "使用自定义设置");
+    $("opt-v9-reset").onclick = resetPrimeOptimiserSettings;
+    $("opt-gain-restore").disabled = false;
+    $("opt-gain-restore").onclick = () => {
+      const gains = P.medianFixedGainsFromParams(prime.gains);
+      for (const group of Object.keys(P.GROUP_RANGES))
+        $("opt-gain-" + group).value = (gains[group] / 10).toFixed(1);
+      text("opt-v9-summary", "已填入设备当前增益中位数");
+    };
+    resetPrimeOptimiserSettings();
+    setPrimeOptimiserStep("idle");
+  }
   text("opt-badge", isCurva ? "Curva 自校准" : "ZoneOptimiser");
   text("opt-title", isCurva ? "一键自动校准 (Curva)" : "一键自动优化 (PRIME)");
   text(
     "opt-zone",
     zones.length === 34 ? "全部 34 区" : zones.length + " 个分区",
   );
-  const idleSec = isCurva ? M.CURVA_CAL_IDLE_SECONDS : P.OPT_IDLE_SECONDS;
   text(
     "opt-step",
-    `先 ${idleSec} 秒静置测噪：请让手离开面板。随后按提示逐区按住约 1 秒；达到校准条件并松开手后自动进入下一区（未按会持续等待，按错会提示且不计入校准）。` +
-      (api.kind === "mock"
-        ? " 当前为模拟预览模式，会自动模拟每区按住 1 秒与松开。"
-        : isCurva
-          ? " 完成后可在结果页切换手感档位并一键保存；在参数页勾选分区可只校准部分区域。"
-          : " 在参数页勾选分区可只优化部分区域。"),
+    isCurva
+      ? "选择 L1 快校或 L2 全校，开始前请双手离开面板。"
+      : `先 ${P.OPT_IDLE_SECONDS} 秒静置测噪，再按 A1 至 E8 的顺序采集中心；开启边缘复测时，再采集 A/B 区边缘半轮。`,
   );
   setOptLive(null);
   setOptApplyLocked(false);
   $("opt-profiles").hidden = true;
-  renderOptProfileButtons("standard");
   $("opt-progress").value = 0;
   $("opt-results").hidden = true;
   $("opt-apply").hidden = true;
@@ -2255,9 +2948,11 @@ function openOptimiser(mode = "prime") {
   text("opt-skip", "跳过此区");
   $("opt-start").hidden = false;
   text("opt-start", "开始");
+  text("opt-cancel", "取消");
   $("prime-optimiser").showModal();
+  controls();
 }
-function stopOptimiser({ force = false } = {}) {
+function stopOptimiser({ force = false, resumeStream = true } = {}) {
   if (!optimiser) return;
   if (optimiser.applying && !force) return;
   optimiser.cancelled = true;
@@ -2275,7 +2970,7 @@ function stopOptimiser({ force = false } = {}) {
   touchSelection = null;
   refreshSelection();
   if ($("prime-optimiser").open) $("prime-optimiser").close();
-  updatePrimeStream();
+  if (resumeStream) updatePrimeStream();
 }
 function optimiserAlive(run) {
   if (optimiser !== run || run.cancelled)
@@ -2291,8 +2986,10 @@ async function readRaw(run) {
 }
 async function runOptimiser() {
   const run = optimiser;
-  if (!run || run.running) return;
+  if (!run || run.running || run.verified) return;
   if (run.mode === "curva") return runCurvaOptimiser(run);
+  requirePrimeOptimiserReady();
+  const { groups, edge, edgeMargin } = readPrimeOptimiserSettings();
   run.running = true;
   run.releasing = false;
   run.skip = false;
@@ -2307,6 +3004,20 @@ async function runOptimiser() {
   $("opt-skip").disabled = false;
   text("opt-skip", "跳过此区");
   setOptLive(null);
+  setPrimeOptimiserStep("idle");
+  $("opt-v9-settings").open = false;
+  $("opt-v9-settings").inert = true;
+  $("opt-gain-restore").disabled = true;
+  try {
+    await collectPrimeOptimiser(run, groups, edge, edgeMargin);
+  } finally {
+    if (optimiser === run) {
+      $("opt-v9-settings").inert = false;
+      $("opt-gain-restore").disabled = false;
+    }
+  }
+}
+async function collectPrimeOptimiser(run, groups, edge, edgeMargin) {
   const gateMax = P.gateMax(prime.fw);
   const idle = Array.from({ length: 34 }, () => []),
     idleMs = P.OPT_IDLE_SECONDS * 1000,
@@ -2324,159 +3035,221 @@ async function runOptimiser() {
   } while (optNow() - t0 < idleMs);
   const idleMaxes = idle.map((arr) => Math.max(...arr)),
     onLevels = idleMaxes.map((v) => v + P.OPT_PRESS_MARGIN);
-  for (const [n, z] of run.zones.entries()) {
-    optimiserAlive(run);
-    const onLevel = onLevels[z];
-    touchSelection = z;
-    refreshSelection();
-    text("opt-zone", `${names[z]} · ${n + 1}/${run.zones.length}`);
-    text(
-      "opt-step",
-      `请按住 ${names[z]} 约 1 秒，达标后松开手自动进入下一区；按不到可点“跳过此区”。` +
-        (api.kind === "mock" ? "（模拟预览自动演示中）" : ""),
+  const pressWindows = [];
+  const totalPresses = run.zones.length + (edge ? P.EDGE_RECHECK_ZONES.length : 0);
+  let completed = 0;
+  setPrimeOptimiserStep("center");
+  for (const z of run.zones) {
+    const { fixedGain, marginPct } = groups[P.zoneGroup(z)];
+    const { result, raws } = await collectPrimePress(
+      run, z, idleMaxes, onLevels[z], false, ++completed, totalPresses,
+      (press) => {
+        if (press.length < P.OPT_MIN_PRESS_SAMPLES) return null;
+        const solved = P.solveZoneV9(idle[z], press, { fixedGain, marginPct, gateMax });
+        return solved?.reachable && solved.threshold > solved.info.idleOut ? solved : null;
+      },
     );
-    run.releasing = false;
-    run.skip = false;
-    run.skipRelease = false;
-    $("opt-skip").hidden = false;
-    $("opt-skip").disabled = false;
-    text("opt-skip", "跳过此区");
-    setOptLive("waiting", `等待按住 ${names[z]}…`, 0, "0.0 / 1.0 s");
-    const samples = [];
-    let zoneStart = optNow(),
-      result = null,
-      simPressed = false,
-      checkedInitial = false,
-      needReleaseBeforeHold = false,
-      retryReason = "";
-    try {
-      while (!result && !run.skip) {
-        if (
-          api.kind === "mock" &&
-          !simPressed &&
-          !needReleaseBeforeHold &&
-          optNow() - zoneStart >= OPT_MOCK_WAIT_MS
-        ) {
-          simPressed = true;
-          simulate("press", z);
-        }
-        const raw = await readRaw(run),
-          t = optNow();
-        if (run.skip) break;
-        const frame = P.classifyOptimiserFrame(raw, idleMaxes, z);
-        if (!checkedInitial) {
-          checkedInitial = true;
-          if (raw[z] > onLevel) {
-            needReleaseBeforeHold = true;
-            retryReason = `检测到 ${names[z]} 处于按压状态，请先松开手再重新按住 ${names[z]} 约 1 秒`;
-          }
-        }
-        if (frame.kind === "wrong") {
-          samples.length = 0;
-          if (raw[z] <= onLevel) {
-            needReleaseBeforeHold = false;
-            retryReason = "";
-          }
-          const wrongName = names[frame.wrongZone];
-          setOptLive(
-            "wrong",
-            frame.reason === "stronger-other"
-              ? `按偏了！检测到主要按到了 ${wrongName}，请只按住 ${names[z]}（不计入校准）`
-              : `按错了！当前按到的是 ${wrongName}，请松开并按住 ${names[z]}（不计入校准）`,
-            0,
-            "未计入",
-          );
-        } else if (frame.kind === "idle") {
-          samples.length = 0;
-          needReleaseBeforeHold = false;
-          retryReason = "";
-          setOptLive(
-            "waiting",
-            `等待按住 ${names[z]}（未按将持续等待，按错不会计入）`,
-            0,
-            "0.0 / 1.0 s",
-          );
-        } else if (needReleaseBeforeHold) {
-          samples.length = 0;
-          setOptLive("wrong", retryReason, 0, "请先松手");
-        } else {
-          if (
-            samples.length &&
-            t - samples[samples.length - 1].t > P.OPT_MAX_SAMPLE_GAP_MS
-          )
-            samples.length = 0;
-          samples.push({ t, v: raw[z] });
-          const hold = P.pressHoldProgress(samples, onLevel);
-          const sec = (Math.floor(Math.min(0.99, hold.ratio) * 10) / 10).toFixed(
+    run.results.set(z, result);
+    pressWindows.push({ z, raws });
+  }
+  if (edge) {
+    setPrimeOptimiserStep("edge");
+    for (const z of P.EDGE_RECHECK_ZONES) {
+      const center = run.results.get(z);
+      const { result, raws } = await collectPrimePress(
+        run, z, idleMaxes, onLevels[z], true, ++completed, totalPresses,
+        (press) => {
+          if (press.length < P.OPT_MIN_PRESS_SAMPLES) return null;
+          const mean = press.reduce(
+            (sum, raw) => sum + P.displayLevel(raw, center.gate, center.gain), 0,
+          ) / press.length;
+          const threshold = Math.max(
             1,
+            Math.min(P.applyEdgeRecheck(center.threshold, mean, edgeMargin), Math.ceil(mean) - 1),
           );
-          setOptLive(
-            "holding",
-            `已触发 ${names[z]}，请保持按住…`,
-            Math.min(99, hold.ratio * 100),
-            `${sec} / 1.0 s`,
-          );
-          const press = P.pressWindow(samples, onLevel);
-          if (press) {
-            const candidate = P.solve(idle[z], press, {
-              gateMax,
-              targetOut: P.UNIFORM_TARGET_OUT,
-              idleMargin: P.UNIFORM_IDLE_MARGIN,
-            });
-            if (P.calibrationSatisfied(candidate, press)) {
-              result = candidate;
-              break;
-            }
-            samples.length = 0;
-            needReleaseBeforeHold = true;
-            if (simPressed) {
-              simPressed = false;
-              simulate("press", null);
-              zoneStart = optNow();
-            }
-            retryReason = `本次按压信号余量不足，未计入校准；请松开后稳稳重新按住 ${names[z]} 约 1 秒`;
-            setOptLive("wrong", retryReason, 0, "需重按");
-          }
-        }
-        await sleep(OPT_POLL_MS);
-      }
-      optimiserAlive(run);
-      run.results.set(z, result || { failed: "已跳过" });
-      $("opt-progress").value = 30 + ((n + 1) / run.zones.length) * 70;
-      if (result) {
-        run.releasing = true;
-        run.skipRelease = false;
-        $("opt-skip").disabled = true;
-        setOptLive(
-          "ok",
-          `已采集 ${names[z]}（死区 ${result.gate} / 增益 ${result.gain}），请松开手进入下一区…`,
-          100,
-          "已达标",
-        );
-        const releaseStart = optNow();
-        while (!run.skipRelease) {
-          if (simPressed && optNow() - releaseStart >= OPT_MOCK_RELEASE_MS) {
-            simPressed = false;
-            simulate("press", null);
-          }
-          const raw = await readRaw(run);
-          if (run.skipRelease || raw[z] <= onLevel) break;
-          if (optNow() - releaseStart >= OPT_STUCK_RELEASE_MS) {
-            $("opt-skip").disabled = false;
-            text("opt-skip", "继续下一区");
-          }
-          await sleep(OPT_POLL_MS);
-        }
-        run.releasing = false;
-      }
-    } finally {
-      if (simPressed) simulate("press", null);
+          return mean > threshold && threshold > center.info.idleOut
+            ? { ...center, threshold, edgeMean: mean }
+            : null;
+        },
+      );
+      run.results.set(z, result);
+      pressWindows.push({ z, raws });
     }
   }
   optimiserAlive(run);
+  setPrimeOptimiserStep("verify");
+  text("opt-step", "正在计算串扰护栏…");
+  for (const [z, result] of run.results) {
+    let sustained = 0;
+    for (const window of pressWindows) {
+      if (window.z === z) continue;
+      const levels = window.raws.map((raw) => P.displayLevel(raw[z], result.gate, result.gain));
+      sustained = Math.max(sustained, P.crosstalkSustainedLevel(levels));
+    }
+    const pressOutput = Math.min(result.info.pressMean, result.edgeMean ?? Infinity);
+    const safeLimit = Math.max(
+      1,
+      Math.floor((Math.trunc(pressOutput) * P.PRESS_SENSITIVITY_PERCENT) / 100),
+    );
+    result.crosstalkWarning = sustained > safeLimit ? { sustained, safeLimit } : null;
+    result.threshold = P.constrainThresholdToCrosstalk(result.threshold, sustained, pressOutput);
+  }
   showOptimiserResults(run);
 }
+async function collectPrimePress(run, z, idleMaxes, onLevel, edge, n, total, solve) {
+  optimiserAlive(run);
+  touchSelection = z;
+  refreshSelection();
+  text("opt-zone", `${names[z]} · ${n}/${total}`);
+  text(
+    "opt-step",
+    `请用单指按住 ${names[z]} 的${edge ? "边缘" : "中心"}约 1 秒，达标后松手。` +
+      (api.kind === "mock" ? "（模拟预览自动演示中）" : ""),
+  );
+  run.releasing = false;
+  run.skip = false;
+  run.skipRelease = false;
+  $("opt-skip").hidden = true;
+  $("opt-skip").disabled = false;
+  text("opt-skip", "跳过此区");
+  setOptLive("waiting", `等待按住 ${names[z]}…`, 0, "0.0 / 1.0 s");
+  const samples = [];
+  let raws = [];
+  let zoneStart = optNow(),
+    result = null,
+    simPressed = false,
+    checkedInitial = false,
+    needReleaseBeforeHold = false,
+    retryReason = "";
+  try {
+    while (!result) {
+      if (
+        api.kind === "mock" &&
+        !simPressed &&
+        !needReleaseBeforeHold &&
+        optNow() - zoneStart >= OPT_MOCK_WAIT_MS
+      ) {
+        simPressed = true;
+        simulate("press", z);
+      }
+      const raw = await readRaw(run),
+        t = optNow();
+      const frame = P.classifyOptimiserFrame(raw, idleMaxes, z);
+      if (!checkedInitial) {
+        checkedInitial = true;
+        if (raw[z] > onLevel) {
+          needReleaseBeforeHold = true;
+          retryReason = `检测到 ${names[z]} 处于按压状态，请先松开手再重新按住 ${names[z]} 约 1 秒`;
+        }
+      }
+      if (frame.kind === "wrong") {
+        samples.length = 0;
+        if (raw[z] <= onLevel) {
+          needReleaseBeforeHold = false;
+          retryReason = "";
+        }
+        const wrongName = names[frame.wrongZone];
+        setOptLive(
+          "wrong",
+          frame.reason === "stronger-other"
+            ? `按偏了！检测到主要按到了 ${wrongName}，请只按住 ${names[z]}（不计入校准）`
+            : `按错了！当前按到的是 ${wrongName}，请松开并按住 ${names[z]}（不计入校准）`,
+          0,
+          "未计入",
+        );
+      } else if (frame.kind === "idle") {
+        samples.length = 0;
+        needReleaseBeforeHold = false;
+        retryReason = "";
+        setOptLive(
+          "waiting",
+          `等待按住 ${names[z]}（未按将持续等待，按错不会计入）`,
+          0,
+          "0.0 / 1.0 s",
+        );
+      } else if (needReleaseBeforeHold) {
+        samples.length = 0;
+        setOptLive("wrong", retryReason, 0, "请先松手");
+      } else {
+        if (
+          samples.length &&
+          t - samples[samples.length - 1].t > P.OPT_MAX_SAMPLE_GAP_MS
+        )
+          samples.length = 0;
+        samples.push({ t, v: raw[z], raw });
+        const hold = P.pressHoldProgress(samples, onLevel);
+        const sec = (Math.floor(Math.min(0.99, hold.ratio) * 10) / 10).toFixed(
+          1,
+        );
+        setOptLive(
+          "holding",
+          `已触发 ${names[z]}，请保持按住…`,
+          Math.min(99, hold.ratio * 100),
+          `${sec} / 1.0 s`,
+        );
+        const press = P.pressWindow(samples, onLevel);
+        if (press) {
+          const candidate = solve(press);
+          if (candidate) {
+            result = candidate;
+            const from = samples[0].t + P.OPT_PRESS_SETTLE_MS;
+            raws = samples
+              .filter(({ t }) => t >= from && t <= from + P.OPT_PRESS_WINDOW_MS)
+              .map(({ raw }) => raw);
+            break;
+          }
+          samples.length = 0;
+          needReleaseBeforeHold = true;
+          if (simPressed) {
+            simPressed = false;
+            simulate("press", null);
+            zoneStart = optNow();
+          }
+          retryReason = `本次按压信号余量不足，未计入校准；请松开后稳稳重新按住 ${names[z]} 约 1 秒`;
+          setOptLive("wrong", retryReason, 0, "需重按");
+        }
+      }
+      await sleep(OPT_POLL_MS);
+    }
+    optimiserAlive(run);
+    $("opt-progress").value = 30 + (n / total) * 65;
+    if (result) {
+      run.releasing = true;
+      run.skipRelease = false;
+      $("opt-skip").disabled = true;
+      setOptLive(
+        "ok",
+        `已采集 ${names[z]}（死区 ${result.gate} / 增益 ${result.gain}），请松开手进入下一区…`,
+        100,
+        "已达标",
+      );
+      const releaseStart = optNow();
+      while (!run.skipRelease) {
+        if (simPressed && optNow() - releaseStart >= OPT_MOCK_RELEASE_MS) {
+          simPressed = false;
+          simulate("press", null);
+        }
+        const raw = await readRaw(run);
+        if (run.skipRelease || raw[z] <= onLevel) break;
+        if (optNow() - releaseStart >= OPT_STUCK_RELEASE_MS) {
+          $("opt-skip").hidden = false;
+          $("opt-skip").disabled = false;
+          text("opt-skip", "继续下一区");
+        }
+        await sleep(OPT_POLL_MS);
+      }
+      run.releasing = false;
+    }
+  } finally {
+    if (simPressed) simulate("press", null);
+  }
+  return { result, raws };
+}
 async function runCurvaOptimiser(run) {
+  const l1 = document.querySelector('input[name="curva-cal-track"]:checked').value === "l1";
+  run.curvaTrack = l1 ? "l1" : "l2";
+  run.zones = l1 ? run.quickZones : Array.from({ length: 34 }, (_, z) => z);
+  run.curvaPlan = null;
   run.running = true;
   run.releasing = false;
   run.skip = false;
@@ -2491,6 +3264,9 @@ async function runCurvaOptimiser(run) {
   text("opt-skip", "跳过此区");
   setOptLive(null);
   const map = [...config.map];
+  const idleFrames = [],
+    pressByZone = Array(34).fill(null),
+    crosstalkPeaks = Array(34).fill(null);
   const mapRaw = (s) => map.map((ch) => s.raw[ch]);
   const mapBase = (s) =>
     Array.isArray(s.baseline) && s.baseline.length === 34
@@ -2514,17 +3290,30 @@ async function runCurvaOptimiser(run) {
       setOptLive(null);
     }
     text("opt-step", "正在重置硬件基线并静置测噪，请不要触摸面板…");
-    await api.call("action", "calibrate");
+    if (l1 && curvaItoStatus) {
+      for (let seconds = 3; seconds > 0; seconds--) {
+        text("opt-zone", `请松手 · ${seconds} 秒后零漂复位`);
+        await sleep(1000);
+        optimiserAlive(run);
+      }
+      const result = await api.call("action", "curva-zero-drift", { saveRef: false });
+      if (!result?.ok) throw Error("零漂复位未通过，请双手离开面板后重试");
+    } else {
+      await api.call("action", "calibrate");
+    }
     optimiserAlive(run);
     for (let k = 0; k < 2; k++) await waitNextCurvaFrame(run);
     const idle = Array.from({ length: 34 }, () => []),
       idleFwDeltas = Array.from({ length: 34 }, () => []),
-      idleMs = M.CURVA_CAL_IDLE_SECONDS * 1000,
+      idleMs = l1 ? M.CURVA_CAL_IDLE_SECONDS * 1000 : 10000,
       t0 = optNow();
+    // Capture the firmware 300 Hz stream over the same idle window.
+    curvaStreamSink = { frames: [], breaks: 0, available: false };
     do {
       const s = await waitNextCurvaFrame(run),
         rawMapped = mapRaw(s),
         baseMapped = mapBase(s);
+      idleFrames.push(rawMapped);
       rawMapped.forEach((v, i) => {
         idle[i].push(v);
         if (baseMapped) idleFwDeltas[i].push(Math.max(0, v - baseMapped[i]));
@@ -2537,6 +3326,17 @@ async function runCurvaOptimiser(run) {
       );
     } while (optNow() - t0 < idleMs);
     const idleStats = M.curvaIdleStats(idle, idleFwDeltas);
+    // Firmware range16 only when the stream covered the whole window without
+    // a break (gap / reconnect); otherwise fall back to the snapshot estimate.
+    const sink = curvaStreamSink;
+    curvaStreamSink = null;
+    const fwRange16 =
+      sink?.available && !sink.breaks ? M.curvaStreamRange16(sink.frames) : null;
+    const healthIdle = M.evaluateCurvaIdle(
+      idleFrames,
+      run.baseThresholds,
+      fwRange16 ? { fwRange16 } : {},
+    );
     const unstable = M.curvaIdleUnstableZone(
       idleStats,
       M.CURVA_CAL_MAX_IDLE_NOISE,
@@ -2544,17 +3344,23 @@ async function runCurvaOptimiser(run) {
     );
     if (unstable !== null)
       throw Error(
-        `静置测噪期间检测到 ${names[unstable]} 信号波动或基线偏移过大（${idleStats.noiseMax[unstable]}），请确保双手完全离开面板后重新开始`,
+        `静置测噪期间检测到 ${names[unstable]} 信号波动或基线偏移过大（读数 ${M.curvaDeltaDisplay(idleStats.noiseMax[unstable])}），请确保双手完全离开面板后重新开始`,
       );
     for (const [n, z] of run.zones.entries()) {
       optimiserAlive(run);
+      if (run.baseThresholds[z] === 65535) {
+        run.results.set(z, { failed: "已禁用" });
+        continue;
+      }
       const onMargin = idleStats.onMargin[z];
       touchSelection = z;
       refreshSelection();
       text("opt-zone", `${names[z]} · ${n + 1}/${run.zones.length}`);
       text(
         "opt-step",
-        `请按住 ${names[z]} 约 1 秒，达标后松开手自动进入下一区；按不到可点“跳过此区”。` +
+        (l1
+          ? `请轻拍 ${names[z]} 3 次，每次拍完松手。`
+          : `请轻按 ${names[z]} 约 1 秒，达标后松手。按不到可跳过此区。`) +
           (api.kind === "mock" ? "（模拟预览自动演示中）" : ""),
       );
       run.releasing = false;
@@ -2564,7 +3370,16 @@ async function runCurvaOptimiser(run) {
       $("opt-skip").disabled = false;
       text("opt-skip", "跳过此区");
       setOptLive("waiting", `等待按住 ${names[z]}…`, 0, "0.0 / 1.0 s");
-      const samples = [];
+      const samples = [],
+        taps = [],
+        peaks = Array(34).fill(0);
+      let tapPeak = 0;
+      // Cross-review P1: per-zone capture of the firmware 20 ms windows so a
+      // 20~30 ms tap between two snapshots is still segmented and its peak
+      // taken from the firmware window (seq-deduped, reset on gap/generation).
+      let tapTracker = M.curvaTapStreamCreate(),
+        streamUsable = false;
+      curvaStreamSink = { frames: [], breaks: 0, available: false };
       let zoneStart = optNow(),
         measured = null,
         simPressed = false,
@@ -2584,7 +3399,22 @@ async function runCurvaOptimiser(run) {
             simulate("press", z);
           }
           const s = await waitNextCurvaFrame(run),
-            t = optNow();
+            t = optNow(),
+            batch = drainCurvaStreamSink();
+          // Stream mode needs valid windows (old firmware / no trusted base →
+          // snapshot fallback); any mode switch drops the tap in progress.
+          const prevUsable = streamUsable;
+          if (!batch.available) streamUsable = false;
+          else if (batch.frames.length) streamUsable = batch.frames.some((f) => f.valid);
+          if (streamUsable !== prevUsable) {
+            tapTracker = M.curvaTapStreamCreate();
+            tapPeak = 0;
+          }
+          if (l1 && simPressed && t - zoneStart >= OPT_MOCK_WAIT_MS + OPT_MOCK_RELEASE_MS) {
+            simulate("press", null);
+            simPressed = false;
+            zoneStart = t;
+          }
           if (run.skip) break;
           const rawMapped = mapRaw(s),
             baseMapped = mapBase(s),
@@ -2610,8 +3440,25 @@ async function runCurvaOptimiser(run) {
               retryReason = `检测到 ${names[z]} 处于按压状态，请先松开手再重新按住 ${names[z]} 约 1 秒`;
             }
           }
+          if (l1 && streamUsable) {
+            // Taps come from the firmware windows; the live snapshot delta
+            // only raises the peak of the run it falls in.
+            const step = M.curvaTapStreamStep(tapTracker, batch, z, idleStats.onMargin, {
+              snapshotDelta:
+                frame.kind === "target" && !needReleaseBeforeHold ? frame.targetDelta : 0,
+            });
+            tapTracker = step.state;
+            for (const p of step.taps) if (taps.length < 3) taps.push(p);
+            if (taps.length === 3) {
+              measured = taps;
+              break;
+            }
+          }
           if (frame.kind === "wrong") {
             samples.length = 0;
+            peaks.fill(0);
+            tapPeak = 0;
+            if (tapTracker.inRun) tapTracker = M.curvaTapStreamCreate();
             if (frame.targetDelta <= onMargin) {
               needReleaseBeforeHold = false;
               retryReason = "";
@@ -2627,23 +3474,46 @@ async function runCurvaOptimiser(run) {
             );
           } else if (frame.kind === "idle") {
             samples.length = 0;
+            peaks.fill(0);
             needReleaseBeforeHold = false;
             retryReason = "";
+            if (l1 && !streamUsable && tapPeak) {
+              taps.push(tapPeak);
+              tapPeak = 0;
+              if (taps.length === 3) {
+                measured = taps;
+                break;
+              }
+            }
             setOptLive(
               "waiting",
-              `等待按住 ${names[z]}（未按将持续等待，按错不会计入）`,
+              l1 ? `已记录 ${taps.length} / 3 次轻拍` : `等待轻按 ${names[z]}…`,
               0,
-              "0.0 / 1.0 s",
+              l1 ? `${taps.length} / 3` : "0.0 / 1.0 s",
             );
           } else if (needReleaseBeforeHold) {
             samples.length = 0;
             setOptLive("wrong", retryReason, 0, "请先松手");
+          } else if (l1) {
+            if (!streamUsable) tapPeak = Math.max(tapPeak, frame.targetDelta);
           } else {
             if (
               samples.length &&
               t - samples[samples.length - 1].t > M.CURVA_CAL_MAX_SAMPLE_GAP_MS
-            )
+            ) {
               samples.length = 0;
+              peaks.fill(0);
+            }
+            rawMapped.forEach((raw, i) => {
+              const delta = raw - idleStats.base[i];
+              peaks[i] = Math.max(peaks[i], baseMapped ? Math.min(delta, raw - baseMapped[i]) : delta);
+            });
+            // L2 crosstalk peaks: fold in the firmware windows between two
+            // held snapshots (never across a stream break or the press edge).
+            if (samples.length && streamUsable && !batch.reset) {
+              const fw = M.curvaStreamPeaks(batch.frames);
+              if (fw) fw.forEach((v, i) => (peaks[i] = Math.max(peaks[i], v)));
+            }
             samples.push({ t, v: frame.targetDelta });
             const hold = M.curvaPressHoldProgress(samples, onMargin);
             const sec = (
@@ -2657,39 +3527,23 @@ async function runCurvaOptimiser(run) {
             );
             const press = M.curvaPressWindow(samples, onMargin);
             if (press) {
-              const candidate = M.curvaMeasureZone(
-                idleStats.base[z],
-                idleStats.noiseMax[z],
-                press,
-                { zone: z },
-              );
-              if (candidate) {
-                measured = candidate;
-                break;
-              }
-              samples.length = 0;
-              needReleaseBeforeHold = true;
-              if (simPressed) {
-                simPressed = false;
-                simulate("press", null);
-                zoneStart = optNow();
-              }
-              retryReason = `本次按压信号余量不足，未计入校准；请松开后稳稳重新按住 ${names[z]} 约 1 秒`;
-              setOptLive("wrong", retryReason, 0, "需重按");
+              measured = press;
+              crosstalkPeaks[z] = peaks;
+              break;
             }
           }
         }
         optimiserAlive(run);
-        run.results.set(z, measured || { failed: "已跳过" });
+        pressByZone[z] = measured;
+        if (!measured) run.results.set(z, { failed: "已跳过" });
         $("opt-progress").value = 25 + ((n + 1) / run.zones.length) * 75;
-        if (measured) {
-          const preview = M.curvaSolveThreshold(measured, run.profile);
+        if (measured && !l1) {
           run.releasing = true;
           run.skipRelease = false;
           $("opt-skip").disabled = true;
           setOptLive(
             "ok",
-            `已采集 ${names[z]}（推荐灵敏度 ${preview.display}），请松开手进入下一区…`,
+            `已采集 ${names[z]}，请松开手进入下一区…`,
             100,
             "已达标",
           );
@@ -2718,9 +3572,24 @@ async function runCurvaOptimiser(run) {
         if (simPressed) simulate("press", null);
       }
     }
+    curvaStreamSink = null;
     optimiserAlive(run);
+    run.curvaPlan = l1
+      ? M.computeCurvaL1FastPlan(healthIdle, pressByZone, run.baseThresholds)
+      : M.computeCurvaL2Plan(healthIdle, pressByZone, crosstalkPeaks);
+    curvaLastIdleStats = healthIdle;
+    curvaLastArrows = run.curvaPlan.arrows ?? [];
+    renderCurvaHealth();
+    for (const z of run.zones) {
+      const zone = run.curvaPlan.zones[z];
+      if (pressByZone[z])
+        run.results.set(z, zone.T === null || zone.status === "saturated"
+          ? { failed: "空载信号饱和" }
+          : zone);
+    }
     showOptimiserResults(run);
   } finally {
+    curvaStreamSink = null;
     simulate("press", null);
     simulate("curva-cal", false);
   }
@@ -2738,25 +3607,23 @@ function renderOptimiserResults(run) {
     }
     ok++;
     if (isCurva) {
-      const solved = M.curvaSolveThreshold(r, run.profile),
-        oldRaw = run.baseThresholds
-          ? run.baseThresholds[z]
-          : config
-            ? config.threshold[z]
-            : null,
-        oldDisplay = oldRaw !== null ? M.thresholdDisplay(oldRaw) : "—";
+      const warning = r.weak ? " · 拍打裕量偏低" :
+        r.reason === "low-snr" || r.status === "low-snr" ? " · 信噪比偏低" : "";
       lines.push(
-        `${name}  灵敏度 ${oldDisplay}→${solved.display}  按压强度 ${solved.pressDisplay} / 底噪 ${solved.noiseDisplay}`,
+        // 1..999 scale only: no raw T_on / raw press delta on the Curva page.
+        `${name}  灵敏度 ${M.curvaThresholdView(run.baseThresholds[z]).display ?? "—"} → ${M.thresholdDisplay(r.T)}  按压读数 p50 ${M.curvaDeltaDisplay(r.p50) ?? "—"}${warning}`,
       );
     } else {
       lines.push(
-        `${name}  死区 ${prime.gates[z]}→${r.gate}  增益 ${prime.gains[z]}→${r.gain}  按压 Level ${r.info.pressOut} / 静置 ${r.info.idleOut}`,
+        `${name}  阈值 ${prime.thresholds[z]}→${r.threshold}  死区 ${prime.gates[z]}→${r.gate}  增益 ${prime.gains[z]}→${r.gain}  按压 Level ${r.info.pressOut} / 静置 ${r.info.idleOut}`,
       );
+      if (r.crosstalkWarning) {
+        const { sustained, safeLimit } = r.crosstalkWarning;
+        lines.push(`     串扰告警 · p95 ${sustained} 超过保护上限 ${safeLimit}（按压输出的 50%）`);
+      }
     }
   }
   text("opt-results", lines.join("\n"));
-  $("opt-profiles").hidden = !isCurva || !ok;
-  if (isCurva) renderOptProfileButtons(run.profile);
   return ok;
 }
 function showOptimiserResults(run) {
@@ -2768,13 +3635,16 @@ function showOptimiserResults(run) {
   $("opt-skip").disabled = false;
   text("opt-skip", "跳过此区");
   $("opt-progress").value = 100;
-  text("opt-zone", `完成 ${ok}/${run.zones.length}`);
+  const warnings = Array.from(run.results.values()).filter((result) => result?.crosstalkWarning).length;
+  text("opt-zone", `完成 ${ok}/${run.zones.length}${warnings ? ` · ${warnings} 区串扰告警` : ""}`);
   text(
     "opt-step",
     ok
       ? isCurva
-        ? "可在下方切换触发手感实时预览新灵敏度；确认后点“应用并保存”写入设备并保存到 Flash。"
-        : "确认结果后点“应用并保存”：写入触摸板并保存到 Flash（只改死区与增益，阈值不变）。"
+        ? run.curvaTrack === "l2"
+          ? "请双手离开面板，再点“应用并保存”写入阈值及 Flash 空载参考。"
+          : "确认阈值后，点“应用并保存”写入设备 Flash。"
+        : "串扰护栏已计算。确认后点击“应用并保存”，写入 34 区阈值、死区与增益，并校验 Flash 回读。"
       : "没有可用结果；请检查接线与按压后重新开始。",
   );
   $("opt-apply").hidden = !ok;
@@ -2787,7 +3657,7 @@ function showOptimiserResults(run) {
 }
 async function applyOptimiser() {
   const run = optimiser;
-  if (!run || run.running || run.applying) return;
+  if (!run || run.running || run.applying || run.verified) return;
   if (run.mode === "curva") {
     if (!connected || !caps.has("touch-curva") || !config)
       throw Error("Curva 设备已断开");
@@ -2804,15 +3674,8 @@ async function applyOptimiser() {
         "参数与映射中有尚未保存的试用修改，是否一并保存到设备 Flash？取消则仅将本次校准灵敏度应用到 RAM。",
       );
     }
-    const profile = run.profile,
-      profileLabel = (
-        M.CURVA_CAL_PROFILES[profile] || M.CURVA_CAL_PROFILES.standard
-      ).label;
     const next = structuredClone(config);
-    for (const z of measuredZones) {
-      const solved = M.curvaSolveThreshold(run.results.get(z), profile);
-      next.threshold[z] = solved.raw;
-    }
+    for (const z of measuredZones) next.threshold[z] = run.curvaPlan.thresholds[z];
     run.applying = true;
     setOptApplyLocked(true);
     setOptLive(null);
@@ -2844,15 +3707,27 @@ async function applyOptimiser() {
         if (epoch !== editEpoch) return;
         otherRamDirty = false;
         inlineSavePending = false;
+        if (run.curvaTrack === "l2") {
+          try {
+            const result = await api.call("action", "curva-zero-drift", { saveRef: true });
+            if (epoch !== editEpoch) return;
+            if (!result?.ok || !result.savedRef)
+              throw Error("请双手离开面板后重试");
+          } catch (e) {
+            throw Error("阈值已保存，Flash 空载参考保存失败：" + e.message);
+          }
+          await refreshCurvaIto();
+          if (epoch !== editEpoch) return;
+        }
       }
-      saveCurvaBase(actual.threshold);
+      saveCurvaBase(actual.threshold, measuredZones);
       renderPresetBar();
       run.applying = false;
       setOptApplyLocked(false);
       if (optimiser === run && !run.cancelled) stopOptimiser({ force: true });
       toast(
         save
-          ? `已校准并保存 ${measuredZones.length} 个分区的 Curva 灵敏度（${profileLabel}）`
+          ? `已保存 ${measuredZones.length} 个分区的 Curva 阈值${run.curvaTrack === "l2" ? "和 Flash 空载参考" : ""}`
           : `已将 ${measuredZones.length} 个分区的校准灵敏度应用到 RAM（保留参数页未保存试用状态）`,
       );
       return;
@@ -2865,28 +3740,38 @@ async function applyOptimiser() {
       if (optimiser === run) setOptApplyLocked(false);
     }
   }
+  requirePrimeOptimiserReady();
   const zones = run.zones
     .filter((z) => run.results.get(z) && !run.results.get(z).failed)
     .map((z) => ({
       index: z,
+      threshold: run.results.get(z).threshold,
       gate: run.results.get(z).gate,
       gain: run.results.get(z).gain,
     }));
-  if (!zones.length) throw Error("没有可应用的优化结果");
+  if (zones.length !== 34) throw Error("请先完成全部 34 区优化");
   run.applying = true;
   setOptApplyLocked(true);
-  setOptLive(null);
+  $("opt-v9-settings").inert = true;
+  setOptLive("waiting", "正在写入 34 区参数并校验 Flash 回读…");
   const epoch = editEpoch;
   try {
-    const { actual } = await writePrimeZones(zones, true);
+    const { actual, bad } = await writePrimeZones(zones, false);
     if (epoch !== editEpoch) return;
-    otherRamDirty = false;
-    inlineSavePending = false;
-    run.applying = false;
-    setOptApplyLocked(false);
-    if (optimiser === run && !run.cancelled) stopOptimiser({ force: true });
     setPrime(actual);
-    toast(`已优化并保存 ${zones.length} 个分区的死区与增益`);
+    if (bad) throw Error("设备 RAM 回读不一致，已停止保存");
+    optimiserAlive(run);
+    if (!(await savePrimeParams(epoch))) return;
+    optimiserAlive(run);
+    run.verified = true;
+    $("opt-apply").hidden = true;
+    $("opt-v9-settings").hidden = true;
+    text("opt-zone", "34/34 · 已保存并通过回读校验");
+    text("opt-step", "请进入全屏 TEST，检查中心和边缘触发是否符合预期。");
+    text("opt-cancel", "关闭");
+    text("opt-start", "进入全屏 TEST");
+    setOptLive("ok", "Flash 回读校验通过", 100, "已保存");
+    toast("已优化并保存 34 个分区的阈值、死区与增益");
   } catch (e) {
     if (optimiser === run && !run.cancelled)
       setOptLive("wrong", "应用失败：" + e.message, 0, "未保存");
@@ -3079,6 +3964,8 @@ function onPrimeFlashProgress(p) {
   if (Number.isFinite(p.percent)) $("prime-fw-progress").value = p.percent;
   if (p.stage === "done") {
     primeFlashing = false;
+    if (connected && caps.has("touch-prime"))
+      startPrimeCooldown(p.coolDownSec ?? 10, "刷机重启");
     primeImage = null;
     showPrimeVerdict("固件写入完成，触摸板已回到正常模式。", true);
     toast("PRIME 固件写入完成");
@@ -3121,6 +4008,496 @@ function resetFirmwareImage(message = "") {
   $("firmware-detail").hidden = !message;
   $("firmware-detail").classList.toggle("error", !!message);
   text("firmware-detail", message);
+}
+
+// ---------- Online update ----------
+const updateStateLabels = {
+  idle: "尚未检查",
+  checking: "正在检查",
+  latest: "已是最新",
+  available: "有新版本",
+  offline: "更新服务器离线",
+  error: "检查失败",
+};
+const localUpdateReasons = {
+  offline: "无法连接更新服务器，已展开本地更新。",
+  timeout: "等待已达 60 秒，可先使用本地固件文件。",
+  error: "本次检查失败，可使用本地固件文件。",
+  "no-offer": "签名清单暂无此设备的固件，可使用本地文件。",
+};
+
+function onlineUpdateSupported() {
+  return api.capabilities?.onlineUpdate === true || api.kind === "mock";
+}
+function currentFirmwareUpdate() {
+  const target = connected ? M.firmwareTarget(backend) : null;
+  const version = target ? connInfo?.version : null;
+  const view = M.firmwareView(onlineUpdate.result?.firmware[target?.target], version);
+  return { target, version, view };
+}
+function updateChannel(firmware) {
+  if (api.kind !== "pending" && !onlineUpdateSupported())
+    return { phase: "local", reason: "unsupported", showLocal: true };
+  return M.updateChannelState({
+    phase: onlineUpdate.phase,
+    startedAt: onlineUpdate.request?.startedAt,
+    online: navigator.onLine,
+    error: onlineUpdate.error,
+    manualLocal: onlineUpdate.manualLocal || imageReady,
+    hasOffers: !firmware.target || !!firmware.view.latest,
+  });
+}
+function skippedStudioVersion() {
+  if (onlineUpdate.result?.drill) return onlineUpdate.drillSkip;
+  try {
+    return localStorage.getItem(M.UPDATE_SKIP_KEY);
+  } catch {
+    return null;
+  }
+}
+function setUpdateState(id, state, label) {
+  $(id).dataset.state = state;
+  if (label !== undefined) text(id, label);
+}
+function renderUpdateNotes(id, release, empty) {
+  const list = $(id);
+  const lines = release?.changelog.length ? release.changelog : [empty];
+  if (
+    list.children.length === lines.length &&
+    lines.every((line, i) => list.children[i].textContent === line)
+  ) return;
+  list.replaceChildren(
+    ...lines.map((line) => Object.assign(document.createElement("li"), { textContent: line })),
+  );
+}
+function renderUpdateStages(id, stages, job) {
+  const list = $(id);
+  if (!list.childElementCount) {
+    for (const { label } of stages) {
+      const item = document.createElement("li");
+      const track = document.createElement("progress");
+      track.max = 100;
+      track.setAttribute("aria-label", label);
+      item.append(document.createElement("span"), track);
+      list.append(item);
+    }
+  }
+  M.updateJobStages(stages, job).forEach(({ label, status, percent }, i) => {
+    const item = list.children[i];
+    item.dataset.state = status;
+    if (status === "active" || status === "failed") item.setAttribute("aria-current", "step");
+    else item.removeAttribute("aria-current");
+    item.firstElementChild.textContent =
+      status === "active" ? `${label} ${percent}%` : status === "failed" ? `${label}失败` : label;
+    item.lastElementChild.value = percent;
+  });
+}
+function updateJobMessage(job, stages) {
+  if (!job) return "";
+  const label = stages.find((stage) => stage.id === job.stage)?.label;
+  if (job.state === "running") return label ? `正在${label}…` : "正在启动更新…";
+  if (job.state === "done") return job.message || "更新完成";
+  return job.message || "更新失败";
+}
+function firmwareUpdateReady(firmware) {
+  return (
+    onlineUpdate.phase === "ready" &&
+    navigator.onLine !== false &&
+    !!firmware.target &&
+    !!connInfo?.serial &&
+    !!M.parseVersion(firmware.version)
+  );
+}
+function updateActionsBlocked() {
+  return busy || primeFlashing || !!onlineUpdate.active;
+}
+function updateCoolingDown() {
+  return Date.now() < onlineUpdate.refreshAfter;
+}
+function sameFirmwareDevice(task) {
+  return connInfo?.serial === task.serial && backend === task.backend;
+}
+function renderOnlineUpdate() {
+  const firmware = currentFirmwareUpdate(),
+    channel = updateChannel(firmware),
+    studio = onlineUpdate.result?.studio,
+    active = onlineUpdate.active,
+    blocked = updateActionsBlocked(),
+    pending = !!onlineUpdate.request,
+    canRetryCheck = onlineUpdateSupported() && !blocked && !updateCoolingDown() &&
+      (!pending || channel.reason === "timeout") && !onlineUpdate.reconnectQueued,
+    hasStudioOffer = onlineUpdate.phase === "ready" && navigator.onLine !== false && studio?.hasUpdate,
+    badgeState = channel.reason === "offline" ? "offline" :
+      onlineUpdate.phase === "failed" ? "error" :
+      pending ? "checking" :
+      hasStudioOffer ? "available" :
+      onlineUpdate.phase === "ready" ? "latest" : "idle",
+    studioVersion = studio?.current || M.STUDIO_VERSION,
+    notice = M.studioNotice(hasStudioOffer ? studio : null, skippedStudioVersion());
+  setUpdateState("update-badge", badgeState);
+  text("update-badge-text", M.versionBadge(studioVersion));
+  $("update-badge").dataset.dot = String(notice.dot);
+  $("update-badge").title = `ArcDeck Studio ${studioVersion} · ${updateStateLabels[badgeState]}`;
+  $("update-badge").setAttribute("aria-label", $("update-badge").title + "，查看更新");
+  $("update-refresh").disabled = !canRetryCheck || pending;
+  $("update-refresh").dataset.state = pending ? "checking" : "idle";
+  $("update-refresh").title = pending ? "正在检查更新" : updateCoolingDown() ? "请稍候再检查更新" : "检查更新";
+  $("update-refresh").setAttribute("aria-label", $("update-refresh").title);
+  if (!notice.notify || active) hideUpdateBanner();
+  document.querySelectorAll("nav button").forEach((button) => (button.disabled = !!active));
+  /* DEV_PREVIEW_START */
+  $("dev-update-drill").disabled = api.kind !== "mock" || blocked || pending;
+  /* DEV_PREVIEW_END */
+
+  setUpdateState("studio-update-state", badgeState, updateStateLabels[badgeState]);
+  text("studio-update-current", studioVersion);
+  text("studio-update-latest", badgeState === "latest" || hasStudioOffer ? studio.latest : "—");
+  text("studio-update-meta", [
+    M.formatBytes(hasStudioOffer ? studio.offer.bytes : null),
+    notice.skipped ? "已跳过此版本" : "",
+    onlineUpdate.error?.message,
+    channel.reason === "unsupported" ? "当前宿主未提供在线更新。" : "",
+  ].filter(Boolean).join(" · "));
+  renderUpdateNotes("studio-update-changelog", hasStudioOffer ? studio.offer : null, "暂无更新日志");
+  const studioJob = onlineUpdate.studio?.job;
+  $("studio-update-drill").hidden = !(studioJob?.drill || onlineUpdate.result?.drill);
+  $("studio-update-stages").hidden = !studioJob;
+  renderUpdateStages("studio-update-stages", M.STUDIO_JOB_STAGES, studioJob);
+  text("studio-update-status", updateJobMessage(studioJob, M.STUDIO_JOB_STAGES));
+  $("studio-update-start").disabled = blocked || !hasStudioOffer;
+  $("studio-update-close").disabled = active?.kind === "studio";
+  text("studio-update-close", hasStudioOffer ? "稍后更新" : "关闭");
+
+  const task = onlineUpdate.firmware;
+  const fwJob = task && (active === task || !connected || sameFirmwareDevice(task)) ? task.job : null;
+  const { target, version, view } = firmware;
+  const firmwareReady = firmwareUpdateReady(firmware);
+  const showJob = !!fwJob && (active === task || fwJob.state === "failed");
+  $("fw-online-card").dataset.phase = channel.phase;
+  text("fw-online-device", target?.label || (active === task ? task?.label : null) || "未连接");
+  $("fw-online-drill").hidden = !(fwJob?.drill || onlineUpdate.result?.drill);
+  $("fw-online-note").hidden = !target?.note;
+  text("fw-online-note", target?.note || "");
+  $("fw-online-skeleton").hidden = channel.phase !== "skeleton" || showJob;
+  $("fw-online-connecting").hidden = channel.phase !== "connecting" || showJob;
+  $("fw-online-early-local").hidden = !channel.showEarlyExit;
+  text("fw-online-countdown", `${channel.remaining} s`);
+  $("fw-online-offline").hidden = !channel.canReconnect || showJob;
+  text("fw-online-offline-text", localUpdateReasons[channel.reason] || "");
+  $("fw-online-body").hidden = channel.phase !== "online" && !showJob;
+  const fwPrefix = target?.target === "curva-zero"
+    ? "Curva "
+    : target?.target === "prime-keys"
+      ? "Prime Keys "
+      : "";
+  const fmtFwVer = (v) => {
+    if (!v) return null;
+    const s = String(v).trim();
+    return fwPrefix + (s.startsWith("v") ? s : "v" + s);
+  };
+  const fmtCheckedAt = (val) => {
+    if (!val) return "";
+    const d = new Date(val);
+    if (Number.isNaN(d.getTime())) return "检查于 " + String(val);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `检查于 ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  };
+  const curVer = version || (active === task ? task?.version : null);
+  text("fw-online-current", fmtFwVer(curVer) || "未连接");
+  text("fw-online-latest", view.latest ? fmtFwVer(view.latest.version) : "—");
+  setUpdateState("fw-online-state", view.state, !target ? "请连接 RP2040 设备" : {
+    update: "有新固件",
+    latest: "已是最新",
+    newer: "当前版本较新",
+    unknown: "无法识别当前版本",
+    none: "暂无适用固件",
+  }[view.state]);
+  text("fw-online-checked", fmtCheckedAt(onlineUpdate.result?.checkedAt));
+  renderUpdateNotes("fw-online-changelog", view.latest, "暂无更新日志");
+  renderUpdateStages("fw-online-stages", M.FIRMWARE_JOB_STAGES, fwJob);
+  text("fw-online-status", updateJobMessage(fwJob, M.FIRMWARE_JOB_STAGES));
+  $("fw-online-history").disabled = blocked || !firmwareReady || !view.history.length;
+  $("fw-online-flash").disabled = blocked || !firmwareReady || !!last?.game || view.state !== "update";
+  $("fw-online-retry").hidden = fwJob?.state !== "failed";
+  $("fw-online-retry").disabled = blocked || !firmwareReady || !!last?.game ||
+    !task || !sameFirmwareDevice(task) ||
+    !view.history.some((entry) => entry.version === task.release.version && !entry.blocked);
+  text("fw-online-retry", fwJob?.drill ? "重试本步" : "重试更新");
+  $("fw-local-section").hidden = !channel.showLocal || !Caps.visible("uf2 idle", caps);
+  text("fw-local-reason", localUpdateReasons[channel.reason] ||
+    (channel.reason === "unsupported" ? "当前宿主仅支持本地更新。" : "使用本地 UF2 固件文件。"));
+  for (const id of ["fw-local-reconnect", "fw-online-reconnect"]) {
+    $(id).disabled = !canRetryCheck;
+    text(id, onlineUpdate.reconnectQueued ? "等待本次检查结束…" : "重新连接");
+  }
+  $("fw-local-reconnect").hidden = !onlineUpdateSupported() || onlineUpdate.manualLocal && !channel.canReconnect;
+  if (active) {
+    for (const id of ["choose-firmware", "enter-boot", "install-firmware"])
+      $(id).disabled = true;
+  }
+  const confirmation = onlineUpdate.confirmation;
+  $("fw-confirm-go").disabled = blocked || !validFirmwareConfirmation(confirmation, firmware);
+  $("fw-confirm-export").disabled = blocked || !confirmation || !sameFirmwareDevice(confirmation) ||
+    (backend === "prime-combo" ? !primeDraft : !draft);
+  $("fw-confirm-cancel").disabled = active?.kind === "firmware";
+}
+
+function hideUpdateBanner() {
+  clearTimeout(onlineUpdate.bannerTimer);
+  onlineUpdate.bannerTimer = null;
+  $("update-banner").hidden = true;
+}
+function resumeUpdateBanner() {
+  const banner = $("update-banner");
+  if (banner.hidden || onlineUpdate.bannerTimer !== null || banner.matches(":hover, :focus-within")) return;
+  onlineUpdate.bannerStarted = performance.now();
+  onlineUpdate.bannerTimer = setTimeout(hideUpdateBanner, onlineUpdate.bannerRemaining);
+}
+function pauseUpdateBanner() {
+  if (onlineUpdate.bannerTimer === null) return;
+  clearTimeout(onlineUpdate.bannerTimer);
+  onlineUpdate.bannerTimer = null;
+  onlineUpdate.bannerRemaining = Math.max(0,
+    onlineUpdate.bannerRemaining - (performance.now() - onlineUpdate.bannerStarted));
+}
+function showUpdateBanner() {
+  const studio = onlineUpdate.result.studio;
+  if (!M.studioNotice(studio, skippedStudioVersion()).notify ||
+      onlineUpdate.announced === studio.latest || navigator.onLine === false) return;
+  onlineUpdate.announced = studio.latest;
+  text("update-banner-version", "v" + studio.latest);
+  text("update-banner-summary", studio.offer.changelog[0] || "");
+  $("update-banner-skip").hidden = studio.offer.forced;
+  onlineUpdate.bannerRemaining = M.UPDATE_BANNER_MS;
+  $("update-banner").hidden = false;
+  resumeUpdateBanner();
+}
+function skipStudioUpdate() {
+  const { studio, drill } = onlineUpdate.result || {};
+  if (!studio?.hasUpdate || studio.offer.forced) return;
+  if (drill) onlineUpdate.drillSkip = studio.latest;
+  else {
+    try {
+      localStorage.setItem(M.UPDATE_SKIP_KEY, studio.latest);
+    } catch {
+      return toast("无法保存跳过设置", true);
+    }
+  }
+  renderOnlineUpdate();
+}
+async function checkOnlineUpdate({ manual = false } = {}) {
+  if (!onlineUpdateSupported() || onlineUpdate.active || primeFlashing) return;
+  if (manual && (busy || updateCoolingDown())) return;
+  if (onlineUpdate.request) {
+    if (manual && updateChannel(currentFirmwareUpdate()).reason === "timeout") {
+      onlineUpdate.reconnectQueued = true;
+      renderOnlineUpdate();
+    }
+    return;
+  }
+  if (navigator.onLine === false) {
+    renderOnlineUpdate();
+    if (manual) toast("当前网络离线，可使用本地固件文件", true);
+    return;
+  }
+  const request = { startedAt: Date.now() };
+  onlineUpdate.request = request;
+  if (manual) onlineUpdate.refreshAfter = request.startedAt + M.UPDATE_REFRESH_COOLDOWN_MS;
+  onlineUpdate.phase = "checking";
+  onlineUpdate.error = null;
+  $("fw-history-drawer").close();
+  $("fw-flash-confirm").close();
+  renderOnlineUpdate();
+  const timer = setInterval(() => {
+    if (onlineUpdate.request === request) renderOnlineUpdate();
+  }, 1000);
+  try {
+    const result = await api.call("update-check", manual);
+    if (onlineUpdate.request !== request) return;
+    if (result?.ok === false || ["offline", "error"].includes(result?.status)) {
+      throw Object.assign(Error(result.error?.message || result.error || "无法连接更新服务器"), {
+        code: result.error?.code || result.status,
+      });
+    }
+    onlineUpdate.result = M.normalizeUpdateCheck(result);
+    onlineUpdate.phase = "ready";
+    showUpdateBanner();
+    if (manual) toast(onlineUpdate.result.studio.hasUpdate ? "发现新版 ArcDeck Studio" : "更新检查完成");
+  } catch (error) {
+    if (onlineUpdate.request !== request) return;
+    onlineUpdate.error = error;
+    onlineUpdate.phase = "failed";
+    if (manual) toast(M.isNetworkError(error) ? "无法连接更新服务器，请检查网络" : error.message, true);
+  } finally {
+    clearInterval(timer);
+    if (onlineUpdate.request === request) {
+      onlineUpdate.request = null;
+      const queued = onlineUpdate.reconnectQueued;
+      onlineUpdate.reconnectQueued = false;
+      renderOnlineUpdate();
+      if (queued) void checkOnlineUpdate({ manual: true });
+      else if (updateCoolingDown()) setTimeout(renderOnlineUpdate, onlineUpdate.refreshAfter - Date.now());
+    }
+  }
+}
+
+function openStudioUpdate() {
+  hideUpdateBanner();
+  renderOnlineUpdate();
+  if (!$("studio-update-dialog").open) $("studio-update-dialog").showModal();
+}
+function openFirmwareHistory() {
+  if ($("fw-online-history").disabled) return;
+  const { view, version, target } = currentFirmwareUpdate();
+  const list = $("fw-history-list");
+  text("fw-history-device", `${target.label} · 当前 v${version}`);
+  list.replaceChildren(...view.history.map((release) => {
+    const item = document.createElement("li");
+    const heading = document.createElement("strong");
+    const detail = document.createElement("p");
+    detail.className = "hint";
+    heading.textContent = `v${release.version}`;
+    const tags = release.tags.map((tag) => {
+      const pill = document.createElement("span");
+      pill.className = "pill";
+      pill.dataset.state = tag;
+      pill.textContent = { recommended: "★ 推荐", current: "● 当前", history: "历史" }[tag];
+      return pill;
+    });
+    detail.textContent = [release.blocked || release.changelog.join(" · "), M.formatBytes(release.bytes)]
+      .filter(Boolean).join(" · ");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = release.current ? "当前版本" : release.downgrade ? "选择降级" : "选择更新";
+    button.disabled = release.current || !!release.blocked || !!last?.game;
+    button.addEventListener("click", () => openFirmwareConfirmation(release.offerId));
+    const title = document.createElement("div");
+    title.className = "fw-history-version";
+    title.append(heading, ...tags);
+    item.append(title, detail, button);
+    return item;
+  }));
+  $("fw-online-history").setAttribute("aria-expanded", "true");
+  $("fw-history-drawer").showModal();
+}
+function openFirmwareConfirmation(offerId) {
+  const firmware = currentFirmwareUpdate();
+  if (updateActionsBlocked() || !firmwareUpdateReady(firmware) || last?.game) return;
+  const { target, version, view } = firmware;
+  const check = M.firmwareFlashCheck(view, offerId, { acknowledged: true });
+  if (!check.ok || check.entry.current) return;
+  const release = check.entry;
+  onlineUpdate.confirmation = { release, serial: connInfo.serial, backend, version, epoch: editEpoch };
+  $("fw-flash-confirm").dataset.mode = check.downgrade ? "downgrade" : "update";
+  text("fw-confirm-title", check.downgrade ? "确认固件降级" : "在线更新固件");
+  text("fw-confirm-version", "v" + release.version);
+  text("fw-confirm-summary", `${target.label} · v${version} → v${release.version}`);
+  $("fw-confirm-downgrade").hidden = !check.downgrade;
+  $("fw-confirm-ack").checked = false;
+  text("fw-confirm-ack-text", check.downgrade
+    ? "我已了解降级风险，并确认写入期间不会拔线或断电"
+    : "我已确认写入期间不会拔线或断电");
+  text("fw-confirm-go", check.downgrade ? "确认降级" : "开始更新");
+  $("fw-history-drawer").close();
+  renderOnlineUpdate();
+  $("fw-flash-confirm").showModal();
+}
+function validFirmwareConfirmation(confirmation, firmware) {
+  return confirmation && confirmation.epoch === editEpoch && sameFirmwareDevice(confirmation) &&
+    firmwareUpdateReady(firmware) && !last?.game &&
+    M.firmwareFlashCheck(firmware.view, confirmation.release.offerId, {
+      acknowledged: $("fw-confirm-ack").checked,
+    }).ok;
+}
+
+function renderFirmwareLock(task) {
+  const dialog = $("fw-flash-lock");
+  const stage = task?.job?.stage;
+  if (stage !== "flash" && stage !== "reconnect") {
+    dialog.close();
+    return;
+  }
+  $("fw-flash-lock-drill").hidden = !task.job.drill;
+  text("fw-flash-lock-text", stage === "reconnect"
+    ? "正在重连并验证固件，请保持 USB 连接、供电和 Studio 窗口开启。"
+    : "正在写入固件，完成重连验证前请不要拔线、断电或关闭 Studio。");
+  renderUpdateStages("fw-flash-lock-stages", M.FIRMWARE_JOB_STAGES, task.job);
+  if (!dialog.open) dialog.showModal();
+}
+function applyUpdateJob(task, event) {
+  if (onlineUpdate.active !== task) return;
+  task.job = M.normalizeJobStatus(event, task.job);
+  if (task.job.state === "running") {
+    if (task.kind === "firmware") renderFirmwareLock(task);
+    renderOnlineUpdate();
+    return;
+  }
+  clearInterval(task.poll);
+  onlineUpdate.active = null;
+  document.querySelector(".app-header").inert = false;
+  renderFirmwareLock(null);
+  toast(task.job.message || (task.job.state === "done" ? "更新完成" : "更新失败"), task.job.state === "failed");
+  controls();
+  updatePrimeStream();
+  updateReaderPolling();
+  if (task.kind === "studio" && task.job.drill && task.job.state === "done")
+    void checkOnlineUpdate();
+}
+function onOnlineUpdateEvent(event, result = false) {
+  if (!event?.jobId) {
+    // Local UF2 verification also emits update-result, without a job ID.
+    if (result && event?.message) toast(event.message, !event.ok);
+    return;
+  }
+  const task = onlineUpdate.active;
+  if (!task) return;
+  if (!task.job.jobId)
+    task.early.set(event.jobId, M.normalizeJobStatus(event, task.early.get(event.jobId)));
+  else if (event.jobId === task.job.jobId) applyUpdateJob(task, event);
+}
+async function pollOnlineUpdate(task) {
+  if (onlineUpdate.active !== task || task.polling) return;
+  task.polling = true;
+  const before = task.job;
+  try {
+    const status = await api.call("update-job-status", before.jobId);
+    // A push received during the status request owns the newer view.
+    if (task.job === before && status?.jobId === before.jobId) applyUpdateJob(task, status);
+  } catch {
+    // Keep the lock until the host reports a terminal state.
+  } finally {
+    task.polling = false;
+  }
+}
+async function startOnlineUpdate(kind, release, device = null, resume = null) {
+  const task = {
+    ...device,
+    kind,
+    release,
+    early: new Map(),
+    job: M.normalizeJobStatus({ stage: "download", drill: onlineUpdate.result?.drill }),
+  };
+  // Stop the live PRIME stream before the update takes ownership of the host.
+  updatePrimeStream(true);
+  onlineUpdate.active = onlineUpdate[kind] = task;
+  document.querySelector(".app-header").inert = true;
+  if (kind === "firmware") $("fw-flash-confirm").close();
+  updateReaderPolling();
+  controls();
+  try {
+    const args = kind === "studio" ? [release.offerId] : [release.offerId, device.serial];
+    if (resume?.drill) args.push({ resume: resume.jobId });
+    const reply = await api.call(kind === "studio" ? "studio-update-start" : "firmware-online-flash", ...args);
+    if (!reply?.jobId) throw Error("宿主未返回更新任务编号");
+    applyUpdateJob(task, task.early.get(reply.jobId) || reply);
+    task.early.clear();
+    if (onlineUpdate.active === task) {
+      task.poll = setInterval(() => void pollOnlineUpdate(task), 1000);
+      void pollOnlineUpdate(task);
+    }
+  } catch (error) {
+    applyUpdateJob(task, { state: "failed", code: error.code, message: error.message });
+  }
 }
 function selectFormat() {
   const select = $("config-format");
@@ -3330,7 +4707,7 @@ async function pairingIdentify() {
   renderDeck();
   text(
     "pairing-status",
-    `已选中 ${found.path}（序列号 ${found.serial}）。接着点“摸板识别”并摸一下它的触摸板，或在下方“游戏触摸来源”手动选择，再点“保存游戏绑定”。`,
+    `已选中 ${found.path}（序列号 ${found.serial}）。接着点“摸板识别”并摸一下它的触摸板，或在“高级设置”的“游戏触摸来源”中手动选择，再点“保存游戏绑定”。`,
   );
 }
 // "摸一下触摸板": serial-less PRIME boards on one hub are told apart by
@@ -3381,6 +4758,15 @@ async function pairingTouch() {
   );
 }
 function onConnection(s) {
+  $("fw-history-drawer").close();
+  $("fw-flash-confirm").close();
+  // P2-04: PRIME params live in board RAM until saved; a drop (USB reset,
+  // replug, board reboot) can lose them, so remember and warn on reconnect.
+  if (caps.has("touch-prime") && prime)
+    primeUnsavedBeforeDrop ||=
+      otherRamDirty || inlineSavePending || !!prime.dirty || primeChanges().length > 0;
+  closePrimeTest(false);
+  clearPrimeCooldown();
   clearTimeout(inlineTimer);
   pendingInline.clear();
   editEpoch++;
@@ -3388,6 +4774,11 @@ function onConnection(s) {
   connectPath = s.path || "";
   backend = Caps.resolveBackend(s);
   connInfo = connected ? s.info || null : null;
+  connCaps =
+    connected && s.capabilities && typeof s.capabilities === "object"
+      ? { ...s.capabilities }
+      : {};
+  curvaStreamState = null;
   currentCom = null;
   recomputeCaps();
   resetReader();
@@ -3397,6 +4788,9 @@ function onConnection(s) {
   psocLinkReady = false;
   // Drop every piece of state that belongs to the other hardware family.
   config = draft = null;
+  document
+    .querySelectorAll("#topology .sensor.is-disabled, tr.zone-off")
+    .forEach((el) => el.classList.remove("is-disabled", "zone-off"));
   prime = primeDraft = primeAdvanced = null;
   primeImage = null;
   resetPresetDrag({ clearLast: true });
@@ -3418,6 +4812,8 @@ function onConnection(s) {
   primeTouchDelayUniform = true;
   primeTouchDelayDirty = false;
   curvaTouchDelayDirty = false;
+  resetCurvaIto();
+  refreshCurvaIto();
   buttonDelayDirty = false;
   delaySyncEpoch++;
   for (let i = 0; i < 34; i++)
@@ -3469,6 +4865,15 @@ function onConnection(s) {
   $("connection").className = connected ? "connected" : "";
   text("connection", connected ? "已连接" : "未连接");
   if (connected) {
+    if (caps.has("touch-prime")) {
+      startPrimeCooldown(10, "设备连接");
+      if (primeUnsavedBeforeDrop)
+        toast(
+          "PRIME 已重新连接：断开前有未保存到触摸板的参数，可能已随重连丢失。请核对参数，必要时重新应用并保存。",
+          true,
+        );
+    }
+    primeUnsavedBeforeDrop = false;
     if (s.config) fill(s.config);
     text(
       "device-detail",
@@ -3544,6 +4949,129 @@ function recomputeCaps() {
   });
   // Curva firmware older than the PSoC link commands has no rate setting.
   if (backend === "curva" && connInfo?.psocLink !== 1) caps.delete("psoc-link");
+}
+// ---- Curva per-zone disable switch (P2-02) ----
+function curvaDisableSupport() {
+  return M.curvaZoneDisableSupport(connCaps, curvaItoStatus?.mode);
+}
+function curvaZoneOff(i, source = config) {
+  return !!source && M.curvaZoneDisabled(source.threshold?.[i]);
+}
+// Syncs one disable switch (checked / enabled / old-firmware lock). A zone
+// that is already off can always be re-enabled; disabling needs support.
+function syncZoneDisableSwitch(input, index, source = config) {
+  if (!input) return;
+  const valid = Number.isInteger(index) && index >= 0 && index < 34,
+    off = valid && curvaZoneOff(index, source),
+    support = curvaDisableSupport(),
+    locked = !off && !support.allowed;
+  input.checked = off;
+  input.disabled =
+    !valid ||
+    !connected ||
+    backend !== "curva" ||
+    !config ||
+    !draft ||
+    busy ||
+    !!last?.game ||
+    locked;
+  const wrap = input.closest(".zone-disable-toggle");
+  if (wrap) {
+    wrap.classList.toggle("is-disabled", input.disabled);
+    wrap.classList.toggle("is-on", off);
+    wrap.classList.toggle("is-locked", locked);
+    wrap.title = locked ? support.hint : "";
+  }
+}
+function renderZoneDisableSwitches() {
+  const support = curvaDisableSupport(),
+    hint = connected && backend === "curva" && !support.allowed ? support.hint : "";
+  for (let i = 0; i < 34; i++)
+    syncZoneDisableSwitch($("disable-" + i), i, draft);
+  syncZoneDisableSwitch($("stats-disable"), touchSelection);
+  $("stats-disable").setAttribute(
+    "aria-label",
+    Number.isInteger(touchSelection) ? "禁用 " + names[touchSelection] : "禁用该分区（请先点选分区）",
+  );
+  text("stats-disable-hint", hint);
+  if (primeTest?.curva) {
+    syncZoneDisableSwitch($("curva-test-disable"), primeTest.index);
+    text("curva-test-disable-hint", hint);
+  }
+}
+// Writes 65535 (disable) or the zone's stored base sensitivity (enable) for
+// one zone. `save`: overview semantics (apply + Flash, asking first when
+// other RAM edits are pending); otherwise RAM only like the batch tools.
+async function setCurvaZoneDisabled(index, disabled, { save = false } = {}) {
+  if (!connected || !caps.has("touch-curva") || !config || !draft)
+    throw Error("请先连接 Curva 手台");
+  if (last?.game) throw Error("游戏运行中，请先退出游戏再修改分区");
+  const support = curvaDisableSupport();
+  if (disabled && !support.allowed) throw Error(support.hint);
+  // Re-enabling follows the global level in effect now (e.g. +1 → base − 10),
+  // so the candy bar keeps its highlight instead of falling to "自定义".
+  const raw = M.curvaZoneToggleRaw(
+    getCurvaBase(),
+    index,
+    disabled,
+    disabled ? 0 : curvaCurrentLevel(),
+  );
+  if (config.threshold[index] === raw) {
+    // Already there on the device: only drop a stale draft value.
+    draft.threshold[index] = raw;
+    renderThresholds();
+    return false;
+  }
+  let doSave = save;
+  if (save) {
+    const hasOtherDirty =
+      otherRamDirty || (!inlineSavePending && (last === null || !!last.dirty));
+    if (hasOtherDirty)
+      doSave = window.confirm(
+        "参数与映射中有尚未保存的试用修改，是否一并保存到设备 Flash？取消则仅将本次分区开关应用到 RAM。",
+      );
+  }
+  const epoch = editEpoch,
+    next = structuredClone(config);
+  next.threshold[index] = raw;
+  const actual = await api.call("action", "apply", next);
+  if (epoch !== editEpoch || !connected || !draft) return false;
+  config = structuredClone(actual);
+  draft.threshold[index] = actual.threshold[index];
+  renderThresholds();
+  refreshSelection();
+  if (primeTest?.curva) selectPrimeTestZone(primeTest.index);
+  if (actual.threshold[index] !== raw)
+    throw Error(
+      disabled
+        ? `${names[index]} 未能禁用：设备回读不一致，当前固件可能不支持禁用分区，请升级 Curva 固件`
+        : `${names[index]} 恢复失败：设备回读与写入值不一致`,
+    );
+  if (doSave) {
+    try {
+      await api.call("action", "save");
+    } catch (e) {
+      if (epoch === editEpoch) inlineSavePending = true;
+      throw Error(`分区开关已生效，但写入 Flash 失败：${e.message}`);
+    }
+    if (epoch !== editEpoch) return false;
+    otherRamDirty = false;
+    inlineSavePending = false;
+  } else {
+    otherRamDirty = true;
+  }
+  const what = disabled
+    ? `已禁用 ${names[index]}`
+    : `已恢复 ${names[index]}（灵敏度 ${M.thresholdDisplay(raw)}）`;
+  toast(doSave ? `${what}并保存` : `${what}；保存后断电保留`);
+  return true;
+}
+async function toggleCurvaZone(index, input, { source = "config", ...options } = {}) {
+  const want = input.checked;
+  await runAfterInline(() => setCurvaZoneDisabled(index, want, options));
+  // Always snap the box to the real state (failure, busy no-op or success).
+  input.checked = curvaZoneOff(index, source === "draft" ? draft : config);
+  controls();
 }
 function renderComTargets() {
   const role = backend === "prime-touch-only"
@@ -3697,7 +5225,7 @@ function render(s) {
       : "按键参数已保存或正在使用默认值。",
   );
   const mask = activeMask();
-  document.querySelectorAll(".sensor").forEach((el, i) => {
+  document.querySelectorAll("#topology .sensor").forEach((el, i) => {
     if (curva) el.classList.toggle("touch-on", fresh && s.active[i]);
     el.classList.toggle(
       "button-on",
@@ -3752,12 +5280,34 @@ function render(s) {
       : "参数已保存或正在使用默认值。",
   );
 }
+// snapshot.curvaStream (P1-03): dedupe by seq; while a capture sink is open,
+// collect new frames and count breaks (gap / reconnect / stream lost).
+function ingestCurvaStream(stream) {
+  const r = M.curvaStreamIngest(curvaStreamState, stream);
+  curvaStreamState = r.state;
+  const sink = curvaStreamSink;
+  if (!sink) return;
+  if (r.reset || (sink.available && !r.available)) sink.breaks++;
+  sink.available = r.available;
+  if (sink.frames.length < 30000) sink.frames.push(...r.frames);
+}
+// Take the stream frames collected since the last call; `reset` reports a
+// break (gap / reconnect / stream lost) in between.
+function drainCurvaStreamSink() {
+  const sink = curvaStreamSink;
+  if (!sink) return { frames: [], reset: false, available: false };
+  const out = { frames: sink.frames.splice(0), reset: sink.breaks > 0, available: sink.available };
+  sink.breaks = 0;
+  return out;
+}
 function snapshot(s) {
   if (!connected) return;
   const gameChanged = !!s.game !== !!last?.game;
   received = Date.now();
   last = s;
   render(s);
+  if (backend === "curva") ingestCurvaStream(s.curvaStream);
+  if (primeTest?.curva) renderCurvaTestLevels();
   renderDeck();
   if (meter.active) {
     const nowMs = performance.now();
@@ -3773,7 +5323,14 @@ function snapshot(s) {
     w.resolve(s);
   }
   // A game session owns the PRIME board: release the 0x46 stream (§5.4).
-  if (gameChanged) updatePrimeStream();
+  if (gameChanged) {
+    if (s.game) {
+      closePrimeTest();
+      if (curvaZd?.timer) $("curva-zero-drift-dialog").close();
+    }
+    updatePrimeStream();
+    controls();
+  }
   if (!paused && caps.has("curva-stats")) {
     if (rows.length === 3000) rows.shift();
     rows.push([s.uptime, ...s.raw, ...s.baseline]);
@@ -3789,18 +5346,34 @@ function ensureInput(id) {
 }
 async function applyThresholds(indices, display) {
   if (!indices.length) throw Error("请先选择至少一个分区");
+  // Disabled zones (65535 on the device or in the draft) are never
+  // re-enabled by a batch write; only their own switch restores them.
+  const disabledNow = Array.from({ length: 34 }, (_, i) =>
+      curvaZoneOff(i, config) || curvaZoneOff(i, draft) ? 65535 : 0,
+    ),
+    { targets, skipped } = M.curvaBatchThresholdTargets(indices, disabledNow);
+  if (!targets.length)
+    throw Error("所选分区均已禁用；如需恢复请先在分区开关中取消禁用");
   const epoch = editEpoch,
     raw = M.thresholdRaw(display),
     next = structuredClone(config);
-  indices.forEach((i) => (next.threshold[i] = raw));
+  targets.forEach((i) => (next.threshold[i] = raw));
+  const before = [...config.threshold];
   const actual = await api.call("action", "apply", next);
   if (epoch !== editEpoch || !connected || !draft) return;
   config = structuredClone(actual);
+  rebaseCurvaAfterEdit(before, actual.threshold);
   otherRamDirty = true;
-  indices.forEach((i) => (draft.threshold[i] = actual.threshold[i]));
+  targets.forEach((i) => (draft.threshold[i] = actual.threshold[i]));
   renderThresholds();
   refreshSelection();
-  toast("已应用到 " + indices.length + " 个分区；保存后断电保留。");
+  toast(
+    "已应用到 " +
+      targets.length +
+      " 个分区" +
+      (skipped.length ? `（已跳过 ${skipped.length} 个禁用分区）` : "") +
+      "；保存后断电保留。",
+  );
 }
 function currentDraft() {
   const c = structuredClone(draft);
@@ -3893,10 +5466,8 @@ function setPickerColor(color, preserveHsv = false) {
       ),
     );
   text("color-error", "");
-  // Reader lighting previews live on GP6 while the dialog is open; cancelling
-  // reverts to the committed colour (see the dialog's close handler).
-  if (pickerTarget === "reader" && reader.pickerOrigin != null)
-    previewReaderColor(color);
+  // Selection only previews inside the dialog (swatch highlight, plane,
+  // preview, HEX); nothing reaches the device until "使用颜色".
 }
 function updatePickerHsv(values) {
   Object.assign(pickerHsv, values);
@@ -3959,7 +5530,6 @@ function usePickerColor(color) {
     return;
   }
   if (pickerTarget === "reader") {
-    reader.pickerOrigin = reader.pickerPreview = null;
     editReaderLight({ color: color.toLowerCase() });
   } else {
     $("light-color").value = color.toLowerCase();
@@ -3984,9 +5554,12 @@ for (const color of [
   "#000000",
 ]) {
   const b = document.createElement("button");
+  b.type = "button";
   b.style.backgroundColor = color;
   b.setAttribute("aria-label", color);
-  b.addEventListener("click", () => usePickerColor(color));
+  // Picking a swatch only selects it (highlight, plane cursor, preview, HEX);
+  // "使用颜色" applies it and closes the dialog.
+  b.addEventListener("click", () => setPickerColor(color));
   $("color-presets").append(b);
 }
 for (const key of ["r", "g", "b"])
@@ -4018,14 +5591,6 @@ $("color-confirm").addEventListener("click", () =>
 $("color-cancel").addEventListener("click", () => $("color-picker").close());
 $("color-picker").addEventListener("close", () => {
   colorPointer = null;
-  // Closed without confirming: drop the live reader preview colour.
-  if (pickerTarget === "reader" && reader.pickerOrigin != null) {
-    reader.pickerOrigin = null;
-    if (reader.pickerPreview != null) {
-      reader.pickerPreview = null;
-      scheduleReaderLightApply();
-    }
-  }
 });
 let pickerBackdropDown = false;
 function isColorPickerBackdrop(e) {
@@ -4304,7 +5869,7 @@ async function refresh() {
 }
 async function runAfterInline(fn, { flush = true } = {}) {
   if (inlineFlushPromise) await inlineFlushPromise.catch(() => {});
-  if (busy) return;
+  if (busy || onlineUpdate.active) return;
   if (flush && pendingInline.size) {
     if (!(await flushInline())) return;
     if (pendingInline.size) return;
@@ -4321,6 +5886,473 @@ function bind(id, fn) {
   );
 }
 makeUI();
+// Curva TEST sensitivity (1..999, never raw counts) + "禁用该分区" switch.
+const curvaTestThreshold = Object.assign(document.createElement("input"), {
+  id: "curva-test-threshold",
+  type: "number",
+  min: "1",
+  max: "999",
+  step: "1",
+  inputMode: "numeric",
+});
+const curvaTestThresholdLabel = Object.assign(document.createElement("label"), {
+  htmlFor: "curva-test-threshold",
+  textContent: "灵敏度",
+});
+curvaTestThresholdLabel.append(
+  Object.assign(document.createElement("small"), { textContent: "1–999" }),
+);
+const curvaTestDisable = Object.assign(document.createElement("input"), {
+  id: "curva-test-disable",
+  type: "checkbox",
+  className: "zone-disable-check",
+  disabled: true,
+});
+const curvaTestDisableLabel = Object.assign(document.createElement("label"), {
+  className: "zone-disable-toggle",
+});
+curvaTestDisableLabel.append(
+  curvaTestDisable,
+  Object.assign(document.createElement("span"), { textContent: "禁用该分区" }),
+);
+const curvaTestThresholdField = Object.assign(document.createElement("div"), {
+  id: "curva-test-threshold-field",
+  className: "pt-field ct-threshold-field",
+  hidden: true,
+});
+curvaTestThresholdField.append(
+  curvaTestThresholdLabel,
+  curvaTestThreshold,
+  curvaTestDisableLabel,
+  Object.assign(document.createElement("small"), {
+    id: "curva-test-disable-hint",
+    className: "zone-disable-hint",
+  }),
+);
+$("curva-test-panel").after(curvaTestThresholdField);
+curvaTestDisable.addEventListener("change", () => {
+  if (primeTest?.curva)
+    toggleCurvaZone(primeTest.index, curvaTestDisable, { save: true });
+});
+// Overview "禁用该分区" acts on the clicked zone, so pressing the switch must
+// not move focus: a blur of the dial's inline editor clears touchSelection
+// before `change` runs. mousedown.preventDefault() covers the checkbox, but a
+// click on the label text still runs the label's activation behaviour, which
+// focuses the checkbox (blurring the editor). Cancel that and toggle via
+// input.click() instead — it fires `change` without moving focus.
+function keepFocusOnZoneToggle(label) {
+  label.addEventListener("mousedown", (e) => e.preventDefault());
+  label.addEventListener("click", (e) => {
+    const input = label.querySelector(".zone-disable-check");
+    if (!input || e.target === input) return;
+    e.preventDefault();
+    if (!input.disabled) input.click();
+  });
+}
+keepFocusOnZoneToggle($("stats-disable-field"));
+keepFocusOnZoneToggle(curvaTestDisableLabel);
+$("stats-disable").addEventListener("change", (e) => {
+  if (Number.isInteger(touchSelection))
+    toggleCurvaZone(touchSelection, e.target, { save: true });
+  else e.target.checked = false;
+});
+// A selected disabled zone has no focusable editor to blur: a click on blank
+// card / page space (not a control, not the stats card with its switch) or
+// Enter / Escape with no dialog open clears it. #topology handles its own.
+const SELECTION_KEEP =
+  "#topology, #touch-stats, button, input, select, textarea, label, a, summary, [role='button'], [tabindex]";
+$("page-overview").addEventListener("click", (e) => {
+  if (e.target.closest?.(SELECTION_KEEP)) return;
+  clearIdleTouchSelection();
+});
+window.addEventListener("keydown", (e) => {
+  if ((e.key !== "Enter" && e.key !== "Escape") || e.defaultPrevented || e.isComposing)
+    return;
+  if (page !== "overview" || primeTest || document.querySelector("dialog[open]")) return;
+  if (!Number.isInteger(touchSelection)) return;
+  if (e.target.closest?.("input, select, textarea, button, summary, a, [contenteditable]"))
+    return;
+  if (clearIdleTouchSelection()) e.preventDefault();
+});
+let savedPortraitAlign;
+try {
+  savedPortraitAlign = JSON.parse(localStorage.getItem(PORTRAIT_ALIGN_KEY));
+} catch {}
+updatePortraitAlign(savedPortraitAlign);
+for (const id of Object.keys(portraitAlignVars))
+  $(id).addEventListener("input", () => {
+    const values = updatePortraitAlign();
+    try {
+      localStorage.setItem(PORTRAIT_ALIGN_KEY, JSON.stringify(values));
+    } catch {}
+  });
+for (const id of ["layout-align-btn", "prime-test-align-btn"])
+  $(id).addEventListener("click", () => showPortraitAlign($("layout-align-panel").hidden));
+$("layout-align-reset").addEventListener("click", () => {
+  updatePortraitAlign({});
+  try {
+    localStorage.removeItem(PORTRAIT_ALIGN_KEY);
+  } catch {}
+});
+$("layout-align-done").addEventListener("click", () => showPortraitAlign(false));
+$("prime-fullscreen-test").addEventListener("click", openPrimeTest);
+$("curva-fullscreen-test").addEventListener("click", openCurvaTest);
+$("curva-test-bars").addEventListener("click", (event) => {
+  const bar = event.target.closest("[data-zone]");
+  if (primeTest?.curva && bar) selectPrimeTestZone(Number(bar.dataset.zone));
+});
+$("prime-test-exit").addEventListener("click", () => closePrimeTest());
+for (const [id, direction] of [["prime-test-prev", -1], ["prime-test-next", 1]])
+  $(id).addEventListener("click", () => selectPrimeTestZone(primeTest.index + direction));
+const primeTestTopology = $("prime-test-topology");
+function selectPrimeTestTarget(event) {
+  const zone = event.target.closest(".sensor");
+  if (primeTest && zone) selectPrimeTestZone(Number(zone.dataset.index));
+}
+primeTestTopology.addEventListener("click", selectPrimeTestTarget);
+primeTestTopology.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  event.preventDefault();
+  selectPrimeTestTarget(event);
+});
+window.addEventListener("keydown", (event) => {
+  if (!primeTest) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    if ($("layout-align-panel").hidden) closePrimeTest();
+    else showPortraitAlign(false);
+  } else if (
+    $("layout-align-panel").hidden &&
+    !event.target.closest?.("input") &&
+    (event.key === "ArrowLeft" || event.key === "ArrowRight")
+  ) {
+    event.preventDefault();
+    selectPrimeTestZone(primeTest.index + (event.key === "ArrowLeft" ? -1 : 1));
+  }
+}, true);
+document.addEventListener("fullscreenchange", () => {
+  if (primeTest?.fullscreen && !document.fullscreenElement) {
+    primeTest.fullscreen = false;
+    if ($("layout-align-panel").hidden) closePrimeTest();
+  }
+});
+$("prime-test-threshold").addEventListener("input", () =>
+  renderPrimeTestLevels(!!primeLevels && Date.now() - primeReceived < 500),
+);
+document.querySelectorAll("#prime-test-overlay [data-step-target]").forEach((button) => {
+  button.addEventListener("click", () => {
+    const input = $(button.dataset.stepTarget);
+    const step = Number(button.dataset.step);
+    if (!Number.isFinite(input.valueAsNumber)) input.value = input.min;
+    else if (step > 0) input.stepUp();
+    else input.stepDown();
+    if (input.id === "prime-test-gain") input.value = input.valueAsNumber.toFixed(1);
+    input.dispatchEvent(new Event("input"));
+  });
+});
+$("prime-test-apply").addEventListener("click", () => changePrimeTestParams(false));
+$("prime-test-save").addEventListener("click", () => changePrimeTestParams(true));
+// ---- Curva ITO (FE-3a): touch mode, zero-drift countdown, health card ----
+const CURVA_LEVEL_TEXT = { green: "健康", yellow: "注意", red: "异常", none: "未体检" };
+function curvaErrorText(e) {
+  return String(e?.message || e || "未知错误").replace(
+    /^Error invoking remote method '[^']+': (Error: )?/,
+    "",
+  );
+}
+// Old firmware without `curva-ito-status` simply keeps curvaItoStatus null,
+// which leaves the mode selector and zero-drift disabled.
+async function refreshCurvaIto() {
+  if (!connected || backend !== "curva") return curvaItoStatus;
+  const epoch = ++curvaItoEpoch;
+  try {
+    const status = await api.call("action", "curva-ito-status");
+    if (epoch !== curvaItoEpoch || !connected || backend !== "curva")
+      return curvaItoStatus;
+    curvaItoStatus = status && typeof status === "object" ? status : null;
+  } catch {}
+  if (epoch === curvaItoEpoch) {
+    syncCurvaTouchMode();
+    renderCurvaHealth();
+    controls();
+  }
+  return curvaItoStatus;
+}
+function syncCurvaTouchMode() {
+  const sel = $("curva-touch-mode"),
+    mode = curvaItoStatus?.mode;
+  if (Number.isInteger(mode) && [...sel.options].some((o) => Number(o.value) === mode))
+    sel.value = String(mode);
+}
+function resetCurvaIto() {
+  curvaItoEpoch++;
+  curvaItoStatus = null;
+  curvaLastIdleStats = null;
+  curvaLastArrows = [];
+  curvaHealthCard = null;
+  const dialog = $("curva-zero-drift-dialog");
+  if (dialog.open) dialog.close();
+  stopCurvaZeroDrift();
+  renderCurvaHealth();
+}
+$("curva-touch-mode").addEventListener("change", async (event) => {
+  const sel = event.target,
+    epoch = editEpoch,
+    mode = Number(sel.value),
+    label =
+      M.CURVA_TOUCH_MODES?.[mode]?.label || sel.selectedOptions[0]?.textContent.trim();
+  await run(async () => {
+    const status = await api.call("action", "curva-ito-mode", { mode, save: true });
+    if (epoch !== editEpoch) return;
+    curvaItoEpoch++;
+    curvaItoStatus = status;
+    renderCurvaHealth();
+    toast(`触摸模式已切换为「${label}」并保存`);
+  });
+  // Failure (toasted by run) or a busy no-op: snap back to the device's mode.
+  syncCurvaTouchMode();
+});
+
+// Zero-drift: 3-2-1 "hands off" countdown, then the firmware confirms 16
+// empty frames. curvaZd is the live session; replacing/clearing it makes any
+// in-flight reply stale so a closed dialog never gets repainted.
+function renderCurvaZdCount(seconds) {
+  text("curva-zd-countdown", String(seconds));
+  text("curva-zero-drift-seconds", String(seconds));
+}
+function setCurvaZdPhase(phase, pill, prompt) {
+  $("curva-zero-drift-dialog").dataset.phase = phase;
+  text("curva-zd-phase", pill);
+  text("curva-zd-prompt", prompt);
+  $("curva-zd-cancel").disabled = phase === "sampling";
+}
+function stopCurvaZeroDrift() {
+  if (curvaZd?.timer) clearInterval(curvaZd.timer);
+  curvaZd = null;
+  $("curva-zero-drift-countdown").hidden = true;
+  controls();
+}
+function openCurvaZeroDrift() {
+  if (!curvaItoStatus) return;
+  stopCurvaZeroDrift();
+  setCurvaZdPhase("idle", "准备", "请双手离开面板");
+  renderCurvaZdCount(3);
+  $("curva-zd-result").hidden = true;
+  text("curva-zd-result-text", "");
+  $("curva-zd-faults").replaceChildren();
+  const dlg = $("curva-zero-drift-dialog");
+  if (!dlg.open) dlg.showModal();
+  controls();
+}
+function startCurvaZeroDrift() {
+  const dialog = $("curva-zero-drift-dialog");
+  if (!dialog.open || curvaZd || busy || !curvaItoStatus || last?.game) return;
+  const session = { timer: null, remaining: 3 },
+    epoch = editEpoch;
+  curvaZd = session;
+  $("curva-zd-result").hidden = true;
+  $("curva-zd-faults").replaceChildren();
+  setCurvaZdPhase("counting", "倒计时", "请双手离开面板，保持不动");
+  renderCurvaZdCount(3);
+  session.timer = setInterval(() => {
+    if (curvaZd !== session) return clearInterval(session.timer);
+    if (!dialog.open || epoch !== editEpoch || last?.game) return stopCurvaZeroDrift();
+    session.remaining--;
+    renderCurvaZdCount(Math.max(session.remaining, 0));
+    if (session.remaining > 0) return;
+    clearInterval(session.timer);
+    session.timer = null;
+    runCurvaZeroDrift(session, epoch);
+  }, 1000);
+  controls();
+}
+async function runCurvaZeroDrift(session, epoch) {
+  setCurvaZdPhase("sampling", "采样中", "正在确认 16 帧空载…");
+  controls();
+  const saveRef = $("curva-zd-save-ref").checked;
+  let result = null,
+    error = null;
+  try {
+    result = await api.call("action", "curva-zero-drift", { saveRef });
+  } catch (e) {
+    error = e;
+  }
+  if (curvaZd !== session || epoch !== editEpoch) return;
+  stopCurvaZeroDrift();
+  const faults = Array.isArray(result?.faultZones)
+    ? result.faultZones.filter((z) => Number.isInteger(z) && z >= 0 && z < 34)
+    : [];
+  const ok = !error && result?.ok === true && !faults.length;
+  const refNotSaved = ok && saveRef && !result.savedRef;
+  let message;
+  if (error) message = `零漂复位失败：${curvaErrorText(error)}`;
+  else if (ok)
+    message = result.savedRef
+      ? "新基线已写入，Flash 可信空载参考已保存。"
+      : refNotSaved
+        ? "新基线已写入，Flash 可信空载参考保存失败。"
+        : "新基线已写入。";
+  else if (faults.length)
+    message = `${faults.length} 个区 16 帧极差超过 T/2，已保留旧基线。请确认双手离开面板后重试。`;
+  else message = "设备未确认空载校准成功。请确认双手离开面板后重试。";
+  setCurvaZdPhase(ok ? "ok" : "fail", ok ? "完成" : "失败", ok ? "零漂复位完成" : "零漂复位未通过");
+  text("curva-zd-result-text", message);
+  $("curva-zd-faults").replaceChildren(
+    ...faults.map((z) => {
+      const li = document.createElement("li");
+      li.textContent = M.curvaZoneName ? M.curvaZoneName(z) : `#${z + 1}`;
+      li.dataset.zone = String(z);
+      return li;
+    }),
+  );
+  $("curva-zd-result").hidden = false;
+  toast(ok && !refNotSaved ? "零漂复位完成" : message, !ok || refNotSaved);
+  await refreshCurvaIto();
+}
+for (const id of ["curva-zero-drift-btn", "curva-health-zero-drift"])
+  $(id).addEventListener("click", openCurvaZeroDrift);
+$("curva-zd-start").addEventListener("click", startCurvaZeroDrift);
+$("curva-zd-cancel").addEventListener("click", () => $("curva-zero-drift-dialog").close());
+$("curva-zero-drift-dialog").addEventListener("cancel", (event) => {
+  // Esc must not hide the dialog while the firmware is sampling.
+  if ($("curva-zero-drift-dialog").dataset.phase === "sampling") event.preventDefault();
+});
+$("curva-zero-drift-dialog").addEventListener("close", () => {
+  stopCurvaZeroDrift();
+  setCurvaZdPhase("idle", "准备", "请双手离开面板");
+  renderCurvaZdCount(3);
+});
+
+// 34-zone health card: pure diagnostics built by ui-model.js.
+function renderCurvaHealth() {
+  const hasData = !!curvaItoStatus || !!curvaLastIdleStats;
+  let card = null;
+  // Disabled zones (threshold 65535 in the running config) never warn.
+  const options = { thresholds: config?.threshold ?? null };
+  if (hasData) {
+    try {
+      card = M.buildCurvaHealthCard(
+        curvaItoStatus,
+        curvaLastIdleStats,
+        curvaLastArrows,
+        options,
+      );
+    } catch {
+      curvaLastIdleStats = null; // malformed idle capture: fall back to status only
+      card = curvaItoStatus
+        ? M.buildCurvaHealthCard(curvaItoStatus, null, curvaLastArrows, options)
+        : null;
+    }
+  }
+  curvaHealthCard = card;
+  const level = card ? card.level : "none",
+    pill = $("curva-health-level");
+  pill.dataset.level = level;
+  pill.textContent = CURVA_LEVEL_TEXT[level] || level;
+  text(
+    "curva-health-gaps",
+    card && curvaItoStatus
+      ? `帧间隔：>8ms ${card.global.gap8ms} 次 · >100ms ${card.global.gap100ms} 次`
+      : "帧间隔：—",
+  );
+  const summary = $("curva-health-summary");
+  for (const key of ["green", "yellow", "red"])
+    summary.querySelector(`[data-count="${key}"]`).textContent = card
+      ? String(card.summary[key])
+      : "—";
+  const note = (lvl, msg) => {
+    const li = document.createElement("li");
+    li.className = "ch-note";
+    li.dataset.level = lvl;
+    li.textContent = msg;
+    return li;
+  };
+  summary
+    .querySelector(".ch-notes")
+    .replaceChildren(
+      ...(!card
+        ? [
+            note(
+              "none",
+              connected && backend === "curva"
+                ? "当前固件未提供 ITO 状态，升级 Curva 固件后可生成健康卡。"
+                : "连接 Curva 后做一次 10 s 空载体检即可生成健康卡。",
+            ),
+          ]
+        : card.global.notes.length
+          ? card.global.notes.map((n) => note(n.level, `${n.label}：${n.detail}`))
+          : [note(card.level, card.level === "green" ? "34 区全部正常。" : "详见下方红黄徽章，悬停查看原因与处理建议。")]),
+    );
+  $("curva-health-grid")
+    .querySelectorAll(".ch-cell")
+    .forEach((cell) => {
+      const z = card?.zones[Number(cell.dataset.zone)],
+        lvl = z ? z.level : "none";
+      cell.dataset.level = lvl;
+      for (const g of ["green", "yellow", "red"])
+        cell.classList.toggle(`grade-${g}`, lvl === g);
+      cell.querySelector("small").textContent = z ? z.label : "—";
+      cell.title = z
+        ? [
+            `${z.name} · ${z.label}`,
+            z.verdict,
+            ...z.issues.map((i) => `· ${i.detail}`),
+            z.hint ? `建议：${z.hint}` : "",
+            [
+              // 1..999 scale only; a disabled zone never shows its sentinel.
+              z.T !== null && !z.disabled && !M.curvaZoneDisabled(z.T)
+                ? `灵敏度 ${M.thresholdDisplay(z.T)}`
+                : "",
+              z.snr !== null ? `信噪比 ${z.snr}` : "",
+              z.d !== null ? `读数 ${M.curvaDeltaDisplay(z.d)}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          ]
+            .filter(Boolean)
+            .join("\n")
+        : "";
+    });
+  const arrows = card?.arrows || [];
+  $("curva-health-arrows").replaceChildren(
+    ...(arrows.length
+      ? arrows.map((a) => {
+          const li = document.createElement("li"),
+            name = (z) => (M.curvaZoneName ? M.curvaZoneName(z) : `#${z + 1}`);
+          li.dataset.severity = a.severity;
+          li.textContent = a.label || `${name(a.src)} → ${name(a.dst)} ${a.ratioPct}%`;
+          return li;
+        })
+      : [
+          Object.assign(document.createElement("li"), {
+            className: "ch-empty",
+            textContent: "尚无串扰数据（完成 L2 发货全校后显示）",
+          }),
+        ]),
+  );
+  $("curva-health-export").disabled = !card;
+}
+$("curva-health-refresh").addEventListener("click", refreshCurvaIto);
+$("curva-health-export").addEventListener("click", () => {
+  if (!curvaHealthCard) return;
+  const json = M.exportCurvaDiagnosticsJson({
+    device: { backend, info: connInfo || null },
+    status: curvaItoStatus,
+    idleStats: curvaLastIdleStats,
+    healthCard: curvaHealthCard,
+  });
+  const url = URL.createObjectURL(new Blob([json], { type: "application/json" })),
+    a = document.createElement("a"),
+    stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  a.href = url;
+  a.download = `arcdeck-curva-ito-${stamp}.json`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast("诊断 JSON 已导出");
+});
 document
   .querySelectorAll("nav button")
   .forEach((btn) =>
@@ -4328,12 +6360,33 @@ document
   );
 /* DEV_PREVIEW_START */
 let previewMode = "real";
+let drillOffers = ["update-available", "update-verify-fail", "update-reconnect-timeout"]
+  .includes(new URLSearchParams(window.location.search).get("scenario"));
+function resetPreviewUpdates() {
+  hideUpdateBanner();
+  Object.assign(onlineUpdate, {
+    phase: "idle",
+    result: null,
+    error: null,
+    request: null,
+    reconnectQueued: false,
+    refreshAfter: 0,
+    manualLocal: false,
+    announced: "",
+    drillSkip: "",
+    firmware: null,
+    studio: null,
+  });
+  drillOffers = false;
+  renderPreviewBar();
+}
 function renderPreviewBar() {
   document
     .querySelectorAll("#dev-preview-bar button")
     .forEach((b) =>
       b.setAttribute("aria-pressed", String(b.dataset.preview === previewMode)),
     );
+  $("dev-update-drill").setAttribute("aria-pressed", String(drillOffers));
 }
 async function reloadRealPreferences() {
   const stored = await api.call("load-preferences").catch(() => null);
@@ -4352,6 +6405,7 @@ async function switchPreview(mode) {
     if (previewMode === "real") await api.call("disconnect");
     else await api.call("disconnect").catch(() => {});
   }
+  resetPreviewUpdates();
   try {
     await api.setPreview(mode);
     previewMode = mode;
@@ -4386,8 +6440,18 @@ async function switchPreview(mode) {
     await reloadRealPreferences();
     await refresh().catch(() => {});
     throw e;
+  } finally {
+    void checkOnlineUpdate();
   }
 }
+$("dev-update-drill").addEventListener("click", () => {
+  if (api.kind !== "mock" || updateActionsBlocked() || onlineUpdate.request) return;
+  drillOffers = !drillOffers;
+  renderPreviewBar();
+  api.hint("update", { mode: drillOffers ? "available" : "latest", delayMs: null });
+  void checkOnlineUpdate();
+});
+renderPreviewBar();
 if (new URLSearchParams(window.location.search).get("transport") === "mock") {
   $("dev-preview-bar").hidden = true;
 } else {
@@ -4399,7 +6463,10 @@ if (new URLSearchParams(window.location.search).get("transport") === "mock") {
   );
 }
 /* DEV_PREVIEW_END */
-bind("refresh", refresh);
+bind("refresh", async () => {
+  await refresh();
+  await refreshCurvaIto();
+});
 bind("toggle-maximize", () => api.call("toggle-maximize"));
 bind("connect", async () => {
   if (!$("ports").value) throw Error("请先选择管理接口");
@@ -4575,10 +6642,14 @@ bind("read-config", async () => {
     return;
   }
   fill(await api.call("action", "read"));
+  await refreshCurvaIto();
   toast("参数已读取");
 });
 async function applyRp2040() {
-  fill(await api.call("action", "apply", currentDraft()));
+  const before = config?.threshold ? [...config.threshold] : null,
+    actual = await api.call("action", "apply", currentDraft());
+  rebaseCurvaAfterEdit(before, actual?.threshold);
+  fill(actual);
   otherRamDirty = true;
   toast("参数已应用并读回核对；保存后断电保留。");
 }
@@ -4612,14 +6683,7 @@ bind("apply-config", async () => {
 bind("save-config", async () => {
   if (!caps.has("touch-prime")) return saveRp2040();
   if (primeChanges().length) throw Error("还有未应用的编辑，请先应用参数");
-  const epoch = editEpoch;
-  await api.call("prime-save");
-  if (epoch !== editEpoch || !connected || !prime || !primeDraft) return;
-  prime.dirty = primeDraft.dirty = false;
-  otherRamDirty = false;
-  inlineSavePending = false;
-  renderPrime();
-  toast("PRIME 参数已保存到触摸板 Flash");
+  if (await savePrimeParams(editEpoch)) toast("PRIME 参数已保存到触摸板 Flash");
 });
 bind("keys-apply", applyRp2040);
 bind("keys-save", saveRp2040);
@@ -4823,20 +6887,13 @@ bind("prime-batch-all", () =>
 );
 bind("curva-calibrate-auto", async () => openOptimiser("curva"));
 bind("prime-optimise", async () => openOptimiser("prime"));
-document.querySelectorAll("#opt-profiles button").forEach((btn) =>
-  btn.addEventListener("click", () => {
-    if (
-      !optimiser ||
-      optimiser.mode !== "curva" ||
-      optimiser.running ||
-      optimiser.applying
-    )
-      return;
-    optimiser.profile = btn.dataset.profile;
-    renderOptimiserResults(optimiser);
-  }),
-);
-$("opt-start").addEventListener("click", () =>
+$("opt-start").addEventListener("click", () => {
+  if (optimiser?.verified) {
+    if (busy) return;
+    stopOptimiser({ resumeStream: false });
+    void openPrimeTest();
+    return;
+  }
   run(async () => {
     try {
       await runOptimiser();
@@ -4860,8 +6917,8 @@ $("opt-start").addEventListener("click", () =>
       }
       throw e;
     }
-  }),
-);
+  });
+});
 $("opt-skip").addEventListener("click", () => {
   if (!optimiser || !optimiser.running) return;
   if (optimiser.releasing) optimiser.skipRelease = true;
@@ -5531,7 +7588,7 @@ function readerLinked() {
   return connected && caps.has("nfc");
 }
 function readerWanted() {
-  return readerLinked() && page === "reader";
+  return !onlineUpdate.active && readerLinked() && page === "reader";
 }
 function readerModuleReady() {
   return reader.status?.supported === true && reader.status.module === "ready";
@@ -5924,11 +7981,8 @@ function resetReader() {
   clearTimeout(reader.releaseTimer);
   reader.epoch++;
   Object.assign(reader, readerInitialState());
-  reader.pickerPreview = null;
-  if (pickerTarget === "reader") {
-    reader.pickerOrigin = null;
-    if ($("color-picker")?.open) $("color-picker").close();
-  }
+  if (pickerTarget === "reader" && $("color-picker")?.open)
+    $("color-picker").close();
   // Privacy: never leave the previous device's recent-tap buttons (their
   // data-key holds the full card number) in the DOM.
   $("reader-recent-list").replaceChildren();
@@ -6222,15 +8276,8 @@ function editReaderLight(patch) {
   scheduleReaderLightApply();
   renderReader();
 }
-function previewReaderColor(color) {
-  reader.pickerPreview = color.toLowerCase();
-  scheduleReaderLightApply();
-}
 function readerLightRequest() {
-  return M.validateNfcLight({
-    ...reader.lightDraft,
-    color: reader.pickerPreview ?? reader.lightDraft.color,
-  });
+  return M.validateNfcLight({ ...reader.lightDraft });
 }
 function scheduleReaderLightApply() {
   reader.lightPending = true;
@@ -6369,10 +8416,7 @@ $("reader-recent-clear").addEventListener("click", () => {
 });
 $("reader-open-color").addEventListener("click", () => {
   pickerTarget = "reader";
-  reader.pickerOrigin = null;
-  reader.pickerPreview = null;
   setPickerColor(reader.lightDraft.color);
-  reader.pickerOrigin = reader.lightDraft.color;
   $("color-picker").querySelector("details").open = false;
   $("color-picker").showModal();
 });
@@ -6450,11 +8494,102 @@ $("open-pairing-guide").addEventListener("click", () => {
 });
 bind("pairing-identify", pairingIdentify);
 bind("pairing-touch", pairingTouch);
+
+$("update-badge").addEventListener("click", openStudioUpdate);
+for (const id of ["update-refresh", "fw-online-reconnect", "fw-local-reconnect"])
+  $(id).addEventListener("click", () => void checkOnlineUpdate({ manual: true }));
+for (const id of ["update-banner-now", "update-banner-log"])
+  $(id).addEventListener("click", openStudioUpdate);
+$("update-banner-later").addEventListener("click", hideUpdateBanner);
+$("update-banner-skip").addEventListener("click", skipStudioUpdate);
+for (const event of ["pointerenter", "focusin"])
+  $("update-banner").addEventListener(event, pauseUpdateBanner);
+for (const event of ["pointerleave", "focusout"])
+  $("update-banner").addEventListener(event, () => queueMicrotask(resumeUpdateBanner));
+$("studio-update-close").addEventListener("click", () => $("studio-update-dialog").close());
+$("studio-update-start").addEventListener("click", () => {
+  if ($("studio-update-start").disabled) return;
+  const release = onlineUpdate.result.studio.offer;
+  void runAfterInline(() => {
+    if (primeFlashing || onlineUpdate.phase !== "ready" || navigator.onLine === false ||
+        onlineUpdate.result?.studio.offer !== release) return;
+    return startOnlineUpdate("studio", release);
+  });
+});
+$("fw-online-early-local").addEventListener("click", () => {
+  onlineUpdate.manualLocal = true;
+  renderOnlineUpdate();
+  $("fw-local-section").scrollIntoView({ block: "nearest" });
+});
+$("fw-online-history").addEventListener("click", openFirmwareHistory);
+$("fw-history-close").addEventListener("click", () => $("fw-history-drawer").close());
+$("fw-history-drawer").addEventListener("close", () =>
+  $("fw-online-history").setAttribute("aria-expanded", String($("fw-history-drawer").open)),
+);
+$("fw-online-flash").addEventListener("click", () =>
+  openFirmwareConfirmation(currentFirmwareUpdate().view.latest?.offerId),
+);
+$("fw-confirm-ack").addEventListener("change", renderOnlineUpdate);
+$("fw-confirm-cancel").addEventListener("click", () => $("fw-flash-confirm").close());
+$("fw-flash-confirm").addEventListener("close", () => {
+  if (!$("fw-flash-confirm").open) onlineUpdate.confirmation = null;
+});
+bind("fw-confirm-export", async () => {
+  const confirmation = onlineUpdate.confirmation;
+  if (!$("fw-flash-confirm").open || !confirmation ||
+      confirmation.epoch !== editEpoch || !sameFirmwareDevice(confirmation)) return;
+  const format = { curva: "json", "prime-combo": "prime-json", "prime-keys-only": "keys-json" }[backend];
+  const payload = format === "prime-json" ? primeParams(primeDraft) : currentDraft();
+  if (await api.call("export-config", payload, fileMetadata, format)) toast("配置已导出");
+});
+$("fw-confirm-go").addEventListener("click", () => {
+  const confirmation = onlineUpdate.confirmation;
+  void runAfterInline(() => {
+    const firmware = currentFirmwareUpdate();
+    if (primeFlashing || !$("fw-flash-confirm").open || !validFirmwareConfirmation(confirmation, firmware))
+      return;
+    return startOnlineUpdate("firmware", confirmation.release, {
+      ...confirmation,
+      label: firmware.target.label,
+    });
+  });
+});
+$("fw-online-retry").addEventListener("click", () => {
+  if ($("fw-online-retry").disabled) return;
+  const task = onlineUpdate.firmware;
+  void runAfterInline(() => {
+    const firmware = currentFirmwareUpdate();
+    if (primeFlashing || !sameFirmwareDevice(task) || !firmwareUpdateReady(firmware) || last?.game) return;
+    const entry = firmware.view.history.find((release) => release.version === task.release.version);
+    const check = M.firmwareFlashCheck(firmware.view, entry?.offerId, { acknowledged: true });
+    if (check.ok) return startOnlineUpdate("firmware", check.entry, task, task.job);
+  });
+});
+$("fw-flash-lock").addEventListener("cancel", (event) => event.preventDefault());
+$("studio-update-dialog").addEventListener("cancel", (event) => {
+  if (onlineUpdate.active?.kind === "studio") event.preventDefault();
+});
+window.addEventListener("beforeunload", (event) => {
+  if (!onlineUpdate.active) return;
+  event.preventDefault();
+  event.returnValue = true;
+});
+window.addEventListener("offline", renderOnlineUpdate);
+window.addEventListener("online", () => {
+  renderOnlineUpdate();
+  void checkOnlineUpdate();
+});
 // User activity keeps the PRIME stream alive; idling releases it (§5.4).
 for (const type of ["pointerdown", "keydown", "wheel"])
   window.addEventListener(
     type,
-    () => {
+    (event) => {
+      // TEST interactions do not renew the overview's idle timer.
+      if (
+        primeTest ||
+        event.target.closest?.("#prime-fullscreen-test") ||
+        (optimiser?.verified && event.target.closest?.("#opt-start"))
+      ) return;
       lastInteraction = Date.now();
       if (!primeStreamWanted) updatePrimeStream();
     },
@@ -6464,10 +8599,18 @@ document.addEventListener("visibilitychange", updatePrimeStream);
 setInterval(updatePrimeStream, 5000);
 api.on("prime-levels", onPrimeLevels);
 api.on("prime-flash-progress", onPrimeFlashProgress);
+api.on("update-progress", onOnlineUpdateEvent);
+api.on("update-result", (result) => onOnlineUpdateEvent(result, true));
 api.on("connection", onConnection);
 api.on("snapshot", snapshot);
-api.on("fault", (message) => toast(message, true));
-api.on("update-result", (result) => toast(result.message, !result.ok));
+api.on("fault", (message) => {
+  if (isPrimeGameFault(message)) {
+    primeStreamFailed = Date.now();
+    closePrimeTest();
+    updatePrimeStream();
+  }
+  toast(message, true);
+});
 api.on("com-status", showComStatus);
 api.on("lighting-status", (state) => {
   if (!connected) return;
@@ -6511,6 +8654,7 @@ setInterval(() => {
 setInterval(() => {
   if (
     !busy &&
+    !onlineUpdate.active &&
     !$("ports").matches(":focus") &&
     !$("deck-binding").matches(":focus")
   )
@@ -6544,4 +8688,4 @@ run(async () => {
   }
   showPreferences();
   await refresh();
-});
+}).finally(() => void checkOnlineUpdate());

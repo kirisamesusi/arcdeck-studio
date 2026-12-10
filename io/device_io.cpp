@@ -1,6 +1,8 @@
 #include "device_io.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <utility>
 
 namespace arcdeck {
 namespace {
@@ -109,6 +111,43 @@ void append_le(Bytes &bytes, uint32_t value, size_t width) {
 void Management::open(const std::wstring &port) {
   close();
   open_serial(port_, port, CBR_115200);
+  try {
+    reader_ = std::jthread([this, handle = HANDLE(port_)](std::stop_token stop) { read(stop, handle); });
+  } catch (...) {
+    close();
+    throw;
+  }
+}
+
+void Management::close() {
+  if (reader_.joinable()) {
+    reader_.request_stop();
+    CancelIoEx(port_, nullptr);
+    reader_.join();
+  }
+  port_.reset();
+  expected_.reset();
+  reply_.reset();
+  read_error_ = {};
+  stream_ = {};
+}
+
+ManagementStream Management::take_stream() {
+  ManagementStream batch;
+  std::lock_guard guard(mutex_);
+  batch.frames.swap(stream_.frames);
+  batch.gap = std::exchange(stream_.gap, false);
+  batch.received_at = stream_.received_at;
+  return batch;
+}
+
+void ManagementStream::push(Bytes payload, uint64_t now) {
+  if (frames.size() == capacity) {
+    frames.pop_front();
+    gap = true;
+  }
+  frames.push_back(std::move(payload));
+  received_at = now;
 }
 
 DeviceStatus::DeviceStatus(uint8_t code)
@@ -119,6 +158,58 @@ DeviceStatus::DeviceStatus(uint8_t code)
                        code == 5 ? "固件保存配置失败" : "设备管理协议返回错误"),
     status(code) {}
 
+std::optional<ManagementFrame> take_management_frame(Bytes &pending) {
+  constexpr std::array<uint8_t, 2> magic{'C', 'V'};
+  while (pending.size() >= 2) {
+    const auto start = std::search(pending.begin(), pending.end(), magic.begin(), magic.end());
+    if (start == pending.end()) {
+      pending = pending.back() == 'C' ? Bytes{'C'} : Bytes{};
+      break;
+    }
+    pending.erase(pending.begin(), start);
+    if (pending.size() < 7) break;
+    const auto length = le(pending, 5, 2);
+    // The 256-byte request limit does not apply to telemetry replies.
+    if (pending[2] != 1 || length > 512 || !length) {
+      pending.erase(pending.begin());
+      continue;
+    }
+    if (pending.size() < length + 9) break;
+    const auto packet = std::span(pending).first(length + 9);
+    if (crc16(packet.subspan(2, length + 5)) == le(packet, length + 7, 2)) {
+      ManagementFrame result{packet[3], packet[4], Bytes(packet.begin() + 7, packet.end() - 2)};
+      pending.erase(pending.begin(), pending.begin() + packet.size());
+      return result;
+    }
+    pending.erase(pending.begin(), pending.begin() + packet.size());
+  }
+  return std::nullopt;
+}
+
+void Management::read(std::stop_token stop, HANDLE port) {
+  Bytes pending;
+  std::array<uint8_t, 512> data{};
+  try {
+    while (!stop.stop_requested()) {
+      const auto count = transfer(port, data, 50);
+      pending.insert(pending.end(), data.begin(), data.begin() + count);
+      while (auto frame = take_management_frame(pending)) {
+        std::lock_guard guard(mutex_);
+        if (frame->cmd == 0x40) {
+          stream_.push(std::move(frame->payload), GetTickCount64());
+        } else if (expected_ && *expected_ == std::pair{frame->cmd, frame->seq} && !reply_) {
+          reply_.emplace(std::move(frame->payload));
+          ready_.notify_one();
+        }
+      }
+    }
+  } catch (...) {
+    std::lock_guard guard(mutex_);
+    read_error_ = std::current_exception();
+    ready_.notify_one();
+  }
+}
+
 Bytes Management::request(uint8_t cmd, std::span<const uint8_t> payload, DWORD timeout) {
   if (!connected() || payload.size() > 256) throw std::runtime_error("设备管理连接或参数无效");
   const auto seq = ++seq_;
@@ -126,43 +217,31 @@ Bytes Management::request(uint8_t cmd, std::span<const uint8_t> payload, DWORD t
   append_le(frame, uint32_t(payload.size()), 2);
   frame.insert(frame.end(), payload.begin(), payload.end());
   append_le(frame, crc16(std::span(frame).subspan(2)), 2);
-  write_bytes(port_, frame, timeout);
-  const auto deadline = GetTickCount64() + timeout;
-  constexpr std::array<uint8_t, 2> magic{'C', 'V'};
-  for (;;) {
-    while (pending_.size() >= 2) {
-      const auto start = std::search(pending_.begin(), pending_.end(), magic.begin(), magic.end());
-      if (start == pending_.end()) {
-        pending_ = pending_.back() == 'C' ? Bytes{'C'} : Bytes{};
-        break;
-      }
-      pending_.erase(pending_.begin(), start);
-      if (pending_.size() < 7) break;
-      const auto length = le(pending_, 5, 2);
-      if (pending_[2] != 1 || length > 256 || !length) {
-        pending_.erase(pending_.begin());
-        continue;
-      }
-      if (pending_.size() < length + 9) break;
-      const auto packet = std::span(pending_).first(length + 9);
-      if (crc16(packet.subspan(2, length + 5)) == le(packet, length + 7, 2) &&
-          packet[3] == (cmd | 0x80) && packet[4] == seq) {
-        const auto status = packet[7];
-        Bytes result(packet.begin() + 8, packet.end() - 2);
-        pending_.erase(pending_.begin(), pending_.begin() + packet.size());
-        if (status) throw DeviceStatus(status);
-        return result;
-      }
-      pending_.erase(pending_.begin(), pending_.begin() + packet.size());
-    }
-    const auto now = GetTickCount64();
-    if (now >= deadline) break;
-    std::array<uint8_t, 512> data{};
-    const auto count = transfer(port_, data, DWORD(deadline - now));
-    pending_.insert(pending_.end(), data.begin(), data.begin() + count);
+  {
+    std::lock_guard guard(mutex_);
+    if (read_error_) std::rethrow_exception(read_error_);
+    expected_ = {uint8_t(cmd | 0x80), seq};
   }
-  pending_.clear();
-  throw std::runtime_error("设备管理应答超时");
+  try {
+    write_bytes(port_, frame, timeout);
+  } catch (...) {
+    std::lock_guard guard(mutex_);
+    expected_.reset();
+    reply_.reset();
+    throw;
+  }
+  std::unique_lock guard(mutex_);
+  ready_.wait_for(guard, std::chrono::milliseconds(timeout), [&] { return reply_ || read_error_; });
+  expected_.reset();
+  if (!reply_) {
+    if (read_error_) std::rethrow_exception(read_error_);
+    throw std::runtime_error("设备管理应答超时");
+  }
+  auto response = std::move(*reply_);
+  reply_.reset();
+  guard.unlock();
+  if (response.front()) throw DeviceStatus(response.front());
+  return Bytes(response.begin() + 1, response.end());
 }
 
 }

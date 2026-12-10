@@ -13,6 +13,7 @@ constexpr uint64_t stale_ms = 100;
 using Touch = std::array<uint8_t, 7>;
 
 struct PrimeStream {
+  using Frame = void (*)(void *, const Touch &);
   uint8_t position{};
   Touch partial{}, zones{};
   bool online{};
@@ -20,7 +21,7 @@ struct PrimeStream {
 
   void clear();
   void expire(uint64_t now);
-  size_t feed(std::span<const uint8_t> bytes, uint64_t now);
+  size_t feed(std::span<const uint8_t> bytes, uint64_t now, Frame frame = nullptr, void *context = nullptr);
 };
 
 struct HidState {
@@ -33,16 +34,31 @@ struct HidState {
   void expire(uint64_t now);
 };
 
-std::array<uint8_t, 65> command(uint8_t opcode, std::span<const uint8_t> payload);
+using HidCommand = std::array<uint8_t, 65>;
+HidCommand command(uint8_t opcode, std::span<const uint8_t> payload);
 std::array<uint8_t, 56> game_lights(std::span<const uint8_t, 32> colors,
                                     std::array<uint8_t, 24> &previous);
+struct LightMailbox {
+  std::array<HidCommand, 2> latest{};
+  unsigned known{}, pending{}, next{};
+
+  void put(unsigned slot, const HidCommand &report);
+  bool take(HidCommand &report);
+};
+
 struct GameButtons {
   std::array<uint16_t, 2> players{};
   uint8_t operators{};
-  bool coin_held{};
 
+  void set(size_t player, uint8_t keys, uint8_t functions);
+  void clear(size_t player);
+  void poll(uint8_t keyboard_operators = 0);
   void update(std::array<uint8_t, 2> keys, std::array<uint8_t, 2> functions,
               uint8_t keyboard_operators = 0);
+private:
+  struct Input { uint16_t live{}, latched_rise{}; };
+  std::array<Input, 2> input_;
+  bool keyboard_coin_{};
 };
 
 struct Board {

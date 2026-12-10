@@ -1,11 +1,18 @@
 #pragma once
 
 #include "studio_platform.hpp"
+#include "studio_config.hpp"
 #include "studio_prime.hpp"
+#include "online_update.hpp"
 
 #include <memory>
 
 namespace arcdeck {
+
+struct FileOperation {
+  FileDialogSpec dialog;
+  std::function<Json(const Path &)> resume;
+};
 
 class StudioBackend {
   struct Image { Bytes bytes; Json info; std::string ticket; };
@@ -15,7 +22,7 @@ class StudioBackend {
   };
 
   HWND window_;
-  Path helper_;
+  Path helper_, install_;
   Event event_;
   Management channel_;
   Handle keys_identity_;
@@ -28,16 +35,27 @@ class StudioBackend {
   Update update_;
   Json online_, reviewed_com_;
   ULONGLONG com_expiry_{}, next_snapshot_{}, next_lighting_{};
+  uint32_t capabilities_{};
+  uint64_t stream_started_{}, connection_generation_{};
+  CurvaStream curva_stream_;
+  Array curva_map_;
+  bool extended_stream_{};
   bool lighting_pending_{};
+  std::optional<Board> online_reconnect_;
+  std::string studio_update_job_;
+  OnlineUpdate online_update_;
 
   Json discovery(bool ports);
   Json connect(const std::string &path);
   void disconnect(bool notify = true);
   Json action(const std::string &name, const Json &arg);
+  Json curva_touch(std::string_view name, const Json &arg);
   Json bind(const std::wstring &port, const std::wstring &target);
   Json migrate(const Json &request);
-  Json firmware(std::string_view op);
-  Json config_file(std::string_view op, const Json &args);
+  void refresh_bootsel();
+  unsigned firmware_target();
+  Json firmware(std::string_view op, const Path &selected = {});
+  FileOperation config_file(std::string_view op, const Json &args);
   Json com(std::string_view op, const Json &arg);
   std::string serial() const;
   unsigned kind() const;
@@ -45,9 +63,13 @@ class StudioBackend {
   void sync_lighting(const Json &prefs);
 
 public:
-  StudioBackend(HWND window, Path helper, Event event);
+  StudioBackend(HWND window, Path helper, Path install, Event event);
   ~StudioBackend();
-  Json dispatch(std::string_view op, const Json &args, const std::function<void(Json)> &respond);
+  static bool picks_file(std::string_view op);
+  FileOperation prepare_file(std::string_view op, const Json &args);
+  uint64_t connection_generation() const { return connection_generation_; }
+  Json dispatch(std::string_view op, const Json &args, const std::function<void(Json)> &respond,
+                std::stop_token stop);
   void tick();
 };
 

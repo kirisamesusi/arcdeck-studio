@@ -97,11 +97,27 @@ const MATRIX = {
   "psoc-link-controls": [true, false, false, false],
   "psoc-format": [true, false, false, false],
   "prime-advanced-card": [false, true, false, true],
+  // Capability-wise still PRIME-only; the whole section is additionally
+  // hidden in the frontend (see "PRIME firmware update is hidden" below).
   "prime-fw-choose": [false, true, false, true],
   "choose-firmware": [true, true, true, false],
   "adapt-com": [true, true, false, true],
   role: [true, true, true, false],
+  // ArcDeck IO game binding: PRIME (combo / keys-only / touch-only) only.
+  "deck-binding-card": [false, true, true, true],
+  "deck-binding": [false, true, true, true],
+  "bind-board": [false, true, true, true],
 };
+
+test("ArcDeck IO game binding shows on PRIME and idle, never on Curva or the web host", () => {
+  const card = byId("deck-binding-card");
+  assert.equal(shown(card, Caps.capabilities("none", { desktop: true })), true, "idle");
+  assert.equal(shown(card, capsOf("curva")), false, "curva");
+  for (const b of ["prime-combo", "prime-keys-only", "prime-touch-only"]) {
+    assert.equal(shown(card, capsOf(b)), true, b);
+    assert.equal(shown(card, Caps.capabilities(b, {})), false, b + " (web)");
+  }
+});
 
 test("every backend resolves to the documented capability set", () => {
   assert.deepEqual(Caps.BACKENDS, BACKENDS);
@@ -243,9 +259,11 @@ test("top navigation splits settings into basic and advanced and absorbs diagnos
     for (let n = byId(id); n; n = n.parent) if (n.attrs.id === pageId) return true;
     return false;
   };
-  for (const id of ["pairing-guide", "deck-binding", "adapt-com", "light-color", "save-preferences"])
+  for (const id of ["pairing-guide", "adapt-com", "light-color", "save-preferences"])
     assert.ok(inside(id, "page-settings"), `#${id} belongs in #page-settings`);
   for (const id of [
+    "deck-binding",
+    "bind-board",
     "advanced-diagnostics",
     "waveform",
     "export-csv",
@@ -258,6 +276,42 @@ test("top navigation splits settings into basic and advanced and absorbs diagnos
     "prime-fw-choose",
   ])
     assert.ok(inside(id, "page-advanced"), `#${id} belongs in #page-advanced`);
+});
+
+test("PRIME firmware update is hidden in the frontend while its handlers stay wired", () => {
+  const section = byId("prime-fw-section");
+  assert.ok("hidden" in section.attrs, "#prime-fw-section carries a static hidden");
+  // No data-cap on the section or its ancestors up to the PRIME card, so
+  // syncCapabilities (which only toggles [data-cap] nodes) never un-hides it.
+  assert.ok(!("data-cap" in section.attrs));
+  for (const id of ["prime-fw-choose", "prime-fw-flash", "prime-fw-detail", "prime-fw-verdict", "prime-fw-progress"]) {
+    let n = byId(id);
+    while (n && n !== section) n = n.parent;
+    assert.equal(n, section, `#${id} lives inside the hidden section`);
+  }
+  assert.match(renderer, /bind\("prime-fw-choose", choosePrimeFirmware\)/);
+  assert.match(renderer, /bind\("prime-fw-flash", flashPrime\)/);
+  assert.doesNotMatch(html, /PRIME 固件更新”中写入/, "no UI path points at the hidden section");
+});
+
+test("header shows ALPHA 13 on #update-badge with #update-refresh and hides duplicate #page-title", () => {
+  const ub = byId("update-badge");
+  assert.ok(ub, "#update-badge exists");
+  assert.ok(byId("update-refresh"), "#update-refresh exists");
+  assert.match(html, /id="update-badge"[\s\S]{0,400}ALPHA 13/);
+  assert.doesNotMatch(html, /ALPHA 1</);
+  const badge = byId("page-title");
+  assert.ok("hidden" in badge.attrs);
+});
+
+test("配置文件 card is always expanded (no details / 收起 toggle)", () => {
+  const card = all.find((n) => /\bconfig-file-card\b/.test(n.attrs.class || ""));
+  assert.ok(card);
+  const inCard = [...walk(card)];
+  assert.ok(!inCard.some((n) => n.tag === "details" || n.tag === "summary"));
+  assert.ok(!inCard.some((n) => /config-file-toggle/.test(n.attrs.class || "")));
+  for (const id of ["import-config", "config-format", "export-config"])
+    assert.ok(inCard.includes(byId(id)), `#${id} inside the config card`);
 });
 
 // ---- syncCapabilities on a tiny fake DOM ----

@@ -1,0 +1,83 @@
+# Template: published as .github/workflows/sync-to-server.yml in the public
+# kirisamesusi/arcdeck-update repository. Mirrors the repo to the update server.
+#
+# Order matters: payload files (studio/, firmware/) land first, manifest.json
+# last and atomically, so clients can never see a manifest that references a
+# file which is not on the server yet (no 404 / half-written manifest).
+name: sync-to-server
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-to-server
+  cancel-in-progress: false
+
+env:
+  DEPLOY_HOST: 129.203.186.63
+  DEPLOY_USER: ubuntu
+  DEPLOY_DIR: /var/www/arcdeck-update
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # Sanity check (prints fingerprint only, never the private key)
+          grep -q "BEGIN .*PRIVATE KEY" ~/.ssh/deploy_key || {
+            echo "::error::DEPLOY_SSH_KEY does not look like a private key (did you paste .key.pub instead of .key?)"
+            exit 1
+          }
+          ssh-keygen -y -f ~/.ssh/deploy_key > /dev/null
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host arcdeck-update
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Check manifest is present
+        run: test -s manifest.json
+
+      - name: 1/2 Sync payload (studio/ + firmware/, without manifest.json)
+        run: |
+          set -euo pipefail
+          # manifest.json lives in the repo root, so syncing only these two
+          # directories can never touch it; no --delete keeps older versions
+          # available to clients that are still on them.
+          rsync -rlptz --human-readable --exclude 'manifest.json' \
+            studio/ "arcdeck-update:${DEPLOY_DIR}/studio/"
+          rsync -rlptz --human-readable --exclude 'manifest.json' \
+            firmware/ "arcdeck-update:${DEPLOY_DIR}/firmware/"
+
+      - name: 2/2 Publish manifest.json atomically
+        run: |
+          set -euo pipefail
+          scp manifest.json "arcdeck-update:${DEPLOY_DIR}/.manifest.json.tmp"
+          # same filesystem -> mv is an atomic rename
+          ssh arcdeck-update "chmod 644 '${DEPLOY_DIR}/.manifest.json.tmp' && mv -f '${DEPLOY_DIR}/.manifest.json.tmp' '${DEPLOY_DIR}/manifest.json'"
+
+      - name: Verify public endpoint
+        run: |
+          set -euo pipefail
+          curl -fsS https://update.baka.moe/manifest.json | head -c 200
+          echo

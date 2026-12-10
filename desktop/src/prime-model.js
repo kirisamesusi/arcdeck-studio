@@ -44,6 +44,73 @@
       ].map((pair) => Object.freeze(pair)),
     ),
   });
+  // PRIME Touch V9 / firmware 2.55 factory set: same 34-zone threshold / gate /
+  // gain defaults, ACC avoidance table measured from the V9 control centre
+  // (docs/PRIME_TOUCH_V9_FW255_ANALYSIS.md §2.6). `FACTORY` stays the 2.47 set.
+  const FACTORY_V9 = Object.freeze({
+    thresholds: FACTORY.thresholds,
+    gates: FACTORY.gates,
+    gains: FACTORY.gains,
+    accLut: Object.freeze(
+      [
+        // A1-A8
+        [4, 8], [4, 8], [2, 7], [3, 8], [3, 7], [2, 7], [3, 7], [3, 7],
+        // B1-B8
+        [5, 8], [6, 8], [3, 6], [2, 6], [2, 6], [3, 6], [7, 8], [5, 8],
+        // C1-C2
+        [4, 7], [5, 7],
+        // D1-D8
+        [3, 7], [2, 6], [2, 6], [2, 6], [2, 6], [2, 6], [2, 6], [2, 7],
+        // E1-E8
+        [4, 7], [5, 7], [3, 5], [3, 5], [3, 5], [3, 5], [3, 7], [5, 7],
+      ].map((pair) => Object.freeze(pair)),
+    ),
+  });
+  // A..E zone groups (inclusive index ranges) used by V9 per-group settings.
+  const GROUP_RANGES = Object.freeze({
+    A: Object.freeze([0, 7]),
+    B: Object.freeze([8, 15]),
+    C: Object.freeze([16, 17]),
+    D: Object.freeze([18, 25]),
+    E: Object.freeze([26, 33]),
+  });
+  const GROUPS = Object.freeze(Object.keys(GROUP_RANGES));
+  // A/B edge recheck covers A1-B8 (16 zones).
+  const EDGE_RECHECK_ZONES = Object.freeze(Array.from({ length: 16 }, (_, i) => i));
+  // V9 group offset bounds (GROUP_GATE/GAIN/FILTER_OFFSET).
+  const GROUP_OFFSET_LIMITS = Object.freeze({
+    gate: Object.freeze([-31, 59]),
+    gain: Object.freeze([-24, 24]),
+    filter: Object.freeze([-8, 8]),
+    threshold: Object.freeze([-255, 255]),
+  });
+  const CAL_MARGIN_PERCENT_DEFAULT = 15,
+    CROSSTALK_PERCENTILE = 0.95,
+    CROSSTALK_SAFETY_PERCENT = 15,
+    CROSSTALK_MIN_HEADROOM = 2,
+    CROSSTALK_SUSTAIN_FRAMES = 5,
+    PRESS_SENSITIVITY_PERCENT = 50,
+    EDGE_MARGIN_PCT_DEFAULT = 10,
+    AUTO_TUNE_PRESET_FORMAT = "PRIME一键校准预设";
+  const perGroup = (fn) =>
+    Object.freeze(Object.fromEntries(GROUPS.map((g) => [g, fn(g)])));
+  // V9 DEFAULT_AUTO_TUNE_PRESET (2026-12-04), item-for-item.
+  const DEFAULT_AUTO_TUNE_PRESET = Object.freeze({
+    calibrationSeconds: 5,
+    marginPctByGroup: Object.freeze({ A: 55, B: 35, C: 15, D: 50, E: 40 }),
+    edgeRecheck: true,
+    edgeMarginPct: 10,
+    baselineTarget: Object.freeze({ step: 1, idleDiv: 200, touchDiv: 5000 }),
+    rcpLevel: 19,
+    uniform: false,
+    uniformThreshold: 60,
+    uniformReadback: true,
+    autoApply: true,
+    saveToFlash: true,
+    fixedGains: perGroup(() => Object.freeze({ enabled: true, gain: 10 })),
+    accRanges: perGroup(() => Object.freeze([0, 8])),
+    filterShifts: Object.freeze({ A: 3, B: 4, C: 3, D: 3, E: 4 }),
+  });
   // THRESHOLD_PRESETS: -5 is hardest (+50 %), +5 easiest (-50 %).
   const PRESET_FACTORS = Object.freeze({
     "-5": 0.5,
@@ -98,6 +165,17 @@
         md5: "3084bb07bf22fcbc62a058b6d6561aae",
         sha256:
           "a3fe9b7509e49e576c406ae3a2030b5df1da84edf6c5e7b95fa82d1d3a4f8995",
+      }),
+      // V9 firmware: internalVer is filled in after the first on-device
+      // CMD_GET_FWVER readback (empty = native check skips the strict compare).
+      Object.freeze({
+        version: "2.55",
+        internalVer: "",
+        filename: "PrimeTouch2.55.bin",
+        size: 83428,
+        md5: "bcef69603ab6313e8b3ba6265f5cb828",
+        sha256:
+          "14d7bb0bd25ca314493dbdb61ff436ca17c71da8a2818c1bd6c0a49a9394054e",
       }),
     ]),
   });
@@ -161,13 +239,7 @@
       pressMed = pct(press, 0.5),
       pressP90 = pct(press, 0.9),
       pressMax = press[press.length - 1];
-    const usableFor = (g) => (pressMed - g > 0 ? pressMed - g : pressP90 - g);
-    let gate = clamp(Math.max(2, Math.trunc(idleP95) + margin), 0, limit);
-    let usable = usableFor(gate);
-    if (usable <= 0) {
-      gate = clamp(Math.trunc(idleMax) + Math.max(1, margin), 1, limit);
-      usable = usableFor(gate);
-    }
+    let { gate, usable } = noiseGate(idle, pressMed, pressP90, limit, margin);
     if (usable <= 0) return null;
     const target =
       targetOut !== null
@@ -369,15 +441,15 @@
         throw Error("PRIME 分区序号无效或重复");
       seen.add(z.index);
       // A zone that writes nothing is refused (io/studio_prime.cpp).
-      if (z.threshold === undefined && z.gate === undefined && z.gain === undefined)
+      if (z.threshold == null && z.gate == null && z.gain == null)
         throw Error("PRIME 分区未包含阈值、死区或增益");
-      if (z.threshold !== undefined && !isInt(z.threshold, 0, LEVEL_MAX))
+      if (z.threshold != null && !isInt(z.threshold, 0, LEVEL_MAX))
         throw Error("阈值应为 0～255 的整数");
-      if (z.gate !== undefined && !isInt(z.gate, 0, limit))
+      if (z.gate != null && !isInt(z.gate, 0, limit))
         throw Error(`死区应为 0～${limit} 的整数`);
-      if (z.gain !== undefined && !isInt(z.gain, GAIN_MIN, GAIN_MAX))
+      if (z.gain != null && !isInt(z.gain, GAIN_MIN, GAIN_MAX))
         throw Error("增益应为 10～255 的整数（10 = 1.0x）");
-      if ((z.gate === undefined) !== (z.gain === undefined))
+      if ((z.gate == null) !== (z.gain == null))
         throw Error("死区与增益需同时写入");
     }
     return zones;
@@ -529,6 +601,297 @@
     }
     return fail("MD5 / SHA-256 与白名单不一致");
   }
+
+  // ---- V9 one-click auto-tune (Python 3 round / // semantics) ----
+  function zoneGroup(index) {
+    if (!isInt(index, 0, ZONES - 1)) throw Error("PRIME 分区序号无效");
+    return GROUPS.find((g) => index <= GROUP_RANGES[g][1]);
+  }
+  function groupIndices(group) {
+    const r = Object.hasOwn(GROUP_RANGES, group) ? GROUP_RANGES[group] : null;
+    if (!r) throw Error("PRIME 分组应为 A～E");
+    return Array.from({ length: r[1] - r[0] + 1 }, (_, i) => r[0] + i);
+  }
+  // Threshold = press mean with `marginPct` % headroom removed.
+  function thresholdFromMargin(pressMean, marginPct) {
+    const m = clamp(Math.trunc(Number(marginPct) || 0), 0, 99),
+      mean = Math.max(0, Math.trunc(Number(pressMean) || 0));
+    return clamp(pyRound((mean * (100 - m)) / 100), 1, LEVEL_MAX);
+  }
+  // Noise gate used by both the auto-gain and fixed-gain paths: idle p95 +
+  // margin, falling back to idle max + margin when the press median sits below.
+  function noiseGate(idle, pressMed, pressP90, limit, margin) {
+    const usableFor = (g) => (pressMed - g > 0 ? pressMed - g : pressP90 - g);
+    let gate = clamp(Math.max(2, Math.trunc(pct(idle, 0.95)) + margin), 0, limit);
+    if (usableFor(gate) <= 0)
+      gate = clamp(Math.max(1, Math.trunc(idle[idle.length - 1]) + Math.max(1, margin)), 0, limit);
+    return { gate, usable: usableFor(gate) };
+  }
+  // V9 per-zone solve. With `fixedGain` the gate is still solved from idle
+  // noise and the gain is locked to clamp(fixedGain, 10, 255); otherwise the
+  // 2.47 auto-gain `solve` runs. The threshold is derived from the mean shaped
+  // press output and `marginPct`.
+  function solveZoneV9(idleSamples, pressSamples, options = {}) {
+    if (!idleSamples?.length || !pressSamples?.length) return null;
+    const fixed =
+      typeof options.fixedGain === "number" && Number.isFinite(options.fixedGain);
+    const marginPct = options.marginPct ?? CAL_MARGIN_PERCENT_DEFAULT;
+    let base;
+    if (fixed) {
+      const idle = [...idleSamples].sort((a, b) => a - b),
+        press = [...pressSamples].sort((a, b) => a - b);
+      const limit = options.gateMax ?? GATE_MAX,
+        margin = options.idleMargin ?? UNIFORM_IDLE_MARGIN;
+      const pressMed = pct(press, 0.5),
+        pressP90 = pct(press, 0.9);
+      const { gate, usable } = noiseGate(idle, pressMed, pressP90, limit, margin);
+      const gain = clamp(Math.trunc(Number(options.fixedGain)), GAIN_MIN, GAIN_MAX);
+      const idleMax = idle[idle.length - 1],
+        pressOut = shaped(pressMed, gate, gain),
+        idleOut = shaped(idleMax, gate, gain);
+      base = {
+        gate,
+        gain,
+        info: {
+          idleMax,
+          idleP95: pct(idle, 0.95),
+          idleMed: pct(idle, 0.5),
+          pressMed,
+          pressP90,
+          pressMax: press[press.length - 1],
+          usable,
+          target: null,
+          pressOut,
+          idleOut,
+          snr: idleOut > 0 ? pressOut / idleOut : Infinity,
+        },
+      };
+    } else {
+      base = solve(idleSamples, pressSamples, options);
+      if (!base) return null;
+    }
+    const outs = Array.from(pressSamples, (v) => displayLevel(v, base.gate, base.gain)),
+      pressMean = outs.reduce((s, v) => s + v, 0) / outs.length;
+    const reachable =
+      Math.min(LEVEL_MAX, base.info.pressOut) > Math.min(LEVEL_MAX, base.info.idleOut);
+    return {
+      gate: base.gate,
+      gain: base.gain,
+      threshold: thresholdFromMargin(pressMean, marginPct),
+      fixedGain: fixed,
+      reachable,
+      info: { ...base.info, pressMean, marginPct },
+    };
+  }
+  // Sustained crosstalk: p95 of the rolling `sustainFrames` median series
+  // (a series shorter than one window uses its own p95).
+  function crosstalkSustainedLevel(
+    samples,
+    sustainFrames = CROSSTALK_SUSTAIN_FRAMES,
+    percentile = CROSSTALK_PERCENTILE,
+  ) {
+    const vals = Array.from(samples ?? [], Number).filter(Number.isFinite);
+    if (!vals.length) return 0;
+    const w = Math.max(1, Math.trunc(sustainFrames) || 1),
+      medians = [];
+    const q = clamp(Number(percentile) || 0, 0, 1);
+    if (vals.length < w) return Math.max(0, Math.trunc(pct(vals.sort((a, b) => a - b), q)));
+    for (let i = 0; i + w <= vals.length; i++)
+      medians.push(pct(vals.slice(i, i + w).sort((a, b) => a - b), 0.5));
+    return Math.max(0, Math.trunc(pct(medians.sort((a, b) => a - b), q)));
+  }
+  // Cap a crosstalk-driven increase at PRESS_SENSITIVITY_PERCENT of a known press output.
+  function constrainThresholdToCrosstalk(
+    threshold,
+    crosstalkLevel,
+    pressOutput,
+    options = {},
+  ) {
+    const safetyPct = options.safetyPct ?? CROSSTALK_SAFETY_PERCENT,
+      minHeadroom = options.minHeadroom ?? CROSSTALK_MIN_HEADROOM,
+      sensPct = options.pressSensitivityPct ?? PRESS_SENSITIVITY_PERCENT;
+    const current = clamp(Math.trunc(Number(threshold) || 0), 1, LEVEL_MAX),
+      level = Math.max(0, Math.trunc(Number(crosstalkLevel) || 0)),
+      press = Math.trunc(Number(pressOutput) || 0);
+    if (!level) return current;
+    const required = level + Math.max(minHeadroom, pyRound((level * safetyPct) / 100)),
+      safeLimit = press > 0 ? clamp(Math.floor((press * sensPct) / 100), 1, LEVEL_MAX) : LEVEL_MAX;
+    return Math.max(current, Math.min(required, safeLimit));
+  }
+  // A/B edge recheck: the edge press (weaker than centre) yields its own
+  // threshold with `edgeMarginPct` headroom; the lower (always-triggering)
+  // of the two is kept.
+  function applyEdgeRecheck(
+    currentThreshold,
+    edgePressMean,
+    edgeMarginPct = EDGE_MARGIN_PCT_DEFAULT,
+  ) {
+    const cur = clamp(Math.trunc(Number(currentThreshold) || 0), 1, LEVEL_MAX);
+    if (!Number.isFinite(Number(edgePressMean)) || Number(edgePressMean) <= 0)
+      return cur;
+    return Math.min(cur, thresholdFromMargin(edgePressMean, edgeMarginPct));
+  }
+  // V9 「恢复当前值」 uses the upper middle gain in each sorted group.
+  function medianFixedGainsFromParams(gains) {
+    const list = Array.isArray(gains) ? gains : gains?.gains;
+    if (!Array.isArray(list) || list.length !== ZONES || !Array.from(list).every(Number.isFinite))
+      throw Error("PRIME 增益应为 34 路数值");
+    return Object.fromEntries(
+      GROUPS.map((g) => {
+        const v = groupIndices(g)
+            .map((i) => list[i])
+            .sort((a, b) => a - b);
+        return [g, clamp(pyRound(v[Math.floor(v.length / 2)]), GAIN_MIN, GAIN_MAX)];
+      }),
+    );
+  }
+  // Batch group offset; returns a new params object, only the group's zones
+  // change. Deltas outside the V9 bounds are refused; results are clamped.
+  function applyGroupOffset(params, group, offsets = {}, fwVersion) {
+    const idx = groupIndices(group),
+      limit = fwVersion === undefined ? GATE_MAX : gateMax(fwVersion);
+    const delta = (key, name) => {
+      const v = offsets[key] ?? 0,
+        [lo, hi] = GROUP_OFFSET_LIMITS[name];
+      if (!isInt(v, lo, hi)) throw Error(`${name} 偏移应为 ${lo}～${hi} 的整数`);
+      return v;
+    };
+    const dThr = delta("thresholdDelta", "threshold"),
+      dGate = delta("gateDelta", "gate"),
+      dGain = delta("gainDelta", "gain"),
+      dFilter = delta("filterDelta", "filter");
+    const out = { ...params };
+    const shift = (key, d, lo, hi, fix = (v) => v) => {
+      if (!d || !Array.isArray(params?.[key])) return;
+      if (params[key].length !== ZONES) throw Error(`PRIME ${key} 应为 34 路`);
+      out[key] = [...params[key]];
+      for (const i of idx) out[key][i] = fix(clamp(out[key][i] + d, lo, hi));
+    };
+    shift("thresholds", dThr, 1, LEVEL_MAX);
+    shift("gates", dGate, 0, limit);
+    shift("gains", dGain, GAIN_MIN, GAIN_MAX);
+    // Filter level 1 does not exist (FILTER_LEVELS): snap in the move direction.
+    const filterKey = Array.isArray(params?.zoneFilter) ? "zoneFilter" : "zoneFilters";
+    shift(filterKey, dFilter, 0, 8, (v) => (v === 1 ? (dFilter > 0 ? 2 : 0) : v));
+    return out;
+  }
+  // Import a V9 `PRIME一键校准预设` (snake_case, optionally wrapped) or an
+  // ArcDeck camelCase preset. Older presets without fixed gains use auto gain.
+  function validateAutoTunePreset(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+      throw Error("PRIME 一键校准预设格式无效");
+    if (raw.format !== undefined && raw.format !== AUTO_TUNE_PRESET_FORMAT)
+      throw Error("不是 PRIME 一键校准预设文件");
+    if (raw.version !== undefined && raw.version !== 1)
+      throw Error("不支持的 PRIME 一键校准预设版本");
+    const src = raw.preset === undefined ? raw : raw.preset;
+    if (!src || typeof src !== "object" || Array.isArray(src))
+      throw Error("PRIME 一键校准预设格式无效");
+    const D = DEFAULT_AUTO_TUNE_PRESET;
+    // V9's legacy import falls back to GAIN_DEFAULT (20) with fixed gain off.
+    const usesV9Fields = Object.keys(D).some((key) => {
+      const snake = key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
+      return snake !== key && Object.hasOwn(src, snake);
+    });
+    const pick = (o, camel, snake) => (o?.[camel] !== undefined ? o[camel] : o?.[snake]);
+    const bool = (v, d, name) => {
+      if (v === undefined) return d;
+      if (typeof v !== "boolean") throw Error(`预设字段 ${name} 应为布尔值`);
+      return v;
+    };
+    const int = (v, d, lo, hi, name) => {
+      if (v === undefined) return d;
+      if (!isInt(v, lo, hi)) throw Error(`预设字段 ${name} 应为 ${lo}～${hi} 的整数`);
+      return v;
+    };
+    const groups = (o, name, fn) => {
+      if (o !== undefined && (o === null || typeof o !== "object" || Array.isArray(o)))
+        throw Error(`预设字段 ${name} 无效`);
+      return Object.fromEntries(GROUPS.map((g) => [g, fn(o?.[g], D[name][g], `${name}.${g}`)]));
+    };
+    const seconds = pick(src, "calibrationSeconds", "calibration_seconds");
+    if (seconds !== undefined && !(Number.isFinite(seconds) && seconds > 0 && seconds <= 60))
+      throw Error("预设字段 calibrationSeconds 应为 0～60 秒");
+    const bt = pick(src, "baselineTarget", "baseline_target");
+    if (bt !== undefined && (bt === null || typeof bt !== "object" || Array.isArray(bt)))
+      throw Error("预设字段 baselineTarget 无效");
+    let rcp = pick(src, "rcpLevel", "rcp_level");
+    if (rcp !== undefined) {
+      if (isInt(rcp, 0, RECIPE_LEVELS.length - 1)) rcp = RECIPE_LEVELS[rcp][0];
+      else if (!RECIPE_LEVELS.some(([v]) => v === rcp))
+        throw Error("预设字段 rcpLevel 无效");
+    }
+    const filterLevels = FILTER_LEVELS.map(([v]) => v);
+    return {
+      calibrationSeconds: seconds ?? D.calibrationSeconds,
+      marginPctByGroup: groups(
+        pick(src, "marginPctByGroup", "margin_pct_by_group"),
+        "marginPctByGroup",
+        (v, d, n) => int(v, d, 0, 99, n),
+      ),
+      edgeRecheck: bool(pick(src, "edgeRecheck", "edge_recheck"), D.edgeRecheck, "edgeRecheck"),
+      edgeMarginPct: int(
+        pick(src, "edgeMarginPct", "edge_margin_pct"),
+        D.edgeMarginPct,
+        0,
+        99,
+        "edgeMarginPct",
+      ),
+      baselineTarget: {
+        step: int(bt?.step, D.baselineTarget.step, 1, 255, "baselineTarget.step"),
+        idleDiv: int(
+          pick(bt, "idleDiv", "idle_div") ?? bt?.idle,
+          D.baselineTarget.idleDiv,
+          1,
+          BASE_TUNE_DIV_MAX,
+          "baselineTarget.idleDiv",
+        ),
+        touchDiv: int(
+          pick(bt, "touchDiv", "touch_div") ?? bt?.touch,
+          D.baselineTarget.touchDiv,
+          1,
+          BASE_TUNE_DIV_MAX,
+          "baselineTarget.touchDiv",
+        ),
+      },
+      rcpLevel: rcp ?? D.rcpLevel,
+      uniform: bool(src.uniform, D.uniform, "uniform"),
+      uniformThreshold: int(
+        pick(src, "uniformThreshold", "uniform_threshold"),
+        D.uniformThreshold,
+        1,
+        LEVEL_MAX,
+        "uniformThreshold",
+      ),
+      uniformReadback: bool(
+        pick(src, "uniformReadback", "uniform_readback"),
+        D.uniformReadback,
+        "uniformReadback",
+      ),
+      autoApply: bool(pick(src, "autoApply", "auto_apply"), D.autoApply, "autoApply"),
+      saveToFlash: bool(pick(src, "saveToFlash", "save_to_flash"), D.saveToFlash, "saveToFlash"),
+      fixedGains: groups(pick(src, "fixedGains", "fixed_gains"), "fixedGains", (v, d, n) => {
+        const defaultGain = usesV9Fields && src.fixedGains === undefined ? 20 : d.gain;
+        if (v === undefined) return { enabled: false, gain: defaultGain };
+        if (!v || typeof v !== "object" || Array.isArray(v)) throw Error(`预设字段 ${n} 无效`);
+        return {
+          enabled: bool(v.enabled, false, `${n}.enabled`),
+          gain: int(v.gain, defaultGain, GAIN_MIN, GAIN_MAX, `${n}.gain`),
+        };
+      }),
+      accRanges: groups(pick(src, "accRanges", "acc_ranges"), "accRanges", (v, d, n) => {
+        if (v === undefined) return [...d];
+        if (!Array.isArray(v) || v.length !== 2 || !isInt(v[0], 0, 8) || !isInt(v[1], 0, 8) || v[0] > v[1])
+          throw Error(`预设字段 ${n} 应为 0～8 的 [lo, hi]`);
+        return [v[0], v[1]];
+      }),
+      filterShifts: groups(pick(src, "filterShifts", "filter_shifts"), "filterShifts", (v, d, n) => {
+        if (v === undefined) return d;
+        if (!filterLevels.includes(v)) throw Error(`预设字段 ${n} 滤波档位无效`);
+        return v;
+      }),
+    };
+  }
   const api = {
     ZONES,
     GAIN_SCALE,
@@ -574,6 +937,31 @@
     parseADelayAll,
     validateManifest,
     verifyFirmware,
+    FACTORY_V9,
+    FACTORY_255: FACTORY_V9,
+    GROUP_RANGES,
+    GROUPS,
+    EDGE_RECHECK_ZONES,
+    GROUP_OFFSET_LIMITS,
+    CAL_MARGIN_PERCENT_DEFAULT,
+    CROSSTALK_PERCENTILE,
+    CROSSTALK_SAFETY_PERCENT,
+    CROSSTALK_MIN_HEADROOM,
+    CROSSTALK_SUSTAIN_FRAMES,
+    PRESS_SENSITIVITY_PERCENT,
+    EDGE_MARGIN_PCT_DEFAULT,
+    AUTO_TUNE_PRESET_FORMAT,
+    DEFAULT_AUTO_TUNE_PRESET,
+    zoneGroup,
+    groupIndices,
+    thresholdFromMargin,
+    solveZoneV9,
+    crosstalkSustainedLevel,
+    constrainThresholdToCrosstalk,
+    applyEdgeRecheck,
+    medianFixedGainsFromParams,
+    applyGroupOffset,
+    validateAutoTunePreset,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.ArcDeckPrime = api;

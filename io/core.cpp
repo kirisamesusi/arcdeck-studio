@@ -1,6 +1,7 @@
 #include "core.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace arcdeck {
 
@@ -10,7 +11,7 @@ void PrimeStream::expire(uint64_t now) {
   if ((online || position) && now - last_frame >= stale_ms) clear();
 }
 
-size_t PrimeStream::feed(std::span<const uint8_t> bytes, uint64_t now) {
+size_t PrimeStream::feed(std::span<const uint8_t> bytes, uint64_t now, Frame frame, void *context) {
   expire(now);
   size_t frames = 0;
   for (uint8_t byte : bytes) {
@@ -24,6 +25,7 @@ size_t PrimeStream::feed(std::span<const uint8_t> bytes, uint64_t now) {
       online = true;
       position = 0;
       ++frames;
+      if (frame) frame(context, zones);
     } else if (position >= 1 && position <= 7 &&
                !(byte & (position == 7 ? 0x60 : 0xe0))) {
       partial[position++ - 1] = byte & 0x1f;
@@ -51,8 +53,8 @@ void HidState::expire(uint64_t now) {
   if (online && now - last_frame >= stale_ms) *this = {};
 }
 
-std::array<uint8_t, 65> command(uint8_t opcode, std::span<const uint8_t> payload) {
-  std::array<uint8_t, 65> report{};
+HidCommand command(uint8_t opcode, std::span<const uint8_t> payload) {
+  HidCommand report{};
   if (payload.size() > 60) return report;
   report[1] = 0xff;
   report[2] = opcode;
@@ -80,14 +82,57 @@ std::array<uint8_t, 56> game_lights(std::span<const uint8_t, 32> colors,
   return payload;
 }
 
+void LightMailbox::put(unsigned slot, const HidCommand &report) {
+  const auto bit = 1u << slot;
+  if ((known & bit) && latest[slot] == report) return;
+  latest[slot] = report;
+  known |= bit;
+  pending |= bit;
+}
+
+bool LightMailbox::take(HidCommand &report) {
+  if (!pending) return false;
+  const auto slot = pending & (1u << next) ? next : 1 - next;
+  report = latest[slot];
+  pending &= ~(1u << slot);
+  next = 1 - slot;
+  return true;
+}
+
+namespace {
+constexpr uint16_t coin_bit = 4u << 8;
+}
+
+void GameButtons::set(size_t player, uint8_t keys, uint8_t functions) {
+  auto &input = input_[player];
+  const auto live = uint16_t(keys | (uint16_t(functions) << 8));
+  auto rise = uint16_t(live & ~input.live);
+  if (keyboard_coin_ || (input_[1 - player].live & coin_bit)) rise &= ~coin_bit;
+  input.live = live;
+  input.latched_rise |= rise;
+}
+
+void GameButtons::clear(size_t player) { input_[player] = {}; }
+
+void GameButtons::poll(uint8_t keyboard_operators) {
+  const auto live = input_[0].live | input_[1].live;
+  const auto rises = input_[0].latched_rise | input_[1].latched_rise;
+  const bool keyboard_coin = keyboard_operators & 4;
+  const bool coin_rise = (rises & coin_bit) || (keyboard_coin && !keyboard_coin_ && !(live & coin_bit));
+  keyboard_coin_ = keyboard_coin;
+  const auto first = input_[0].live | std::exchange(input_[0].latched_rise, 0);
+  const auto second = input_[1].live | std::exchange(input_[1].latched_rise, 0);
+  const auto combined = (first | second) >> 8;
+  operators = ((combined | keyboard_operators) & 3) | (coin_rise ? 4 : 0);
+  players = {static_cast<uint16_t>((first & 0xff) | ((combined & 0x10) << 4)),
+             static_cast<uint16_t>((second & 0xff) | ((combined & 0x20) << 3))};
+}
+
 void GameButtons::update(std::array<uint8_t, 2> keys, std::array<uint8_t, 2> functions,
                          uint8_t keyboard_operators) {
-  const auto combined = functions[0] | functions[1];
-  const bool coin = (combined | keyboard_operators) & 4;
-  operators = ((combined | keyboard_operators) & 3) | (coin && !coin_held ? 4 : 0);
-  coin_held = coin;
-  players = {static_cast<uint16_t>(keys[0] | ((combined & 0x10) << 4)),
-             static_cast<uint16_t>(keys[1] | ((combined & 0x20) << 3))};
+  set(0, keys[0], functions[0]);
+  set(1, keys[1], functions[1]);
+  poll(keyboard_operators);
 }
 
 bool valid_serial(const std::wstring &text) {

@@ -107,6 +107,8 @@ Path app_data() {
   return Path(root) / L"ArcDeck";
 }
 
+uint32_t update_crc32(std::span<const uint8_t> data) { return crc32(data); }
+
 Bytes read_file(const Path &path, size_t limit) {
   std::ifstream input(path, std::ios::binary | std::ios::ate);
   const auto end = input.tellg();
@@ -320,9 +322,13 @@ bool check_prime_internal_version(const Json &entry, const std::string &running)
 
 Json prime_manifest() {
   return Object{{"schema", 1}, {"device", "prime-touch-stm32"},
-    {"releases", Array{Object{{"version", "2.47"}, {"internalVer", "4.28"}, {"filename", "PrimeTouch2.47正式版.bin"},
-      {"size", 83428}, {"md5", "3084bb07bf22fcbc62a058b6d6561aae"},
-      {"sha256", "a3fe9b7509e49e576c406ae3a2030b5df1da84edf6c5e7b95fa82d1d3a4f8995"}}}}};
+    {"releases", Array{
+      Object{{"version", "2.47"}, {"internalVer", "4.28"}, {"filename", "PrimeTouch2.47正式版.bin"},
+        {"size", 83428}, {"md5", "3084bb07bf22fcbc62a058b6d6561aae"},
+        {"sha256", "a3fe9b7509e49e576c406ae3a2030b5df1da84edf6c5e7b95fa82d1d3a4f8995"}},
+      Object{{"version", "2.55"}, {"internalVer", ""}, {"filename", "PrimeTouch2.55.bin"},
+        {"size", 83428}, {"md5", "bcef69603ab6313e8b3ba6265f5cb828"},
+        {"sha256", "14d7bb0bd25ca314493dbdb61ff436ca17c71da8a2818c1bd6c0a49a9394054e"}}}}};
 }
 
 Json fetch_prime_manifest() {

@@ -2,10 +2,22 @@
 
 #include "firmware_image.hpp"
 
+struct IFileDialog;
+
 namespace arcdeck {
 
-Path file_dialog(HWND owner, const wchar_t *title, const wchar_t *pattern,
-                 const wchar_t *default_name = nullptr, bool folder = false);
+struct FileDialogSpec {
+  const wchar_t *title, *pattern;
+  const wchar_t *default_name{};
+  bool folder{};
+};
+
+class FilePicker {
+  IFileDialog *active_{};
+public:
+  Path show(HWND owner, const FileDialogSpec &spec);
+  void cancel();
+};
 Json port_helper(const Path &helper, const std::vector<std::wstring> &args, const Json &input = {});
 Json apply_port_plan(const Path &helper, const Json &request);
 

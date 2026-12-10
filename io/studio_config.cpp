@@ -1,6 +1,7 @@
 #include "studio_config.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <set>
 #include <sstream>
@@ -168,7 +169,97 @@ Json decode_snapshot(std::span<const uint8_t> bytes) {
     {"overflow", le(bytes, 12, 4)}, {"age", age}, {"buttons", le(bytes, 20, 2)},
     {"calibrated", bool(flags & 1)}, {"maintenance", bool(flags & 2)}, {"dirty", bool(flags & 4)},
     {"game", bool(flags & 8)}, {"raw", values(bytes, 23, 34, 2)}, {"baseline", values(bytes, 91, 34, 2)},
-    {"active", std::move(active)}, {"psocOnline", frames > 0 && age <= 100}};
+    {"active", std::move(active)}, {"psocOnline", frames > 0 && age <= 100}, {"curvaStream", nullptr}};
+}
+
+namespace {
+constexpr size_t curva_zones = 34;
+constexpr size_t curva_base_size = 4 * curva_zones;
+}
+
+uint32_t management_capabilities(const Json &info) {
+  const auto &mask = info.get("capMask");
+  return mask.null() ? 0 : mask.integer();
+}
+
+void CurvaStream::reset() {
+  ++generation_;
+  last_seq_.reset();
+}
+
+Json CurvaStream::ingest(const ManagementStream &batch, const Array &map) {
+  constexpr size_t prefix = 164, header = 7, zone_bytes = 2 * curva_zones;
+  if (map.size() != curva_zones) throw std::runtime_error("Curva 触摸映射长度无效");
+  Array frames;
+  bool gap = batch.gap;
+  for (const auto &bytes : batch.frames) {
+    if (bytes.size() != prefix + header + 2 * zone_bytes) {
+      gap = true;
+      continue;
+    }
+    const auto seq = le(bytes, prefix, 4);
+    if (last_seq_) {
+      if (seq == *last_seq_) continue;
+      if (seq < *last_seq_) {
+        // Restart and uint32_t wrap both need a new generation for IPC clients.
+        reset();
+        frames.clear();
+      }
+      if (!last_seq_ || seq != *last_seq_ + 1) gap = true;
+    } else if (seq > 1) gap = true;
+    last_seq_ = seq;
+    Array peak, range;
+    peak.reserve(curva_zones);
+    range.reserve(curva_zones);
+    for (const auto &source : map) {
+      const size_t offset = prefix + header + 2 * source.integer(0, curva_zones - 1);
+      peak.emplace_back(le(bytes, offset, 2));
+      range.emplace_back(le(bytes, offset + zone_bytes, 2));
+    }
+    frames.emplace_back(Object{{"seq", seq}, {"samples", le(bytes, prefix + 4, 2)},
+      {"valid", bool(bytes[prefix + 6] & 1)}, {"peak", std::move(peak)}, {"range16", std::move(range)}});
+  }
+  return Object{{"generation", generation_}, {"gap", gap}, {"frames", std::move(frames)}};
+}
+
+Array decode_curva_samples(std::span<const uint8_t> bytes, const Array &map) {
+  if (bytes.size() != curva_base_size || map.size() != curva_zones)
+    throw std::runtime_error("Curva 触摸数据长度无效");
+  Array result;
+  result.reserve(curva_zones);
+  for (const auto &source : map) {
+    const auto q8 = std::bit_cast<int32_t>(le(bytes, 4 * source.integer(0, curva_zones - 1), 4));
+    result.emplace_back(q8 / 256.0);
+  }
+  return result;
+}
+
+CurvaTouchTelemetry decode_curva_telemetry(std::span<const uint8_t> bytes, const Array &map) {
+  constexpr size_t header = 20;
+  constexpr size_t legacy_size = header + 13 * curva_zones + 8;
+  const bool extended = bytes.size() == legacy_size + curva_zones / 2;
+  if ((!extended && bytes.size() != legacy_size) ||
+      bytes[0] > 2 || bytes[1] > 1 || bytes[2] > 1 || le(bytes, 8, 4) > 3)
+    throw std::runtime_error("Curva 触摸遥测格式无效");
+  const uint64_t faults = le(bytes, 4, 4) | (uint64_t(le(bytes, 8, 4)) << 32);
+  Array zones, codes;
+  for (size_t i = 0; i < curva_zones; ++i) {
+    if (faults & (uint64_t{1} << i)) zones.emplace_back(i);
+    if (extended) {
+      // The firmware packs these in logical zone order, like the fault mask.
+      const unsigned code = (bytes[legacy_size + i / 2] >> (4 * (i % 2))) & 15;
+      if (code > 4) throw std::runtime_error("Curva 触摸故障码超出范围");
+      codes.emplace_back(code);
+    }
+  }
+  return {Object{{"mode", unsigned(bytes[0])}, {"haveBase", bool(bytes[1])},
+    {"calibrating", bool(bytes[2])}, {"faultZones", std::move(zones)},
+    {"faultCodes", extended ? Json(std::move(codes)) : Json{}},
+    {"gap8ms", le(bytes, 12, 4)}, {"gap100ms", le(bytes, 16, 4)},
+    {"base", decode_curva_samples(bytes.subspan(header, curva_base_size), map)},
+    {"d", decode_curva_samples(bytes.subspan(header + curva_base_size, curva_base_size), map)},
+    {"refBase", decode_curva_samples(bytes.subspan(header + 2 * curva_base_size, curva_base_size), map)}},
+    bool(bytes[3] & 8)};
 }
 
 Json preferences(const Json &value) {
