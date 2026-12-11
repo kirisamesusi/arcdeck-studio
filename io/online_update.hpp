@@ -2,6 +2,7 @@
 
 #include "update_zip.hpp"
 
+#include <condition_variable>
 #include <deque>
 #include <exception>
 #include <vector>
@@ -15,6 +16,9 @@ inline constexpr wchar_t updater_mutex[] = L"Local\\ArcDeckStudioUpdater";
 inline constexpr UINT studio_update_exit_message = WM_APP + 3;
 
 inline Path studio_update_log(const Path &install) { return update_sibling(install, L".update.json"); }
+inline Path studio_retired_backup(const Path &install, std::string_view id) {
+  return update_sibling(install, L".previous." + wide(id));
+}
 inline Path studio_health_receipt(std::string_view attempt) {
   return app_data() / L"update-health" / (wide(attempt) + L".json");
 }
@@ -22,6 +26,10 @@ inline Path studio_health_receipt(std::string_view attempt) {
 inline bool valid_update_token(std::string_view value) {
   return value.size() == 32 && value.find_first_not_of("0123456789abcdef") == value.npos;
 }
+
+bool studio_backup_healthy(const Path &directory, std::string_view version = {});
+void remove_studio_backup(const Path &directory);
+void prune_retired_studio_backups(const Path &install);
 
 // ---- Studio directory transaction (shared by Studio staging and ArcDeckUpdater) ----
 //
@@ -39,21 +47,25 @@ enum class StagingCleanup { none, remove, abandon, blocked };
 // `retire_old`: the logged swap still has to move a previously committed `.old` aside.
 // The caller is the Studio running from the install directory under update_job_mutex,
 // so the updater is not running.
-inline StagingCleanup studio_staging_cleanup(std::string_view phase, bool retire_old, bool staged, bool old) {
+inline StagingCleanup studio_staging_cleanup(std::string_view phase, bool retire_old, bool staged, bool old,
+                                            bool retired) {
   if (studio_phase_settled(phase)) return staged ? StagingCleanup::remove : StagingCleanup::none;
-  // Swap logged, but this transaction has not renamed the install directory yet.
-  if (phase == "swap" && (!old || (staged && retire_old))) return StagingCleanup::abandon;
+  // The running install is untouched, and no retired backup needs moving back.
+  if (phase == "swap" && !retired && (!old || retire_old)) return StagingCleanup::abandon;
   return StagingCleanup::blocked;
 }
 
-enum class StudioSwapStep { retire_old, stash_install, promote_staged, restore_old, swapped, invalid };
+enum class StudioSwapStep { retire_old, stash_install, promote_staged, restore_old, abandoned, swapped, invalid };
 
 inline StudioSwapStep studio_swap_step(bool retire_old, bool install, bool staged, bool old) {
   // install→.old needs .old absent, so all three present means the previous .old is still there.
   if (install && staged && old) return retire_old ? StudioSwapStep::retire_old : StudioSwapStep::invalid;
   if (install && staged) return StudioSwapStep::stash_install;     // staged, nothing swapped yet
   if (!install && staged && old) return StudioSwapStep::promote_staged;  // `.old` done, `.new` not
-  if (install && !staged && old) return StudioSwapStep::swapped;   // both renames done, log not advanced
+  if (install && !staged) {
+    // With retireOld still outstanding, this .old predates the current swap.
+    return old && !retire_old ? StudioSwapStep::swapped : StudioSwapStep::abandoned;
+  }
   if (!install && !staged && old) return StudioSwapStep::restore_old;   // staged copy lost
   return StudioSwapStep::invalid;
 }
@@ -66,7 +78,9 @@ struct StudioSwapPaths { Path install, staged, old, retired; };
 template<class Exists, class Rename>
 StudioSwapStep drive_studio_swap(const StudioSwapPaths &paths, bool retire_old, Exists exists, Rename rename) {
   for (unsigned guard = 0; guard < 4; ++guard) {
-    const auto step = studio_swap_step(retire_old, exists(paths.install), exists(paths.staged), exists(paths.old));
+    const bool retired = retire_old && !paths.retired.empty() && exists(paths.retired);
+    const auto step = studio_swap_step(retire_old && !retired, exists(paths.install), exists(paths.staged),
+                                       exists(paths.old));
     switch (step) {
       case StudioSwapStep::retire_old:
         if (paths.retired.empty() || exists(paths.retired)) return StudioSwapStep::invalid;
@@ -78,6 +92,7 @@ StudioSwapStep drive_studio_swap(const StudioSwapPaths &paths, bool retire_old, 
         catch (...) { rename(paths.old, paths.install); throw; }
         break;
       case StudioSwapStep::restore_old: rename(paths.old, paths.install); return step;
+      case StudioSwapStep::abandoned: return step;
       case StudioSwapStep::swapped:
       case StudioSwapStep::invalid: return step;
     }
@@ -97,9 +112,10 @@ struct ConfigSnapshot {
 std::string config_backup_record(std::string_view serial, std::string_view product, unsigned kind,
                                  uint32_t schema, std::string_view version, std::span<const uint8_t> config,
                                  const std::optional<Bytes> &delay);
-// nullopt unless the record is intact (CRC, layout) and matches the full identity key.
+// Legacy records may omit kind and schema. Identity fields present in the record must match.
 std::optional<ConfigSnapshot> read_config_backup(std::string_view text, std::string_view serial, unsigned kind,
                                                  uint32_t schema, std::string_view version);
+void prune_config_backups(const Path &directory, std::string_view serial);
 
 enum class ConfigRestoreSource { target_backup, current, skip };
 struct ConfigRestorePlan {
@@ -155,15 +171,17 @@ private:
   std::deque<std::string> jobs_order_;
   std::deque<std::pair<const char *, Json>> events_;
   std::string active_;
-  bool checking_{};
-  std::vector<CheckDone> waiters_;
+  bool checking_{}, check_force_{};
+  std::vector<CheckDone> waiters_, forced_waiters_;
+  std::condition_variable_any check_ready_;
   // Joined before the state they publish to is destroyed.
   std::jthread worker_, checker_;
 
   Json check(bool force, std::stop_token stop);
+  void run_checks(std::stop_token stop);
 
 public:
-  // Runs the manifest query off the device thread; concurrent callers share one query.
+  // Forced callers share a forced query, queued behind any ordinary query in progress.
   void check_async(bool force, CheckDone done);
   bool checking() const;
   UpdateOffer offer(std::string_view id) const;

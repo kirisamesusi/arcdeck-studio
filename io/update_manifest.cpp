@@ -173,7 +173,8 @@ uint64_t parse_expiry(std::string_view text) {
 void validate_release(const Json &release, bool studio) {
   Version(release.get("version").string());
   const auto &path = release.get("path").string();
-  if (!valid_update_path(path) || !path.ends_with(studio ? ".zip" : ".uf2"))
+  if (!valid_update_path(path) ||
+      (studio ? !path.ends_with(".zip") && !path.ends_with(".exe") : !path.ends_with(".uf2")))
     throw std::runtime_error("清单制品路径无效");
   release.get("bytes").integer(1, studio ? studio_zip_limit : firmware_limit);
   update_unhex(release.get("sha256").string(), 32);

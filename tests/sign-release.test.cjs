@@ -2,7 +2,10 @@
 // Release signing: canonical JSON + Ed25519 manifest sign/verify round trip.
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
@@ -71,4 +74,55 @@ test("tampered payload, seq or wrong key fails verification", async () => {
   assert.equal(verifyManifest(m, other), false);
   assert.equal(verifyManifest({ payload: m.payload }, publicKey), false);
   assert.equal(verifyManifest(null, publicKey), false);
+});
+
+test("signer publishes the selected Studio EXE or ZIP with signed hashes", async (t) => {
+  const { verifyManifest } = await load();
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "arcdeck-sign-release-"));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+
+  const version = "0.1.0-alpha.14";
+  const installerName = `ArcDeckStudio-Setup-${version}.exe`;
+  const zipName = `ArcDeckStudio-win64-${version}.zip`;
+  const defaultInstaller = Buffer.from("MZ default Studio installer");
+  const explicitInstaller = Buffer.from("MZ explicit Studio installer");
+  const explicitZip = Buffer.from("PK explicit Studio ZIP");
+  const signer = path.join(fixture, "scripts", "sign-release.mjs");
+  const pathToKey = path.join(fixture, "signing-key.pem");
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+
+  for (const dir of ["scripts", "desktop", "release/firmware"]) {
+    fs.mkdirSync(path.join(fixture, dir), { recursive: true });
+  }
+  fs.copyFileSync(path.join(__dirname, "..", "scripts", "sign-release.mjs"), signer);
+  fs.writeFileSync(pathToKey, privateKey.export({ type: "pkcs8", format: "pem" }));
+  fs.writeFileSync(path.join(fixture, "desktop", "package.json"), JSON.stringify({ version }));
+  fs.writeFileSync(path.join(fixture, "release", installerName), defaultInstaller);
+  fs.writeFileSync(path.join(fixture, "custom setup.exe"), explicitInstaller);
+  fs.writeFileSync(path.join(fixture, "custom portable.zip"), explicitZip);
+  for (const target of ["curva-zero", "prime-keys"]) {
+    fs.writeFileSync(path.join(fixture, "release", "firmware", `arcdeck-${target}-v1-0.2.0.uf2`), target);
+  }
+
+  const cases = [
+    { name: "default-installer", args: [], file: installerName, content: defaultInstaller },
+    { name: "explicit-installer", args: ["--studio-installer", "custom setup.exe"], file: installerName, content: explicitInstaller },
+    { name: "explicit-zip", args: ["--studio-zip", "custom portable.zip"], file: zipName, content: explicitZip },
+    { name: "both-flags", args: ["--studio-zip", "custom portable.zip", "--studio-installer", "custom setup.exe"], file: installerName, content: explicitInstaller },
+  ];
+  for (const { name, args, file, content } of cases) {
+    await t.test(name, () => {
+      const out = path.join(fixture, name);
+      execFileSync(process.execPath, [signer, "--out", out, "--seq", "7", "--key", pathToKey, ...args], { cwd: fixture });
+      const manifest = JSON.parse(fs.readFileSync(path.join(out, "manifest.json"), "utf8"));
+      assert.ok(verifyManifest(manifest, publicKey));
+      assert.equal(manifest.payload.studio.latest, version);
+      const [release] = manifest.payload.studio.releases;
+      assert.equal(release.path, `studio/${version}/${file}`);
+      assert.deepEqual(fs.readFileSync(path.join(out, release.path)), content);
+      assert.equal(release.bytes, content.length);
+      assert.equal(release.sha256, crypto.createHash("sha256").update(content).digest("hex"));
+      assert.equal(release.md5, crypto.createHash("md5").update(content).digest("hex"));
+    });
+  }
 });

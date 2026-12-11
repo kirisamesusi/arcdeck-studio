@@ -35,6 +35,7 @@ struct UpdateCheck {
 
 using DownloadProgress = std::function<void(size_t, size_t)>;
 UpdateCheck check_online_update(bool force, std::stop_token stop);
+Path update_artifact_cache(const UpdateOffer &offer);
 Bytes download_update(const UpdateOffer &offer, std::stop_token stop, const DownloadProgress &progress);
 void require_current_offer(const UpdateOffer &offer);
 bool bad_studio_version(std::string_view version);

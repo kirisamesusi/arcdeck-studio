@@ -7,7 +7,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$native = if ($NativeOutput) { $NativeOutput } else { Join-Path $root 'desktop\native\bin' }
+$native = if ($NativeOutput) { $NativeOutput } elseif ($env:ARCDECK_NATIVE_OUTPUT) {
+    $env:ARCDECK_NATIVE_OUTPUT
+} else { Join-Path $root 'desktop\native\bin' }
 $sdk = Join-Path $root 'third_party\webview2\build\native'
 $localZig = Join-Path $root '..\Codex\2026-10-26\new-chat\work\zig\zig-x86_64-windows-0.15.2\zig.exe'
 if ($Zig -eq 'zig' -and !(Get-Command zig -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $localZig)) {
@@ -19,7 +21,7 @@ $common = @('core.cpp', 'windows.cpp', 'device_io.cpp', 'json.cpp' | ForEach-Obj
 $services = @('firmware_image.cpp', 'prime.cpp' | ForEach-Object { Join-Path $PSScriptRoot $_ })
 $libraries = @('-lsetupapi', '-lcfgmgr32', '-lhid', '-ladvapi32')
 $serviceLibraries = $libraries + @('-lbcrypt', '-lwinhttp', '-luser32')
-$updateSources = @('update_ed25519.cpp', 'update_manifest.cpp', 'update_network.cpp', 'update_zip.cpp' |
+$updateSources = @('update_ed25519.cpp', 'update_manifest.cpp', 'update_network.cpp', 'update_zip.cpp', 'studio_update_backup.cpp' |
     ForEach-Object { Join-Path $PSScriptRoot $_ })
 $inflate = Join-Path (Resolve-Path -LiteralPath $Output) 'miniz_tinfl.obj'
 & $Zig cc -std=c11 -target x86_64-windows-gnu -O2 -c (Join-Path $PSScriptRoot 'miniz\miniz_tinfl.c') -o $inflate

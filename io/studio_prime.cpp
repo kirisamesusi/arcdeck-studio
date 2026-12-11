@@ -255,9 +255,14 @@ Json PrimeControls::set_zones(const Json &edit) {
   if (zones.empty()) throw std::runtime_error("请选择要更新的 PRIME 分区");
   const bool save = edit.get("save").boolean();
   for (const auto &[index, zone] : zones) {
-    persisted_ = Persisted::dirty;
-    if (!zone.get("threshold").null()) run(0x43, {index, byte(zone.get("threshold"))});
-    if (!zone.get("gate").null()) run(0x48, {index, byte(zone.get("gate")), byte(zone.get("gain"))});
+    if (!zone.get("threshold").null()) {
+      run(0x43, {index, byte(zone.get("threshold"))});
+      persisted_ = Persisted::dirty;
+    }
+    if (!zone.get("gate").null()) {
+      run(0x48, {index, byte(zone.get("gate")), byte(zone.get("gain"))});
+      persisted_ = Persisted::dirty;
+    }
   }
   const auto settings = read_zones();
   auto actual = settings.json(fw, persisted_);
@@ -296,8 +301,8 @@ Json PrimeControls::advanced() {
     if (!delays.empty()) delay = a_delays(delays);
   }
   if (supports(20)) {
-    const auto response = run(0x54);
-    zones = json_bytes(std::span(response).subspan(1));
+    const auto response = optional([&] { return read_table(0x54, true); });
+    if (!response.empty()) zones = json_bytes(response);
   }
   Json base_tune;
   if (!base.empty())
@@ -360,8 +365,8 @@ Json PrimeControls::set_advanced(const Json &edit) {
     add(0x59, std::move(payload));
   } else throw std::runtime_error("未知的 PRIME 高级参数");
   for (const auto &[op, payload] : commands) {
-    persisted_ = Persisted::dirty;
     run(op, payload);
+    persisted_ = Persisted::dirty;
     // Only a register the firmware accepted needs (and can get) a save readback.
     modified_.insert(key);
   }

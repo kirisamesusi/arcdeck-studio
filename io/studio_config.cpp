@@ -556,6 +556,22 @@ std::string backup_tick() {
   std::snprintf(text, sizeof text, "%020llu", static_cast<unsigned long long>(filetime_now()));
   return text;
 }
+
+std::optional<ConfigSnapshot> decode_config_backup(const Json &record) {
+  auto config = backup_bytes(record.get("rawConfig"), 121);
+  if (record.get("crc32").integer() != update_crc32(config)) return {};
+  static_cast<void>(decode_config(config));
+  std::optional<Bytes> delay;
+  if (!record.get("delay").null()) {
+    delay = backup_bytes(record.get("delay"), 7);
+    if ((*delay)[6] > 1 || !le(*delay, 4, 2) || le(*delay, 0, 2) > le(*delay, 4, 2) ||
+        le(*delay, 2, 2) > le(*delay, 4, 2)) return {};
+  }
+  const auto &tick = record.get("savedTick");
+  return ConfigSnapshot{record.get("version").string(),
+                        record.get("savedAt").string() + (tick.null() ? "" : tick.string()),
+                        std::move(config), std::move(delay)};
+}
 }
 
 std::string config_backup_record(std::string_view serial, std::string_view product, unsigned kind,
@@ -572,24 +588,40 @@ std::optional<ConfigSnapshot> read_config_backup(std::string_view text, std::str
                                                  uint32_t schema, std::string_view version) {
   try {
     const auto record = Json::parse(text);
-    // Pre-identity backups (no kind/schema) never match: they cannot prove compatibility.
-    if (record.get("serial").string() != serial || record.get("kind").null() ||
-        record.get("kind").integer() != kind || record.get("schema").null() ||
-        record.get("schema").integer() != schema || record.get("version").string() != version)
+    const auto &fields = record.object();
+    if (record.get("serial").string() != serial || record.get("version").string() != version ||
+        (fields.contains("kind") && record.get("kind").integer() != kind) ||
+        (fields.contains("schema") && record.get("schema").integer() != schema))
       return {};
-    auto config = backup_bytes(record.get("rawConfig"), 121);
-    if (record.get("crc32").integer() != update_crc32(config)) return {};
-    static_cast<void>(decode_config(config));
-    std::optional<Bytes> delay;
-    if (!record.get("delay").null()) {
-      delay = backup_bytes(record.get("delay"), 7);
-      if ((*delay)[6] > 1 || !le(*delay, 4, 2) || le(*delay, 0, 2) > le(*delay, 4, 2) ||
-          le(*delay, 2, 2) > le(*delay, 4, 2)) return {};
-    }
-    const auto &tick = record.get("savedTick");
-    return ConfigSnapshot{std::string(version), record.get("savedAt").string() + (tick.null() ? "" : tick.string()),
-                          std::move(config), std::move(delay)};
+    return decode_config_backup(record);
   } catch (const std::exception &) { return {}; }
+}
+
+void prune_config_backups(const Path &directory, std::string_view serial) {
+  struct VersionBackups {
+    std::string newest;
+    std::vector<Path> files;
+  };
+  std::map<std::string, VersionBackups> versions;
+  for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+    const auto &path = entry.path();
+    if (_wcsicmp(path.extension().c_str(), L".json") != 0 || !plain_update_path(path, false)) continue;
+    try {
+      const auto record = Json::parse(file_text(path, 64 * 1024));
+      if (record.get("serial").string() != serial || !valid_update_version(record.get("version").string()))
+        continue;
+      if (const auto snapshot = decode_config_backup(record)) {
+        auto &group = versions[snapshot->version];
+        group.newest = std::max(group.newest, snapshot->saved_at);
+        group.files.push_back(path);
+      }
+    } catch (const std::exception &) {}  // Leave unrelated or unreadable records alone.
+  }
+  std::vector<const VersionBackups *> ordered;
+  for (const auto &[version, group] : versions) ordered.push_back(&group);
+  std::ranges::stable_sort(ordered, std::greater{}, [](const VersionBackups *group) { return group->newest; });
+  for (size_t i = 5; i < ordered.size(); ++i)
+    for (const auto &path : ordered[i]->files) std::filesystem::remove(path);
 }
 
 ConfigRestorePlan plan_config_restore(std::vector<ConfigSnapshot> target_backups, ConfigSnapshot current,

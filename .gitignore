@@ -13,3 +13,5 @@ release/desktop-*/
 *.key
 .trimind/
 
+
+release/ArcDeckStudio-Setup-*.exe

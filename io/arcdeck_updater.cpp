@@ -120,6 +120,28 @@ class Transaction {
     write_update_atomic(log_, state_.dump());
   }
 
+  Path retired_backup() const {
+    const auto &retire = state_.get("retireOld");
+    return retire.null() ? Path{} : studio_retired_backup(install_, retire.string());
+  }
+
+  void restore_retired_backup() const {
+    const auto retired = retired_backup();
+    if (!retired.empty() && directory_exists(retired) && !directory_exists(old_))
+      rename_directory(retired, old_);
+  }
+
+  void keep_healthy_backup() const {
+    try {
+      if (!studio_backup_healthy(old_)) {
+        remove_studio_backup(old_);
+        const auto retired = retired_backup();
+        if (!retired.empty() && studio_backup_healthy(retired)) restore_retired_backup();
+      }
+      prune_retired_studio_backups(install_);
+    } catch (const std::exception &) {}  // A locked backup can be retried from the committed log.
+  }
+
   bool healthy(std::string_view attempt, DWORD pid) const {
     if (!pid || !valid_update_token(attempt)) return false;
     try {
@@ -160,6 +182,7 @@ class Transaction {
       if (healthy(nonce, process_info.dwProcessId)) {
         save("committed");
         set_trial_lifetime(job, false);
+        keep_healthy_backup();
         return true;
       }
       if (exited != WAIT_TIMEOUT) break;
@@ -174,14 +197,12 @@ class Transaction {
   // Resumable from every intermediate state: nothing renamed, previous `.old` retired,
   // install moved to `.old` but `.new` not promoted, or both renamed but log not advanced.
   void swap() {
-    const auto &retire = state_.get("retireOld");
-    const StudioSwapPaths paths{install_, staged_, old_,
-      retire.null() ? Path{} : update_sibling(install_, L".previous." + wide(retire.string()))};
+    const StudioSwapPaths paths{install_, staged_, old_, retired_backup()};
     StudioSwapStep step = StudioSwapStep::invalid;
     // No Studio can be running while the install directory is (or was) moved away.
     bool stashed = !directory_exists(install_);
     try {
-      step = drive_studio_swap(paths, !retire.null(), [](const Path &path) { return directory_exists(path); },
+      step = drive_studio_swap(paths, !paths.retired.empty(), [](const Path &path) { return directory_exists(path); },
                                [&](const Path &from, const Path &to) {
                                  rename_directory(from, to);
                                  if (from == install_) stashed = true;
@@ -189,13 +210,18 @@ class Transaction {
     } catch (...) {
       // Promotion failed and `.old` went back into place: restart the old Studio.
       try {
-        if (stashed && directory_exists(install_) && !directory_exists(old_)) launch_restored_studio(install_);
+        if (stashed && directory_exists(install_) && !directory_exists(old_)) {
+          save("abandoned");
+          launch_restored_studio(install_);
+          restore_retired_backup();
+        }
       } catch (const std::exception &) {}
       throw;
     }
-    if (step == StudioSwapStep::restore_old) {
+    if (step == StudioSwapStep::restore_old || step == StudioSwapStep::abandoned) {
       save("abandoned");
       launch_restored_studio(install_);
+      restore_retired_backup();
       throw std::runtime_error("暂存的新版 Studio 目录已丢失，已恢复并重新启动旧版");
     }
     if (step != StudioSwapStep::swapped) throw std::runtime_error("无法确认 Studio 目录切换状态");
@@ -218,6 +244,7 @@ class Transaction {
       throw;
     }
     launch_restored_studio(install_);
+    restore_retired_backup();
   }
 
 public:
@@ -246,11 +273,14 @@ public:
     const auto phase = state_.null() ? std::string() : state_.get("phase").string();
     if (!studio_phase_settled(phase))
       throw std::runtime_error("已有未完成的更新事务，请重新运行原更新器的 --resume 命令");
+    if (phase == "committed") keep_healthy_backup();
+    if (phase == "rolled-back" || phase == "abandoned") restore_retired_backup();
     // A leftover `.old` is only retired when the log proves which transaction produced it.
     Json retire;
     if (directory_exists(old_)) {
       if (phase == "committed") retire = state_.get("id");
-      else if (phase == "abandoned" && !state_.get("retireOld").null()) retire = state_.get("retireOld");
+      else if ((phase == "rolled-back" || phase == "abandoned") && !state_.get("retireOld").null())
+        retire = token();
       else throw std::runtime_error("已存在来源不明的 .old 目录");
     }
     // The log is durable before the first rename (including retiring `.old`); swap() does every rename.
@@ -267,6 +297,7 @@ public:
         throw std::runtime_error("Studio 试启动目录状态异常");
       if (!state_.get("attempt").null() && healthy(state_.get("attempt").string(), state_.get("pid").integer())) {
         save("committed");
+        keep_healthy_backup();
         launch_restored_studio(install_);
         return;
       }
@@ -275,6 +306,9 @@ public:
       save("rollback");
     }
     if (state_.get("phase").string() == "rollback") rollback();
+    else if (state_.get("phase").string() == "committed") keep_healthy_backup();
+    else if (state_.get("phase").string() == "abandoned" || state_.get("phase").string() == "rolled-back")
+      restore_retired_backup();
   }
 };
 

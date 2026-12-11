@@ -291,15 +291,20 @@ void require_current_offer(const UpdateOffer &offer) {
     throw UpdateFailure("offer-stale", "更新清单已变化，请重新检查");
 }
 
+Path update_artifact_cache(const UpdateOffer &offer) {
+  const auto &path = offer.release.get("path").string();
+  const auto extension = offer.target != "studio" ? L".uf2" : path.ends_with(".exe") ? L".exe" : L".zip";
+  return app_data() / L"cache" / (wide(offer.release.get("sha256").string()) + extension);
+}
+
 Bytes download_update(const UpdateOffer &offer, std::stop_token stop, const DownloadProgress &progress) {
   require_current_offer(offer);
   const auto &release = offer.release;
   const auto size = release.get("bytes").integer();
   const auto &hash = release.get("sha256").string();
   const auto &path = release.get("path").string();
-  const auto dir = app_data() / L"cache";
-  std::filesystem::create_directories(dir);
-  const auto cache = dir / (wide(hash) + (offer.target == "studio" ? L".zip" : L".uf2"));
+  const auto cache = update_artifact_cache(offer);
+  std::filesystem::create_directories(cache.parent_path());
   const auto valid = [&](const Bytes &bytes) { return bytes.size() == size && sha256(bytes) == hash; };
   if (exists_strict(cache)) {
     Bytes cached;

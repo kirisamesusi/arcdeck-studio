@@ -72,6 +72,7 @@ const LEGACY_TEXT =
 const fontSrc = path.join(root, "desktop", "src", "fonts");
 const fontLicenses = path.join(root, "licenses", "fonts");
 const updaterExe = path.join(root, "io", "out", "ArcDeckUpdater.exe");
+const nativeBin = process.env.ARCDECK_NATIVE_OUTPUT || path.join(root, "desktop", "native", "bin");
 
 const log = (...m) => console.log("[package]", ...m);
 const missing = [];
@@ -95,8 +96,8 @@ function assets() {
       "WebView2Loader.dll",
     ],
     [path.join(root, "io", "out", "arcdeck_io.dll"), "arcdeck_io.dll"],
-    [path.join(root, "desktop", "native", "bin", "ArcDeckDiscover.exe"), "ArcDeckDiscover.exe"],
-    [path.join(root, "desktop", "native", "bin", "ArcDeckPortHelper.exe"), "ArcDeckPortHelper.exe"],
+    [path.join(nativeBin, "ArcDeckDiscover.exe"), "ArcDeckDiscover.exe"],
+    [path.join(nativeBin, "ArcDeckPortHelper.exe"), "ArcDeckPortHelper.exe"],
     // Self-updater: optional until io/ produces it, then shipped automatically
     // (copied, listed in release-manifest.json, checked by --verify and the
     // 15 MB size gate like every other file).
@@ -168,8 +169,8 @@ function staleNative() {
     [path.join(root, "io", "out", "ArcDeckStudio.exe"), ioTime],
     [path.join(root, "io", "out", "arcdeck_io.dll"), ioTime],
     [updaterExe, ioTime],
-    [path.join(nativeDir, "bin", "ArcDeckDiscover.exe"), ioTime],
-    [path.join(nativeDir, "bin", "ArcDeckPortHelper.exe"), csTime],
+    [path.join(nativeBin, "ArcDeckDiscover.exe"), ioTime],
+    [path.join(nativeBin, "ArcDeckPortHelper.exe"), csTime],
   ]
     .filter(([bin, source]) => fs.existsSync(bin) && fs.statSync(bin).mtimeMs < source)
     .map(([bin]) => `${rel(bin)} is older than its sources; run with --build`);

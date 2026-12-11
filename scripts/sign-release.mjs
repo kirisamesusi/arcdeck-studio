@@ -3,13 +3,15 @@
 // manifest.json (Ed25519, key id "primary-2026").
 //
 //   node scripts/sign-release.mjs --out <dir> --seq <n>
-//        [--studio-zip <path>] [--changelog "..."] [--key <pem>]
+//        [--studio-installer <path> | --studio-zip <path>] [--changelog "..."] [--key <pem>]
 //        [--expires-days <n>]
 //
 //   --out       update-repo working tree to fill (studio/, firmware/, manifest.json)
 //   --seq       strictly increasing manifest sequence number (anti-rollback)
-//   --studio-zip  prebuilt Studio zip; without it release/ArcDeckStudio-win64 is
-//                 compressed with PowerShell Compress-Archive
+//   --studio-installer  prebuilt Studio installer (.exe), takes priority over --studio-zip
+//   --studio-zip        prebuilt Studio ZIP
+//   With neither flag, prefer release/ArcDeckStudio-Setup-<version>.exe; otherwise
+//   ZIP release/ArcDeckStudio-win64 with Python.
 //   --changelog   free text stored in payload.studio.changelog
 //   --key         Ed25519 private key PEM
 //                 (default C:\Users\admin\.arcdeck-signing\ed25519-private.pem)
@@ -154,6 +156,25 @@ function zipStudio(dest) {
   );
 }
 
+function packageStudio(out, version, options) {
+  const installerName = `ArcDeckStudio-Setup-${version}.exe`;
+  const defaultInstaller = path.join(root, "release", installerName);
+  const explicitZip = options["studio-zip"];
+  const installer = options["studio-installer"] ||
+    (!explicitZip && fs.existsSync(defaultInstaller) ? defaultInstaller : undefined);
+  const name = installer ? installerName : `ArcDeckStudio-win64-${version}.zip`;
+  const source = installer || explicitZip;
+  const dest = path.join(out, "studio", version, name);
+
+  if (source) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(path.resolve(source), dest);
+  } else {
+    zipStudio(dest);
+  }
+  return { path: posix("studio", version, name), ...hashes(dest) };
+}
+
 function main() {
   const o = parseArgs(process.argv.slice(2));
   if (!o.out) throw new Error("--out <dir> is required");
@@ -175,14 +196,7 @@ function main() {
   const out = path.resolve(o.out);
   const version = desktopVersion();
 
-  // Studio zip
-  const zipName = `ArcDeckStudio-win64-${version}.zip`;
-  const zipRel = posix("studio", version, zipName);
-  const zipDest = path.join(out, "studio", version, zipName);
-  if (o["studio-zip"]) {
-    fs.mkdirSync(path.dirname(zipDest), { recursive: true });
-    fs.copyFileSync(path.resolve(o["studio-zip"]), zipDest);
-  } else zipStudio(zipDest);
+  const studioArtifact = packageStudio(out, version, o);
   const changelogArr = o.changelog
     ? o.changelog
         .split(/\r?\n|;/)
@@ -194,8 +208,7 @@ function main() {
     releases: [
       {
         version,
-        path: zipRel,
-        ...hashes(zipDest),
+        ...studioArtifact,
         forced: false,
         changelog: changelogArr,
       },

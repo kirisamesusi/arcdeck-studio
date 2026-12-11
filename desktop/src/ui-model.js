@@ -1797,9 +1797,12 @@
   // (P2-01): before a frame marked `gapBefore`, or whose seq does not follow
   // the previous window (mod 2^32, so the u32 wrap is continuous). Runs that
   // completed before the break still count, so every tap's press and release
-  // lie inside one continuous stretch. `reset` with no locatable break in
-  // the batch (stream lost, legacy callers) cuts before the first frame. An
-  // invalid window or another zone dominating also discards the run.
+  // lie inside one continuous stretch. `breakAfter` marks a break after the
+  // last frame (stream lost once the release window was queued): the batch
+  // is settled first, then the run is cut. `reset` with no locatable break
+  // (legacy callers) cuts before the first frame. A snapshot delta never
+  // lifts a tap across a break. An invalid window or another zone
+  // dominating also discards the run.
   function curvaTapStreamCreate() {
     return { armed: false, inRun: false, peak: 0, seq: null };
   }
@@ -1837,16 +1840,24 @@
       const prev = i ? frames[i - 1].seq : seq;
       return f.gapBefore === true || (prev !== null && curvaSeqAhead(prev, f.seq) !== 1);
     });
-    if (batch?.reset && !breakAt.includes(true)) {
+    // `breakAfter`: the break came after the last frame of this batch (e.g.
+    // stream lost after the release window was queued), so the frames before
+    // it are settled first and the run is cut at the end, not at the entry.
+    const breakAfter = batch?.breakAfter === true;
+    if (batch?.reset && !breakAfter && !breakAt.includes(true)) {
       reset = true;
       discard(false);
     }
+    // Whether the last completed tap is still contiguous with the stream
+    // tail; a later break means the live snapshot no longer belongs to it.
+    let lastTapLive = false;
     for (let k = 0; k < frames.length; k++) {
       const f = frames[k];
       seq = f.seq;
       if (breakAt[k]) {
         if (inRun) reset = true;
         discard(false);
+        lastTapLive = false;
       }
       if (!f.valid || !Array.isArray(f.peak) || f.peak.length !== CURVA_ZONES) {
         if (inRun) reset = true;
@@ -1875,16 +1886,25 @@
           peak = Math.max(peak, v);
         }
       } else {
-        if (inRun) taps.push(peak);
+        if (inRun) {
+          taps.push(peak);
+          lastTapLive = true;
+        }
         discard(true);
       }
     }
+    if (breakAfter) {
+      if (inRun) reset = true;
+      discard(false);
+      lastTapLive = false;
+    }
     // A live snapshot delta (already classified as the target) belongs to
-    // the run still in progress, else to the run that just ended.
+    // the run still in progress, else to the run that just ended — never
+    // across a break (P2-01: a post-break snapshot must not lift the tap).
     const snap = options.snapshotDelta;
     if (Number.isFinite(snap) && snap > 0 && !wrong) {
       if (inRun) peak = Math.max(peak, snap);
-      else if (taps.length) taps[taps.length - 1] = Math.max(taps[taps.length - 1], snap);
+      else if (lastTapLive) taps[taps.length - 1] = Math.max(taps[taps.length - 1], snap);
     }
     return { state: { armed, inRun, peak, seq }, taps, wrong, reset, inRun };
   }

@@ -96,6 +96,84 @@ test("P1: gap / generation change / invalid window reset the run in progress", (
   assert.deepEqual(r.taps, []);
 });
 
+// The renderer's real ingest / drain pair, run against a private sink.
+const loadSink = () => {
+  const r = src("desktop/src/renderer.js");
+  const body = r.slice(r.indexOf("function ingestCurvaStream("), r.indexOf("function snapshot(s)"));
+  assert.ok(body.includes("function drainCurvaStreamSink("));
+  return new Function(
+    "M",
+    "let curvaStreamState = null, curvaStreamSink = { frames: [], breaks: 0, pendingBreak: false, available: false };\n" +
+      body +
+      "\nreturn { ingest: ingestCurvaStream, drain: drainCurvaStreamSink, sink: () => curvaStreamSink };",
+  )(M);
+};
+
+test("P2-01: a release window queued before a break notice is settled, then the run is cut", () => {
+  const s = loadSink();
+  const gen = (frames, gap = false) => s.ingest({ generation: 1, gap, frames });
+  gen([win(0), win(1)]);
+  let r = M.curvaTapStreamStep(M.curvaTapStreamCreate(), s.drain(), 4, MARGIN);
+  assert.equal(r.state.armed, true);
+  gen([win(2, { 4: 900 })]);
+  r = M.curvaTapStreamStep(r.state, s.drain(), 4, MARGIN);
+  assert.equal(r.inRun, true);
+  // Release window queued, then a host-gap notice with no frame to carry it.
+  gen([win(3)]);
+  gen([], true);
+  const batch = s.drain();
+  assert.equal(batch.reset, true);
+  assert.equal(batch.breakAfter, true);
+  assert.deepEqual(batch.frames.map((f) => [f.seq, f.gapBefore]), [[3, false]]);
+  // The post-break snapshot does not lift the tap completed before it.
+  r = M.curvaTapStreamStep(r.state, batch, 4, MARGIN, { snapshotDelta: 1500 });
+  assert.deepEqual(r.taps, [900]);
+  assert.equal(r.inRun, false);
+  assert.equal(r.state.armed, false);
+  // The pending break still marks the next frame; a press held across the
+  // break is not counted (tracker disarmed until a quiet window).
+  gen([win(4, { 4: 800 }), win(5)]);
+  const next = s.drain();
+  assert.equal(next.breakAfter, false);
+  assert.equal(next.frames[0].gapBefore, true);
+  r = M.curvaTapStreamStep(r.state, next, 4, MARGIN);
+  assert.deepEqual(r.taps, []);
+  assert.equal(r.state.armed, true);
+  // A run still in progress at a trailing break is dropped.
+  r = step(r.state, [win(6, { 4: 700 })]);
+  r = M.curvaTapStreamStep(r.state, { frames: [win(7, { 4: 750 })], reset: true, breakAfter: true }, 4, MARGIN);
+  assert.deepEqual(r.taps, []);
+  assert.equal(r.reset, true);
+  assert.equal(r.state.inRun, false);
+  // Legacy `reset` without a located break still cuts at the batch entry.
+  r = step(M.curvaTapStreamCreate(), [win(0), win(1, { 4: 900 })]);
+  r = step(r.state, [win(2)], {}, true);
+  assert.deepEqual(r.taps, []);
+});
+
+test("P2-01: a snapshot after a seq break never lifts the last tap completed before it", () => {
+  // Armed on seq 4 so every case below enters contiguously at seq 5; only
+  // the break each case places on purpose is a break.
+  const arm = () => step(M.curvaTapStreamCreate(), [win(4)]).state;
+  // Seq jump 6 → 9 after the tap's release; the high snapshot is post-break.
+  let r = step(arm(), [win(5, { 4: 600 }), win(6), win(9)], { snapshotDelta: 1500 });
+  assert.deepEqual(r.taps, [600]);
+  // Same with a press held across the break (disarmed, so not a run).
+  r = step(arm(), [win(5, { 4: 600 }), win(6), win(9, { 4: 1500 })], { snapshotDelta: 1500 });
+  assert.deepEqual(r.taps, [600]);
+  assert.equal(r.inRun, false);
+  // Break marked by gapBefore with contiguous seqs behaves the same.
+  const g = { ...win(7), gapBefore: true };
+  r = step(arm(), [win(5, { 4: 600 }), win(6), g], { snapshotDelta: 1500 });
+  assert.deepEqual(r.taps, [600]);
+  // A tap completed after the break is still lifted by the snapshot.
+  r = step(arm(), [win(5), win(9), win(10, { 4: 600 }), win(11)], { snapshotDelta: 1500 });
+  assert.deepEqual(r.taps, [1500]);
+  // Without a break the tap that just ended keeps taking the snapshot.
+  r = step(arm(), [win(5, { 4: 600 }), win(6), win(7)], { snapshotDelta: 1500 });
+  assert.deepEqual(r.taps, [1500]);
+});
+
 test("P1: a press already held when the zone starts does not count; wrong zones are discarded", () => {
   let r = step(M.curvaTapStreamCreate(), [win(0, { 4: 1500 }), win(1, { 4: 1500 }), win(2)]);
   assert.deepEqual(r.taps, []);

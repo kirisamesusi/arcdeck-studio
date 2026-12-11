@@ -5303,11 +5303,19 @@ function ingestCurvaStream(stream) {
   sink.frames.push(...r.frames);
 }
 // Take the stream frames collected since the last call; `reset` reports a
-// break (gap / reconnect / stream lost) in between.
+// break (gap / reconnect / stream lost) in between. A break still pending
+// (no frame after it yet) lies after every drained frame → `breakAfter`, so
+// a release window queued before the loss is settled, not dropped (P2-01).
+// pendingBreak stays set and still marks the next collected frame.
 function drainCurvaStreamSink() {
   const sink = curvaStreamSink;
-  if (!sink) return { frames: [], reset: false, available: false };
-  const out = { frames: sink.frames.splice(0), reset: sink.breaks > 0, available: sink.available };
+  if (!sink) return { frames: [], reset: false, breakAfter: false, available: false };
+  const out = {
+    frames: sink.frames.splice(0),
+    reset: sink.breaks > 0,
+    breakAfter: sink.pendingBreak,
+    available: sink.available,
+  };
   sink.breaks = 0;
   return out;
 }

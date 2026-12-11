@@ -264,8 +264,12 @@ void clear_stale_staging(const Path &install) {
   const bool has_staged = update_path_exists(staged);
   if (has_staged && !plain_update_path(staged, true))
     throw UpdateFailure("stage-directory", "残留的更新暂存目录不是普通目录，请手动删除");
-  switch (studio_staging_cleanup(phase, !state.get("retireOld").null(), has_staged,
-                                 update_path_exists(update_sibling(install, L".old")))) {
+  const auto &retire = state.get("retireOld");
+  if (!retire.null() && !valid_update_token(retire.string()))
+    throw UpdateFailure("pending-transaction", "Studio 更新事务的旧目录记录无效");
+  const bool retired = !retire.null() && update_path_exists(studio_retired_backup(install, retire.string()));
+  switch (studio_staging_cleanup(phase, !retire.null(), has_staged,
+                                 update_path_exists(update_sibling(install, L".old")), retired)) {
     case StagingCleanup::none: return;
     case StagingCleanup::blocked:
       throw UpdateFailure("pending-transaction", "上次 Studio 更新尚未完成目录切换，请先运行 ArcDeckUpdater --resume");
@@ -365,10 +369,13 @@ std::string flash_online_firmware(const FirmwareUpdateTarget &target, const Upda
   // the target version wins on downgrade; the current config is replayed only if compatible.
   const auto backup = app_data() / L"backups" / original.serial;
   std::filesystem::create_directories(backup);
+  if (!plain_update_path(backup, true) || !plain_update_path(backup.parent_path(), true))
+    throw UpdateFailure("config-backup", "固件备份目录无效");
   auto candidates = target_config_backups(backup, original, target.kind, target_schema, version);
   write_update_atomic(backup / (wide(token()) + L".json"),
     config_backup_record(utf8(original.serial), info.get("product").string(), target.kind, schema,
                          current_version, config, delay));
+  prune_config_backups(backup, utf8(original.serial));
   const auto plan = plan_config_restore(std::move(candidates), ConfigSnapshot{current_version, {}, config, delay},
                                         version, schema, target_schema);
 
@@ -483,33 +490,33 @@ Json OnlineUpdate::check(bool force, std::stop_token stop) {
 }
 
 void OnlineUpdate::check_async(bool force, CheckDone done) {
-  {
-    std::lock_guard guard(mutex_);
-    if (!active_.empty()) throw UpdateFailure("busy", "在线更新任务正在运行");
-    waiters_.push_back(std::move(done));
-    if (checking_) return;  // share the in-flight manifest query instead of starting another
-    checking_ = true;
-  }
-  try {
-    // The previous checker already published; this only waits for its thread to return.
-    if (checker_.joinable()) checker_.join();
-    checker_ = std::jthread([this, force](std::stop_token stop) {
-      Json result;
-      std::exception_ptr error;
-      try { result = check(force, stop); } catch (...) { error = std::current_exception(); }
-      std::vector<CheckDone> waiters;
-      {
-        std::lock_guard guard(mutex_);
-        waiters.swap(waiters_);
-        checking_ = false;
-      }
-      for (auto &waiter : waiters) try { waiter(result, error); } catch (...) {}
-    });
-  } catch (...) {
-    std::lock_guard guard(mutex_);
-    checking_ = false;
-    waiters_.clear();
-    throw;
+  std::lock_guard guard(mutex_);
+  if (!active_.empty()) throw UpdateFailure("busy", "在线更新任务正在运行");
+  if (!checker_.joinable()) checker_ = std::jthread([this](std::stop_token stop) { run_checks(stop); });
+  if (!checking_) check_force_ = force;
+  auto &waiters = force && !check_force_ ? forced_waiters_ : waiters_;
+  waiters.push_back(std::move(done));
+  checking_ = true;
+  check_ready_.notify_one();
+}
+
+void OnlineUpdate::run_checks(std::stop_token stop) {
+  std::unique_lock guard(mutex_);
+  while (check_ready_.wait(guard, stop, [&] { return checking_; }) && !stop.stop_requested()) {
+    const bool force = check_force_;
+    guard.unlock();
+    Json result;
+    std::exception_ptr error;
+    try { result = check(force, stop); } catch (...) { error = std::current_exception(); }
+
+    guard.lock();
+    std::vector<CheckDone> waiters;
+    waiters.swap(waiters_);
+    waiters_.swap(forced_waiters_);
+    checking_ = check_force_ = !waiters_.empty();
+    guard.unlock();
+    for (auto &waiter : waiters) try { waiter(result, error); } catch (...) {}
+    guard.lock();
   }
 }
 
