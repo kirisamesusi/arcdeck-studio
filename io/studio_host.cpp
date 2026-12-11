@@ -269,8 +269,21 @@ class StudioHost {
                 if (pending) error_response(id, "busy", "busy");
                 else post_file({id, backend.connection_generation(), op,
                                 backend.prepare_file(op, request.get("args")), {}});
+              } else if (op == "update-check") {
+                // Answered from the check thread; this device loop goes straight back to ticking.
+                backend.check_updates(request.get("args"), [this, id](Json result, std::exception_ptr failure) {
+                  if (!failure) {
+                    queue(Object{{"v", 1}, {"t", "res"}, {"id", id}, {"ok", true}, {"result", std::move(result)}});
+                    return;
+                  }
+                  try { std::rethrow_exception(failure); }
+                  catch (const UpdateFailure &e) { error_response(id, e.what(), e.code); }
+                  catch (const std::exception &e) { error_response(id, e.what()); }
+                  catch (...) { error_response(id, "检查更新失败"); }
+                });
+                responded = true;
               } else {
-                respond(backend.dispatch(op, request.get("args"), respond, stop));
+                respond(backend.dispatch(op, request.get("args"), respond));
               }
             }
           } catch (const UpdateFailure &e) {

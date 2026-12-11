@@ -1025,15 +1025,21 @@ FileOperation StudioBackend::prepare_file(std::string_view op, const Json &args)
   return config_file(op, args);
 }
 
-Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::function<void(Json)> &respond,
-                             std::stop_token stop) {
+void StudioBackend::check_updates(const Json &args, OnlineUpdate::CheckDone done) {
+  const bool force = !args.array().empty() && args.at(0).boolean();
+  online_update_.check_async(force, std::move(done));
+}
+
+Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::function<void(Json)> &respond) {
   static_cast<void>(args.array());
   if (op == "hello") return Object{{"v", 1}, {"host", "webview2"},
     {"capabilities", Object{{"desktop", true}, {"prime", true}, {"roleRestart", true},
                             {"rolePreflight", true}, {"bootselVerify", true}, {"onlineUpdate", true}}}};
   if (op == "update-job-status") return online_update_.status(args.at(0).string());
   if (online_update_.running()) throw UpdateFailure("busy", "在线更新任务正在运行");
-  if (op == "update-check") return online_update_.check(!args.array().empty() && args.at(0).boolean(), stop);
+  if (op == "update-check") throw std::logic_error("update-check 必须经由异步检查通道");
+  if ((op == "studio-update-start" || op == "firmware-online-flash") && online_update_.checking())
+    throw UpdateFailure("busy", "正在检查更新，请稍候再试");
   if (op == "studio-update-start") {
     const auto offer = online_update_.offer(args.at(0).string());
     require_current_offer(offer);
@@ -1041,6 +1047,7 @@ Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::f
     studio_update_job_ = online_update_.start(
       [path = install_, offer](std::stop_token job_stop, const UpdateProgress &progress) {
         stage_studio_update(path, offer, job_stop, progress);
+        return std::string();
       }, "更新已交给 ArcDeckUpdater，Studio 即将重启");
     return Object{{"jobId", studio_update_job_}};
   }
@@ -1060,7 +1067,7 @@ Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::f
     disconnect(false);
     const auto id = online_update_.start(
       [target, offer](std::stop_token job_stop, const UpdateProgress &progress) {
-        flash_online_firmware(target, offer, job_stop, progress);
+        return flash_online_firmware(target, offer, job_stop, progress);
       }, "固件版本与板卡已核对，配置已恢复");
     return Object{{"jobId", id}};
   }

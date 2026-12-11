@@ -68,8 +68,10 @@ public:
   static bool picks_file(std::string_view op);
   FileOperation prepare_file(std::string_view op, const Json &args);
   uint64_t connection_generation() const { return connection_generation_; }
-  Json dispatch(std::string_view op, const Json &args, const std::function<void(Json)> &respond,
-                std::stop_token stop);
+  Json dispatch(std::string_view op, const Json &args, const std::function<void(Json)> &respond);
+  // `update-check` never runs on the device thread: `done` is called later from the
+  // check thread, so heartbeat, streams and NFC polling keep ticking through slow networks.
+  void check_updates(const Json &args, OnlineUpdate::CheckDone done);
   void tick();
 };
 

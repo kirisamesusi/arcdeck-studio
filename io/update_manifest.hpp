@@ -4,7 +4,7 @@
 
 namespace arcdeck {
 
-inline constexpr char studio_version[] = "0.1.0-alpha.13";
+inline constexpr char studio_version[] = "0.1.0-alpha.14";
 inline constexpr size_t manifest_limit = 1024 * 1024;
 inline constexpr size_t studio_zip_limit = 128 * 1024 * 1024;
 inline constexpr size_t firmware_limit = 4 * 1024 * 1024;

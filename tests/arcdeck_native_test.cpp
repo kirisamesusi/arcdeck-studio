@@ -1,4 +1,5 @@
 #include "../io/firmware_image.hpp"
+#include "../io/online_update.hpp"
 #include "../io/studio_config.hpp"
 #include "../io/studio_prime.hpp"
 #include "../io/update_manifest.hpp"
@@ -405,21 +406,49 @@ struct PrimeScript {
     }
   }
 
+  void a_delay_read(uint16_t zone0 = 16, uint16_t zone3 = 16) {
+    Bytes delays(17);
+    delays[0] = 0x80;
+    for (size_t i = 0; i < 8; ++i) delays[1 + 2 * i] = 16;
+    write_le(delays, 1, zone0, 2);
+    write_le(delays, 7, zone3, 2);
+    expect(0x5b, {}, std::move(delays));
+  }
+
+  void advanced_reads(Bytes base_tune, Bytes acc_half0, uint16_t delay0 = 16) {
+    expect(0x50, {}, {0x80, 0, 0, 0, 0});
+    expect(0x51, {}, {0x80, 3});
+    expect(0x55, {0xff}, {0x80, 0});
+    expect(0x4d, {0xff}, {0x80, 1});
+    Bytes recipe(20);
+    recipe[0] = 0x80;
+    recipe[2] = 19;
+    expect(0x4f, {0}, std::move(recipe));
+    expect(0x4b, {}, {0x80, 1, 1, 0, 0});
+    expect(0x59, {}, std::move(base_tune));
+    if (acc_half0.empty()) acc_lut_reads();
+    else expect(0x57, {0}, std::move(acc_half0));
+    a_delay_read(delay0);
+    zone_filter_read();
+  }
+
   void save_attempt() {
     expect(0x44, {}, {0x80});
     expect(0x45, {}, {0x80});
   }
 
-  void snapshot(bool mismatch = false) {
+  void snapshot(bool mismatch = false, uint16_t delay0 = 16) {
     zone_reads(mismatch);
     expect(0x4d, {0xff}, {0x80, uint8_t(!mismatch)});
     expect(0x4b, {}, {0x80, 1, uint8_t(mismatch ? 2 : 1), 0, 0});
     zone_filter_read(mismatch);
     acc_lut_reads(mismatch);
+    a_delay_read(delay0, mismatch ? 17 : 16);
   }
 
   void repair() {
     expect(0x43, {1, 40}, {0x80, 1, 40});
+    expect(0x5a, {3, 16, 0}, {0x80, 3, 16, 0, 0, 0});
     expect(0x53, {17, 3}, {0x80, 17, 3});
     expect(0x48, {33, 5, 20}, {0x80, 33, 5, 20});
     expect(0x56, {33, 1, 8}, {0x80, 33, 1, 8, 0, 0});
@@ -449,7 +478,111 @@ void test_prime_controls() {
     if (always_mismatch) {
       assert(rejected([&] { controls.handle("prime-save", {}); }, "已停止擦写 Flash"));
     } else assert(controls.handle("prime-save", {}).boolean());
-    assert(controls.handle("prime-read", {}).get("dirty").boolean() == always_mismatch);
+    const auto after = controls.handle("prime-read", {});
+    assert(after.get("dirty").boolean() == always_mismatch);
+    assert(after.get("persistedState").string() == (always_mismatch ? "dirty" : "saved"));
+    assert(prime.commands.empty());
+  }
+  {
+    // P2-04: connect -> unknown, RAM apply -> dirty, RELOAD -> saved.
+    PrimeScript prime;
+    prime.expect(0x21, {}, {0x80, 4, 28});
+    prime.zone_reads();
+    prime.expect(0x43, {0, 40}, {0x80, 0, 40});
+    prime.zone_reads();
+    prime.expect(0x45, {}, {0x80});
+    prime.zone_reads();
+
+    auto controls = prime.controls();
+    const auto fresh = controls.handle("prime-read", {});
+    assert(fresh.get("persistedState").string() == "unknown" && !fresh.get("dirty").boolean());
+    const auto applied = controls.handle("prime-zone-apply",
+      Object{{"zones", Array{Object{{"index", 0}, {"threshold", 40}}}}, {"save", false}});
+    assert(applied.get("persistedState").string() == "dirty" && applied.get("dirty").boolean());
+    const auto reloaded = controls.handle("prime-reload", {});
+    assert(reloaded.get("persistedState").string() == "saved" && !reloaded.get("dirty").boolean());
+    assert(prime.commands.empty());
+  }
+  {
+    // P1-02: an A-zone delay applied to RAM that does not survive SAVE+RELOAD
+    // must fail the save and keep the session dirty, never report success.
+    PrimeScript prime;
+    prime.expect(0x21, {}, {0x80, 4, 28});
+    prime.expect(0x5a, {0, 32, 0}, {0x80, 0, 32, 0, 0, 0});
+    prime.advanced_reads({0x82}, {}, 32);
+    prime.snapshot(false, 32); // prime-save: read_zones() + RAM snapshot.
+    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+      prime.save_attempt();
+      prime.snapshot(false, 16); // Flash kept the old delay.
+      if (attempt < 3) prime.expect(0x5a, {0, 32, 0}, {0x80, 0, 32, 0, 0, 0});
+    }
+    prime.zone_reads();
+
+    auto controls = prime.controls();
+    Array delays(8);
+    delays[0] = 32;
+    const auto applied = controls.handle("prime-advanced-apply", Object{{"key", "aDelay"}, {"value", delays}});
+    assert(applied.get("aDelay").at(0).integer() == 32 && applied.get("persistedState").string() == "dirty");
+    assert(rejected([&] { controls.handle("prime-save", {}); }, "已停止擦写 Flash"));
+    const auto after = controls.handle("prime-read", {});
+    assert(after.get("dirty").boolean() && after.get("persistedState").string() == "dirty");
+    assert(prime.commands.empty());
+  }
+  {
+    // P1-02: a delay 0x5B cannot report (16-byte reply) is re-read through 0x5A.
+    PrimeScript prime;
+    prime.expect(0x21, {}, {0x80, 4, 28});
+    prime.expect(0x5a, {7, 32, 0}, {0x80, 7, 32, 0, 0, 0});
+    Bytes short_delays(16);
+    short_delays[0] = 0x80;
+    prime.expect(0x50, {}, {0x80, 0, 0, 0, 0});
+    prime.expect(0x51, {}, {0x80, 3});
+    prime.expect(0x55, {0xff}, {0x80, 0});
+    prime.expect(0x4d, {0xff}, {0x80, 1});
+    Bytes recipe(20);
+    recipe[0] = 0x80;
+    recipe[2] = 19;
+    prime.expect(0x4f, {0}, std::move(recipe));
+    prime.expect(0x4b, {}, {0x80, 1, 1, 0, 0});
+    prime.expect(0x59, {}, {0x82});
+    prime.acc_lut_reads();
+    prime.expect(0x5b, {}, short_delays);
+    prime.zone_filter_read();
+    prime.expect(0x5a, {7}, {0x80, 7, 32, 0, 0, 0}); // set_advanced readback fallback.
+    const auto delay_capture = [&](uint8_t zone7) {
+      prime.expect(0x4d, {0xff}, {0x80, 1});
+      prime.expect(0x4b, {}, {0x80, 1, 1, 0, 0});
+      prime.zone_filter_read();
+      prime.acc_lut_reads();
+      prime.expect(0x5b, {}, short_delays);
+      prime.expect(0x5a, {7}, {0x80, 7, zone7, 0, 0, 0});
+    };
+    prime.zone_reads();
+    delay_capture(32);
+    prime.save_attempt();
+    prime.zone_reads();
+    delay_capture(32);
+    prime.zone_reads();
+
+    auto controls = prime.controls();
+    Array delays(8);
+    delays[7] = 32;
+    controls.handle("prime-advanced-apply", Object{{"key", "aDelay"}, {"value", delays}});
+    assert(controls.handle("prime-save", {}).boolean());
+    assert(controls.handle("prime-read", {}).get("persistedState").string() == "saved");
+    assert(prime.commands.empty());
+  }
+  {
+    // P2-05: firmware without the optional ACC LUT / base tune degrades those
+    // fields to null and still reports the readable A-zone delays.
+    PrimeScript prime;
+    prime.expect(0x21, {}, {0x80, 4, 28});
+    prime.advanced_reads({0x81}, {0x82}, 120);
+    const auto result = prime.controls().handle("prime-advanced-read", {});
+    assert(result.get("accLut").null() && result.get("baseTune").null());
+    assert(result.get("aDelay").array().size() == 8 && result.get("aDelay").at(0).integer() == 120);
+    assert(result.get("aDelay").at(7).integer() == 16 && result.get("zoneFilter").at(0).integer() == 3);
+    assert(result.get("persistedState").string() == "unknown");
     assert(prime.commands.empty());
   }
   {
@@ -476,6 +609,7 @@ void test_prime_controls() {
     prime.expect(0x4b, {}, {0x80, 1, 1, 0, 0});
     prime.expect(0x54, {}, {0x82});
     prime.expect(0x57, {0}, {0x82});
+    prime.expect(0x5b, {}, {0x82});
     prime.save_attempt();
     prime.zone_reads();
     prime.expect(0x4d, {0xff}, {0x80, 1});

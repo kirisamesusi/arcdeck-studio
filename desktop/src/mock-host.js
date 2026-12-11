@@ -230,7 +230,7 @@
   // Manifest-shaped entries with host offerIds; nothing is downloaded and no
   // device is written. A drill flash only changes the simulated fwVersion.
   const MOCK_FIRMWARE_VERSION = "0.2.0",
-    DRILL_STUDIO_NEXT = "0.1.0-alpha.14",
+    DRILL_STUDIO_NEXT = "0.1.0-alpha.15",
     DRILL_FIRMWARE_NEXT = "0.2.1",
     DRILL_FIRMWARE_FLOOR = "0.1.9",
     DRILL_TICK_MS = 120,
@@ -589,7 +589,7 @@
         drillOffer("firmware", target, r, {
           recommended: r.version === newest,
           minDowngradeVersion: DRILL_FIRMWARE_FLOOR,
-          minStudioVersion: "0.1.0-alpha.13",
+          minStudioVersion: "0.1.0-alpha.14",
         }),
       );
     }

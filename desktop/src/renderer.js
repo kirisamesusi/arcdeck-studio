@@ -3308,7 +3308,7 @@ async function runCurvaOptimiser(run) {
       idleMs = l1 ? M.CURVA_CAL_IDLE_SECONDS * 1000 : 10000,
       t0 = optNow();
     // Capture the firmware 300 Hz stream over the same idle window.
-    curvaStreamSink = { frames: [], breaks: 0, available: false };
+    curvaStreamSink = { frames: [], breaks: 0, pendingBreak: false, available: false };
     do {
       const s = await waitNextCurvaFrame(run),
         rawMapped = mapRaw(s),
@@ -3379,7 +3379,7 @@ async function runCurvaOptimiser(run) {
       // taken from the firmware window (seq-deduped, reset on gap/generation).
       let tapTracker = M.curvaTapStreamCreate(),
         streamUsable = false;
-      curvaStreamSink = { frames: [], breaks: 0, available: false };
+      curvaStreamSink = { frames: [], breaks: 0, pendingBreak: false, available: false };
       let zoneStart = optNow(),
         measured = null,
         simPressed = false,
@@ -5282,14 +5282,25 @@ function render(s) {
 }
 // snapshot.curvaStream (P1-03): dedupe by seq; while a capture sink is open,
 // collect new frames and count breaks (gap / reconnect / stream lost).
+// P2-01: breaks stay attached to the frame they precede (`gapBefore`), so a
+// tap window is cut at the real seq break, not at the start of the batch. A
+// break with no frame to carry it (stream lost, empty batch) marks the next
+// collected frame.
 function ingestCurvaStream(stream) {
   const r = M.curvaStreamIngest(curvaStreamState, stream);
   curvaStreamState = r.state;
   const sink = curvaStreamSink;
   if (!sink) return;
-  if (r.reset || (sink.available && !r.available)) sink.breaks++;
+  const lost = sink.available && !r.available;
+  if (r.reset || lost) sink.breaks++;
+  if (lost || (r.reset && !r.frames.some((f) => f.gapBefore))) sink.pendingBreak = true;
   sink.available = r.available;
-  if (sink.frames.length < 30000) sink.frames.push(...r.frames);
+  if (sink.frames.length >= 30000 || !r.frames.length) return;
+  if (sink.pendingBreak) {
+    r.frames[0].gapBefore = true;
+    sink.pendingBreak = false;
+  }
+  sink.frames.push(...r.frames);
 }
 // Take the stream frames collected since the last call; `reset` reports a
 // break (gap / reconnect / stream lost) in between.
@@ -6180,29 +6191,24 @@ async function runCurvaZeroDrift(session, epoch) {
   }
   if (curvaZd !== session || epoch !== editEpoch) return;
   stopCurvaZeroDrift();
-  const faults = Array.isArray(result?.faultZones)
-    ? result.faultZones.filter((z) => Number.isInteger(z) && z >= 0 && z < 34)
-    : [];
-  const ok = !error && result?.ok === true && !faults.length;
-  const refNotSaved = ok && saveRef && !result.savedRef;
-  let message;
-  if (error) message = `零漂复位失败：${curvaErrorText(error)}`;
-  else if (ok)
-    message = result.savedRef
-      ? "新基线已写入，Flash 可信空载参考已保存。"
-      : refNotSaved
-        ? "新基线已写入，Flash 可信空载参考保存失败。"
-        : "新基线已写入。";
-  else if (faults.length)
-    message = `${faults.length} 个区 16 帧极差超过 T/2，已保留旧基线。请确认双手离开面板后重试。`;
-  else message = "设备未确认空载校准成功。请确认双手离开面板后重试。";
+  // P2-02: per-zone faultCodes (timeout / bad channel / range / drift) and
+  // the real fallback (Flash reference vs running baseline vs none) come
+  // from the reply; nothing is inferred beyond what the firmware reported.
+  const { ok, refNotSaved, faults, message } = M.curvaZeroDriftOutcome(result, {
+    error,
+    errorText: error ? curvaErrorText(error) : undefined,
+    saveRef,
+    status: curvaItoStatus,
+    thresholds: config?.threshold ?? null,
+  });
   setCurvaZdPhase(ok ? "ok" : "fail", ok ? "完成" : "失败", ok ? "零漂复位完成" : "零漂复位未通过");
   text("curva-zd-result-text", message);
   $("curva-zd-faults").replaceChildren(
-    ...faults.map((z) => {
+    ...faults.map((f) => {
       const li = document.createElement("li");
-      li.textContent = M.curvaZoneName ? M.curvaZoneName(z) : `#${z + 1}`;
-      li.dataset.zone = String(z);
+      li.textContent = `${f.name} · ${f.label}`;
+      li.dataset.zone = String(f.zone);
+      li.dataset.reason = f.reason;
       return li;
     }),
   );

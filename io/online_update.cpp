@@ -46,8 +46,9 @@ std::optional<Bytes> read_delay(Management &channel) {
   }
 }
 
-void restore_firmware_config(Management &channel, const FirmwareUpdateTarget &target,
-                             Bytes config, const std::optional<Bytes> &delay) {
+// Returns false when an optional input delay was left at the target firmware's default.
+bool restore_firmware_config(Management &channel, const FirmwareUpdateTarget &target,
+                             Bytes config, const std::optional<Bytes> &delay, bool delay_optional) {
   const Maintenance maintenance(channel);
   const auto current = channel.request(3);
   static_cast<void>(decode_config(current));
@@ -60,22 +61,53 @@ void restore_firmware_config(Management &channel, const FirmwareUpdateTarget &ta
   if (decode_snapshot(channel.request(2)).get("dirty").boolean()) channel.request(6, {}, 2000);
   if (channel.request(3) != config || decode_snapshot(channel.request(2)).get("dirty").boolean())
     throw UpdateFailure("config-restore", "设备配置恢复后读回不一致");
-  if (delay) {
-    auto actual = read_delay(channel);
-    if (!actual || le(*delay, 0, 2) > le(*actual, 4, 2) || le(*delay, 2, 2) > le(*actual, 4, 2))
-      throw UpdateFailure("config-restore", "目标固件不支持备份中的输入延迟");
-    const auto same_delay = [&] { return std::equal(delay->begin(), delay->begin() + 4, actual->begin()); };
-    if (!same_delay()) {
-      channel.request(19, std::span(*delay).first(4));
-      actual = read_delay(channel);
-    }
-    if (actual && (*actual)[6]) {
-      channel.request(20, {}, 2000);
-      actual = read_delay(channel);
-    }
-    if (!actual || !same_delay() || (*actual)[6])
-      throw UpdateFailure("config-restore", "输入延迟恢复后读回不一致");
+  if (!delay) return true;
+  auto actual = read_delay(channel);
+  if (!actual || le(*delay, 0, 2) > le(*actual, 4, 2) || le(*delay, 2, 2) > le(*actual, 4, 2)) {
+    if (delay_optional) return false;
+    throw UpdateFailure("config-restore", "目标固件不支持备份中的输入延迟");
   }
+  const auto same_delay = [&] { return std::equal(delay->begin(), delay->begin() + 4, actual->begin()); };
+  if (!same_delay()) {
+    channel.request(19, std::span(*delay).first(4));
+    actual = read_delay(channel);
+  }
+  if (actual && (*actual)[6]) {
+    channel.request(20, {}, 2000);
+    actual = read_delay(channel);
+  }
+  if (!actual || !same_delay() || (*actual)[6])
+    throw UpdateFailure("config-restore", "输入延迟恢复后读回不一致");
+  return true;
+}
+
+std::vector<ConfigSnapshot> target_config_backups(const Path &directory, const Board &board, unsigned kind,
+                                                  uint32_t schema, std::string_view version) {
+  std::vector<ConfigSnapshot> found;
+  std::error_code error;
+  std::filesystem::directory_iterator entries(directory, error);
+  for (; !error && entries != std::filesystem::directory_iterator(); entries.increment(error)) {
+    const auto &path = entries->path();
+    if (_wcsicmp(path.extension().c_str(), L".json") != 0 || !plain_update_path(path, false)) continue;
+    try {
+      if (auto backup = read_config_backup(file_text(path, 64 * 1024), utf8(board.serial), kind, schema, version))
+        found.push_back(std::move(*backup));
+    } catch (const std::exception &) {}  // unreadable or oversized records are not candidates
+  }
+  return found;
+}
+
+std::string restore_planned_config(Management &channel, const FirmwareUpdateTarget &target,
+                                   const ConfigRestorePlan &plan, const Json &info) {
+  if (plan.source == ConfigRestoreSource::skip || info.get("schema").integer() != plan.schema)
+    return "固件版本与板卡已核对；目标固件的配置格式与现有备份不兼容，未自动恢复配置（备份已保留）";
+  const bool delay = restore_firmware_config(channel, target, plan.snapshot.config, plan.snapshot.delay,
+                                             plan.delay_optional);
+  std::string message = plan.source == ConfigRestoreSource::target_backup
+    ? "固件版本与板卡已核对，已恢复 " + plan.snapshot.version + " 版本的本地配置备份"
+    : std::string("固件版本与板卡已核对，配置已恢复");
+  if (!delay) message += "；目标固件不支持原输入延迟，已保留其默认值";
+  return message;
 }
 
 std::optional<Path> bootsel_volume() {
@@ -163,8 +195,8 @@ void write_bootsel(const Path &root, const FirmwareUpdateTarget &target, uint64_
   }
 }
 
-void reconnect_firmware(const FirmwareUpdateTarget &target, std::string_view version,
-                        const Bytes &config, const std::optional<Bytes> &delay) {
+std::string reconnect_firmware(const FirmwareUpdateTarget &target, std::string_view version,
+                               const ConfigRestorePlan &plan) {
   const auto deadline = GetTickCount64() + 25000;
   do {
     const auto board = locate_board(target.board);
@@ -181,8 +213,7 @@ void reconnect_firmware(const FirmwareUpdateTarget &target, std::string_view ver
       if (info.get("version").string() != version)
         throw UpdateFailure("version-mismatch", "重连后固件版本与清单不符");
       require_idle(channel, target);
-      restore_firmware_config(channel, target, config, delay);
-      return;
+      return restore_planned_config(channel, target, plan, info);
     }
     Sleep(150);
   } while (GetTickCount64() < deadline);
@@ -205,6 +236,53 @@ void launch_updater(const Path &exe, const Path &install, const std::string &ver
     throw UpdateFailure("updater-start", "无法启动 ArcDeckUpdater.exe");
   CloseHandle(process.hThread);
   CloseHandle(process.hProcess);
+}
+
+bool update_path_exists(const Path &path) {
+  if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+  if (const auto error = GetLastError(); error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return false;
+  throw UpdateFailure("stage-directory", "无法读取 Studio 更新目录状态");
+}
+
+// A `.new` left by an interrupted staging (crash, power loss, killed updater before its
+// first rename) would make CreateDirectoryW fail forever. Clear it unless a logged swap
+// has already moved the install directory, which only `ArcDeckUpdater --resume` may finish.
+void clear_stale_staging(const Path &install) {
+  const auto staged = update_sibling(install, L".new");
+  const auto log = studio_update_log(install);
+  Json state;
+  if (update_path_exists(log)) {
+    try {
+      if (!plain_update_path(log, false)) throw std::runtime_error("log");
+      state = Json::parse(file_text(log, 16384));
+      static_cast<void>(state.get("phase").string());
+    } catch (const std::exception &) {
+      throw UpdateFailure("pending-transaction", "Studio 更新事务日志无法读取，请先运行 ArcDeckUpdater --resume");
+    }
+  }
+  const auto phase = state.null() ? std::string() : state.get("phase").string();
+  const bool has_staged = update_path_exists(staged);
+  if (has_staged && !plain_update_path(staged, true))
+    throw UpdateFailure("stage-directory", "残留的更新暂存目录不是普通目录，请手动删除");
+  switch (studio_staging_cleanup(phase, !state.get("retireOld").null(), has_staged,
+                                 update_path_exists(update_sibling(install, L".old")))) {
+    case StagingCleanup::none: return;
+    case StagingCleanup::blocked:
+      throw UpdateFailure("pending-transaction", "上次 Studio 更新尚未完成目录切换，请先运行 ArcDeckUpdater --resume");
+    case StagingCleanup::abandon:
+      // Log first: the updater must never resume a swap whose staged copy is being deleted.
+      state["phase"] = "abandoned";
+      state["updatedAt"] = update_timestamp();
+      write_update_atomic(log, state.dump());
+      [[fallthrough]];
+    case StagingCleanup::remove: {
+      if (!has_staged) return;
+      std::error_code error;
+      std::filesystem::remove_all(staged, error);
+      if (error || update_path_exists(staged))
+        throw UpdateFailure("stage-directory", "无法清理上次中断留下的更新暂存目录");
+    }
+  }
 }
 
 }
@@ -257,8 +335,8 @@ void check_firmware_offer(const FirmwareUpdateTarget &target, const UpdateOffer 
     throw UpdateFailure("downgrade-blocked", "目标版本低于签名清单允许的最低降级版本");
 }
 
-void flash_online_firmware(const FirmwareUpdateTarget &target, const UpdateOffer &offer,
-                           std::stop_token stop, const UpdateProgress &progress) {
+std::string flash_online_firmware(const FirmwareUpdateTarget &target, const UpdateOffer &offer,
+                                  std::stop_token stop, const UpdateProgress &progress) {
   const UpdateLock flash_lock(bootsel_mutex);
   const WakeLock wake;
   const auto &original = target.board;
@@ -276,18 +354,28 @@ void flash_online_firmware(const FirmwareUpdateTarget &target, const UpdateOffer
 
   const auto config = channel.request(3);
   const auto delay = read_delay(channel);
+  const auto &version = offer.release.get("version").string();
+  const auto &current_version = info.get("version").string();
+  const auto schema = info.get("schema").integer();
+  // Manifests predating configSchema keep the single v1 layout.
+  const auto &declared = offer.release.get("configSchema");
+  const auto target_schema = declared.null() ? schema : declared.integer(1);
+
+  // Decide the restore source before anything changes on the board: a backup taken under
+  // the target version wins on downgrade; the current config is replayed only if compatible.
   const auto backup = app_data() / L"backups" / original.serial;
   std::filesystem::create_directories(backup);
+  auto candidates = target_config_backups(backup, original, target.kind, target_schema, version);
   write_update_atomic(backup / (wide(token()) + L".json"),
-    Json(Object{{"serial", utf8(original.serial)}, {"version", info.get("version")}, {"savedAt", update_timestamp()},
-      {"config", decode_config(config)}, {"rawConfig", json_bytes(config)}, {"crc32", update_crc32(config)},
-      {"delay", delay ? Json(json_bytes(*delay)) : Json{}}}).dump());
+    config_backup_record(utf8(original.serial), info.get("product").string(), target.kind, schema,
+                         current_version, config, delay));
+  const auto plan = plan_config_restore(std::move(candidates), ConfigSnapshot{current_version, {}, config, delay},
+                                        version, schema, target_schema);
 
   progress("download", 0, offer.release.get("bytes").integer());
   const auto bytes = download_update(offer, stop, [&](size_t done, size_t total) { progress("download", done, total); });
   progress("verify", 0, 1);
   const auto image = inspect_uf2(bytes);
-  const auto &version = offer.release.get("version").string();
   if (image.get("targetKind").integer() != target.kind || image.get("version").string() != version)
     throw UpdateFailure("wrong-image", "UF2 板型或内嵌版本与签名清单不符");
   require_current_offer(offer);
@@ -310,8 +398,9 @@ void flash_online_firmware(const FirmwareUpdateTarget &target, const UpdateOffer
   update_cancel_point(stop);
   write_bootsel(root, target, entered, bytes, progress);
   progress("reconnect", 0, 1);
-  reconnect_firmware(target, version, config, delay);
+  auto result = reconnect_firmware(target, version, plan);
   progress("reconnect", 1, 1);
+  return result;
 }
 
 void stage_studio_update(const Path &install, const UpdateOffer &offer, std::stop_token stop,
@@ -324,6 +413,7 @@ void stage_studio_update(const Path &install, const UpdateOffer &offer, std::sto
       !plain_update_path(install, true) || !plain_update_path(install.parent_path(), true))
     throw UpdateFailure("install-location", "请在 ArcDeckStudio-win64 便携版目录中使用自更新");
   const auto staged = update_sibling(install, L".new");
+  clear_stale_staging(install);
   progress("download", 0, offer.release.get("bytes").integer());
   const auto zip = download_update(offer, stop, [&](size_t done, size_t total) { progress("download", done, total); });
   progress("verify", 0, 1);
@@ -376,7 +466,10 @@ void write_studio_health(std::string_view attempt) {
 
 Json OnlineUpdate::check(bool force, std::stop_token stop) {
   auto checked = check_online_update(force, stop);
-  offers_ = std::move(checked.offers);
+  {
+    std::lock_guard guard(mutex_);
+    offers_ = std::move(checked.offers);
+  }
   auto &result = checked.result;
   const auto &studio = result.get("studio");
   auto studio_offer = studio.get("hasUpdate").boolean() ? studio : Json{};
@@ -389,14 +482,60 @@ Json OnlineUpdate::check(bool force, std::stop_token stop) {
   return result;
 }
 
-const UpdateOffer &OnlineUpdate::offer(std::string_view id) const {
+void OnlineUpdate::check_async(bool force, CheckDone done) {
+  {
+    std::lock_guard guard(mutex_);
+    if (!active_.empty()) throw UpdateFailure("busy", "在线更新任务正在运行");
+    waiters_.push_back(std::move(done));
+    if (checking_) return;  // share the in-flight manifest query instead of starting another
+    checking_ = true;
+  }
+  try {
+    // The previous checker already published; this only waits for its thread to return.
+    if (checker_.joinable()) checker_.join();
+    checker_ = std::jthread([this, force](std::stop_token stop) {
+      Json result;
+      std::exception_ptr error;
+      try { result = check(force, stop); } catch (...) { error = std::current_exception(); }
+      std::vector<CheckDone> waiters;
+      {
+        std::lock_guard guard(mutex_);
+        waiters.swap(waiters_);
+        checking_ = false;
+      }
+      for (auto &waiter : waiters) try { waiter(result, error); } catch (...) {}
+    });
+  } catch (...) {
+    std::lock_guard guard(mutex_);
+    checking_ = false;
+    waiters_.clear();
+    throw;
+  }
+}
+
+bool OnlineUpdate::checking() const {
+  std::lock_guard guard(mutex_);
+  return checking_;
+}
+
+UpdateOffer OnlineUpdate::offer(std::string_view id) const {
+  std::lock_guard guard(mutex_);
   const auto found = offers_.find(std::string(id));
   if (found == offers_.end()) throw UpdateFailure("unknown-offer", "更新制品已失效，请重新检查");
   return found->second;
 }
 
+std::map<std::string, UpdateOffer> OnlineUpdate::offers() const {
+  std::lock_guard guard(mutex_);
+  return offers_;
+}
+
 std::string OnlineUpdate::start(Work work, const char *message) {
-  if (running()) throw UpdateFailure("busy", "另一个更新任务正在运行");
+  {
+    std::lock_guard guard(mutex_);
+    if (!active_.empty()) throw UpdateFailure("busy", "另一个更新任务正在运行");
+    if (checking_) throw UpdateFailure("busy", "正在检查更新，请稍候再试");
+  }
   if (worker_.joinable()) worker_.join();
   const auto id = token();
   std::lock_guard guard(mutex_);
@@ -422,21 +561,21 @@ std::string OnlineUpdate::start(Work work, const char *message) {
         job["totalBytes"] = total;
         if (changed) events_.emplace_back("update-progress", job);
       };
-      const auto finish = [&](bool ok, const char *code, const char *detail) {
+      const auto finish = [&](bool ok, const char *code, std::string detail) {
         std::lock_guard lock(mutex_);
         auto &job = jobs_.at(id);
         job["state"] = ok ? "done" : "failed";
         job["ok"] = ok;
         job["code"] = code;
-        job["message"] = detail;
+        job["message"] = std::move(detail);
         if (ok) job["percent"] = 100;
         events_.emplace_back("update-result", job);
         active_.clear();
       };
       try {
         const UpdateLock lock(update_job_mutex);
-        work(stop, progress);
-        finish(true, "ok", message);
+        auto detail = work(stop, progress);
+        finish(true, "ok", detail.empty() ? std::string(message) : std::move(detail));
       } catch (const UpdateFailure &e) { finish(false, e.code, e.what()); }
       catch (const std::exception &e) { finish(false, "update-failed", e.what()); }
     });

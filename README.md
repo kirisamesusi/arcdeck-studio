@@ -1,6 +1,6 @@
 # ArcDeck Studio / ArcDeck IO
 
-Windows x64 开发预览：ArcDeck Studio `0.1.0-alpha.13` / ArcDeck IO `0x0102`。先阅读 [ArcDeck 开发预览：使用、构建与实机清单](docs/ARCDECK_ALPHA12.md)。本仓库的历史 Curva 资料与协议仍保留，下文版本信息是旧版基线。
+Windows x64 开发预览：ArcDeck Studio `0.1.0-alpha.14` / ArcDeck IO `0x0102`。先阅读 [ArcDeck 开发预览：使用、构建与实机清单](docs/ARCDECK_ALPHA12.md)。本仓库的历史 Curva 资料与协议仍保留，下文版本信息是旧版基线。
 
 ## M2B：WebView2 绿色版前端与打包
 

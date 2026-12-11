@@ -71,6 +71,21 @@
     }
     return { base, noiseMax, onMargin };
   }
+  // P2-06 enable mask: true for every zone that takes part in calibration,
+  // false for a zone disabled on the device (threshold 65535). Without a
+  // threshold array every zone is enabled.
+  function curvaEnabledMask(thresholds34) {
+    return Array.from(
+      { length: CURVA_ZONES },
+      (_, i) => !(Array.isArray(thresholds34) && thresholds34[i] === 65535),
+    );
+  }
+  // `zones` (default all 34) minus disabled zones, in order, deduplicated.
+  function curvaEnabledZones(zones, thresholds34) {
+    const mask = curvaEnabledMask(thresholds34),
+      list = Array.isArray(zones) ? zones : Array.from({ length: CURVA_ZONES }, (_, i) => i);
+    return [...new Set(list)].filter((z) => Number.isInteger(z) && z >= 0 && z < CURVA_ZONES && mask[z]);
+  }
   // Returns the worst unstable zone index among `zones` if idle noise/baseline offset exceeds maxNoise, else null.
   function curvaIdleUnstableZone(
     idleStats,
@@ -122,10 +137,17 @@
     };
     const targetDelta = deltaOf(target),
       targetActive = targetDelta > idleStats.onMargin[target];
+    // P2-06: `options.enabled` (34 booleans, see curvaEnabledMask) keeps
+    // disabled (65535) zones — typically a known-bad channel — from ever
+    // being reported as the "wrong" / stronger zone.
+    const enabled =
+      Array.isArray(options.enabled) && options.enabled.length === CURVA_ZONES
+        ? options.enabled
+        : null;
     let wrongZone = null,
       wrongDelta = -Infinity;
     for (let i = 0; i < CURVA_ZONES; i++) {
-      if (i === target) continue;
+      if (i === target || (enabled && !enabled[i])) continue;
       const d = deltaOf(i);
       if (d > idleStats.onMargin[i] && d > wrongDelta) {
         wrongZone = i;
@@ -843,6 +865,13 @@
       verdict: "该区已禁用",
       hint: "已在灵敏度设置中禁用，不参与触发与告警",
     }),
+    // P2-02: no trusted baseline yet (all-zero placeholder) is a calibration
+    // state, never "走线饱和" — nothing physical has been measured.
+    nobase: Object.freeze({
+      label: "未校准",
+      verdict: "尚无可信空载基线（未校准）",
+      hint: "双手离开面板后做一次零漂复位即可建立基线；这不是走线故障",
+    }),
     healthy: Object.freeze({ label: "健康", verdict: "健康", hint: "" }),
   });
   const CURVA_LEVEL_RANK = { green: 0, yellow: 1, red: 2 };
@@ -855,6 +884,7 @@
     float: 4,
     drift: 5,
     crosstalk: 6,
+    nobase: 7,
   };
   // cmd30 fault codes: 0 OK, 1 timeout / PSoC lost, 2 bad channel,
   // 3 16-frame range over limit, 4 drift over limit (old firmware: null).
@@ -881,6 +911,102 @@
       for (const z of Array.isArray(status?.faultZones) ? status.faultZones : [])
         if (Number.isInteger(z) && z >= 0 && z < CURVA_ZONES && !off(z)) out.add(z);
     return out;
+  }
+  // ---- Zero-drift result dialog (P2-02) ----
+  // Per-code wording straight from the firmware cmd30 codes; `null` = the
+  // firmware did not say why (old firmware / zone only in faultZones), and
+  // then no physical cause is guessed.
+  const CURVA_ZD_REASONS = Object.freeze({
+    1: Object.freeze({ key: "timeout", label: "通信超时", advice: "检查 PSoC 排线与供电后重试" }),
+    2: Object.freeze({
+      key: "badchannel",
+      label: "坏通道",
+      advice: "固件读到 0 或满量程：检查该区走线/焊点，修复前可先禁用该分区",
+    }),
+    3: Object.freeze({
+      key: "range",
+      label: "极差超限",
+      advice: "16 帧极差超过允许值：确认双手离开面板、远离干扰后重试",
+    }),
+    4: Object.freeze({ key: "drift", label: "漂移超限", advice: "保持双手离开面板，稍候再试" }),
+    unknown: Object.freeze({
+      key: "unknown",
+      label: "未提供原因",
+      advice: "固件未提供原因码，无法判断具体原因；请确认双手离开面板后重试",
+    }),
+  });
+  const someNonZero = (a) =>
+    Array.isArray(a) && a.length === CURVA_ZONES && a.some((v) => Number.isFinite(v) && v > 0);
+  const allZero = (a) =>
+    Array.isArray(a) && a.length === CURVA_ZONES && a.every((v) => v === 0);
+  // `result` = curva-zero-drift reply; options: { error, saveRef,
+  // status (curva-ito-status read before the run, for refBase / haveBase),
+  // thresholds (running config; disabled zones never fail) }.
+  // `fallback` reports what the device really keeps after a failure:
+  //   "flash-ref" — a trusted Flash reference exists → old baseline kept;
+  //   "running"   — only this power cycle's running baseline, no Flash ref;
+  //   "none"      — no trusted baseline at all (all-zero placeholder);
+  //   "unknown"   — the reply carried nothing to tell.
+  function curvaZeroDriftOutcome(result, options = {}) {
+    const error = options.error ?? null,
+      thresholds = Array.isArray(options.thresholds) ? options.thresholds : null,
+      off = (z) => !!thresholds && curvaZoneDisabled(thresholds[z]),
+      codes = curvaFaultCodes(result),
+      legacy = new Set(
+        (Array.isArray(result?.faultZones) ? result.faultZones : []).filter(
+          (z) => Number.isInteger(z) && z >= 0 && z < CURVA_ZONES,
+        ),
+      );
+    const faults = [];
+    for (let z = 0; z < CURVA_ZONES; z++) {
+      if (off(z)) continue;
+      const code = codes && codes[z] ? codes[z] : null;
+      if (!code && !legacy.has(z)) continue;
+      const reason = code ? CURVA_ZD_REASONS[code] : CURVA_ZD_REASONS.unknown;
+      faults.push({ zone: z, name: curvaZoneName(z), code, reason: reason.key, label: reason.label });
+    }
+    const ok = !error && result?.ok === true && !faults.length;
+    const refNotSaved = ok && options.saveRef === true && result?.savedRef !== true;
+    // A thrown request says nothing about what the board kept: no fallback
+    // claim at all in that case.
+    let fallback = null;
+    if (!ok && !error) {
+      const ref = Array.isArray(result?.refBase) ? result.refBase : options.status?.refBase,
+        running = result?.newBase;
+      if (someNonZero(ref)) fallback = "flash-ref";
+      else if (someNonZero(running)) fallback = "running";
+      else if (allZero(running) || options.status?.haveBase === false) fallback = "none";
+      else fallback = "unknown";
+    }
+    const FALLBACK_TEXT = {
+      "flash-ref": "未写入新基线，已保留旧基线（设备中有 Flash 可信空载参考）。",
+      running:
+        "未写入新基线；设备 Flash 中没有可信空载参考，目前仅沿用本次上电的运行基线，断电后不保留。",
+      none: "未写入新基线；设备当前没有可信空载基线（未校准），排除问题后请重新零漂复位。",
+      unknown: "未写入新基线；无法确认设备当前基线状态，请刷新 ITO 状态后再试。",
+    };
+    let message;
+    if (error) message = `零漂复位失败：${options.errorText ?? error?.message ?? String(error)}`;
+    else if (ok)
+      message = result.savedRef
+        ? "新基线已写入，Flash 可信空载参考已保存。"
+        : refNotSaved
+          ? "新基线已写入，Flash 可信空载参考保存失败。"
+          : "新基线已写入。";
+    else if (faults.length) {
+      const groups = new Map();
+      for (const f of faults) {
+        const key = f.code ?? "unknown";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(f.name);
+      }
+      const parts = [...groups].map(([key, names]) => {
+        const r = CURVA_ZD_REASONS[key];
+        return `${r.label} ${names.length} 区（${names.join("、")}）：${r.advice}`;
+      });
+      message = `${parts.join("；")}。${FALLBACK_TEXT[fallback]}`;
+    } else message = `设备未确认空载校准成功（未报告具体分区）。${FALLBACK_TEXT[fallback]}`;
+    return { ok, refNotSaved, faults, fallback, message };
   }
   // Logical zone label: A1..A8, B1..B8, C1..C2, D1..D8, E1..E8.
   function curvaZoneName(zone) {
@@ -1091,10 +1217,23 @@
   // `pressStatsByZone[i]`: raw light-press deltas or {p50, p05}; null = skipped.
   // `crosstalkPeaks[src][dst]`: peak d on dst while src is pressed (diagonal
   // = src's own peak; falls back to its press p50).
-  function computeCurvaL2Plan(idleStats, pressStatsByZone, crosstalkPeaks = null) {
+  // P2-06: `options.thresholds` (device thresholds before the run) applies
+  // the enable mask: a disabled (65535) zone is reported as "disabled", is
+  // never measured, and is dropped from the crosstalk matrix both as source
+  // and as victim, so one bad, disabled trace never blocks the other 33.
+  function computeCurvaL2Plan(idleStats, pressStatsByZone, crosstalkPeaks = null, options = {}) {
     assertCurvaIdleStats(idleStats);
     if (!Array.isArray(pressStatsByZone) || pressStatsByZone.length !== CURVA_ZONES)
       throw Error("Curva 单点标定数据应为 34 区");
+    const enabled = curvaEnabledMask(options?.thresholds);
+    if (Array.isArray(crosstalkPeaks) && crosstalkPeaks.length === CURVA_ZONES)
+      crosstalkPeaks = crosstalkPeaks.map((row, src) =>
+        !enabled[src]
+          ? null
+          : Array.isArray(row)
+            ? row.map((v, dst) => (enabled[dst] ? v : 0))
+            : row,
+      );
     const zones = [],
       thresholds = Array(CURVA_ZONES).fill(null),
       selfPeak = Array(CURVA_ZONES).fill(0);
@@ -1123,6 +1262,10 @@
         reason: null,
       };
       zones.push(z);
+      if (!enabled[i]) {
+        z.reason = "disabled";
+        continue;
+      }
       if (idleStats.saturated[i]) {
         z.reason = "saturated";
         continue;
@@ -1289,6 +1432,14 @@
         ),
       ),
       arrows = Array.isArray(crosstalkArrows) ? crosstalkArrows : [];
+    // P2-02: an all-zero `base` is the firmware's "no baseline yet"
+    // placeholder (also sent with haveBase=false), and an idle capture whose
+    // every raw value is 0 carried no data at all. Neither says anything
+    // about the traces, so neither may be read as 34 × "空载读数为 0".
+    const basePlaceholder = !!base && base.every((v) => v === 0),
+      idlePlaceholder =
+        !!idleStats && Array.isArray(idleStats.max) && idleStats.max.every((v) => v === 0),
+      noBase = !!st && (basePlaceholder || (st.haveBase === false && !base));
     const rows = [];
     for (let i = 0; i < CURVA_ZONES; i++) {
       const disabled = !!thresholds && curvaZoneDisabled(thresholds[i]),
@@ -1306,15 +1457,18 @@
           T && sigma !== null
             ? Math.round((T / Math.max(sigma, 1)) * 10) / 10
             : null,
-        saturation =
-          idleStats?.saturation?.[i] ??
-          (idleStats?.saturated[i]
-            ? "high"
-            : base && base[i] > CURVA_ITO_SAT_HIGH
+        idleSat = idlePlaceholder
+          ? null
+          : (idleStats?.saturation?.[i] ?? (idleStats?.saturated[i] ? "high" : null)),
+        baseSat =
+          !base || basePlaceholder
+            ? null
+            : base[i] > CURVA_ITO_SAT_HIGH
               ? "high"
-              : base && base[i] === 0
+              : base[i] === 0
                 ? "zero"
-                : null),
+                : null,
+        saturation = idleSat ?? baseSat,
         xt = arrows
           .filter((a) => a && a.dst === i && Number.isFinite(a.ratioPct))
           .reduce((m, a) => (!m || a.ratioPct > m.ratioPct ? a : m), null);
@@ -1338,6 +1492,7 @@
         rangeRatio,
         saturation: disabled ? null : saturation,
         disabled,
+        noBase: !disabled && noBase,
         faultCode: codes || legacyFaults.size ? code : null,
         fault: code !== CURVA_FAULT_CODES.OK,
         d: d ? d[i] : null,
@@ -1389,10 +1544,18 @@
         issues.push(curvaIssue("crosstalk", "red", r.xt.label));
       else if (r.xt && r.xt.ratioPct >= CURVA_ITO_XTALK_WARN_PCT)
         issues.push(curvaIssue("crosstalk", "yellow", r.xt.label));
+      // A zone with no baseline and no measured issue is "未校准" (pending),
+      // not green: there is nothing to call it healthy against yet.
       const worst = curvaWorstIssue(issues),
-        kind = r.disabled ? "disabled" : worst ? worst.kind : "healthy";
+        kind = r.disabled ? "disabled" : worst ? worst.kind : r.noBase ? "nobase" : "healthy";
       const { noise, xt, ...row } = r;
-      const level = r.disabled ? "disabled" : worst ? worst.level : "green";
+      const level = r.disabled
+        ? "disabled"
+        : worst
+          ? worst.level
+          : r.noBase
+            ? "pending"
+            : "green";
       return {
         index: row.zone,
         ...row,
@@ -1408,8 +1571,14 @@
       };
     });
     const notes = [];
-    if (st && st.haveBase === false)
-      notes.push(curvaIssue("contact", "red", "固件无可信空载基线，请双手离开面板后零漂复位"));
+    if (st && (st.haveBase === false || basePlaceholder))
+      notes.push(
+        curvaIssue(
+          "nobase",
+          "red",
+          "固件尚无可信空载基线（未校准，并非走线故障），请双手离开面板后零漂复位",
+        ),
+      );
     if (linkZones > 0)
       notes.push(
         curvaIssue("link", "red", `${linkZones} 区通信超时 / PSoC 掉线：检查 PSoC 排线/焊点与供电（期间不判定浮地）`),
@@ -1431,7 +1600,7 @@
         ),
       );
     const globalWorst = curvaWorstIssue(notes);
-    const summary = { red: 0, yellow: 0, green: 0, disabled: 0 };
+    const summary = { red: 0, yellow: 0, green: 0, disabled: 0, pending: 0 };
     for (const z of zones) summary[z.level]++;
     const level =
       summary.red || globalWorst?.level === "red"
@@ -1447,7 +1616,8 @@
       global: {
         level: globalWorst ? globalWorst.level : "green",
         kind: globalWorst ? globalWorst.kind : "healthy",
-        haveBase: st ? st.haveBase === true : null,
+        haveBase: st ? st.haveBase === true && !basePlaceholder : null,
+        noBase,
         gap8ms,
         gap100ms,
         floatingGround,
@@ -1501,6 +1671,18 @@
   // a reconnect (`generation` changed) or the stream disappearing — so any
   // capture window spanning the break must be resampled. `available` is
   // false on old firmware / mock without the extension (curvaStream null).
+  //
+  // `seq` is the firmware u32 and wraps 0xFFFFFFFF → 0, so ordering and
+  // dedupe use serial-number arithmetic (RFC 1982 style, half-range window).
+  // Every returned frame carries `gapBefore`: true when the stream is not
+  // continuous right before it (a seq jump, the first frame after a
+  // generation change, or — when the host flagged `gap` but no jump is
+  // visible — conservatively the first new frame). Consumers cut capture
+  // windows exactly there instead of at the start of the whole batch (P2-01).
+  const CURVA_SEQ_MOD = 0x100000000,
+    CURVA_SEQ_HALF = 0x80000000;
+  // Forward distance from seq `a` to seq `b` modulo 2^32.
+  const curvaSeqAhead = (a, b) => (((b - a) % CURVA_SEQ_MOD) + CURVA_SEQ_MOD) % CURVA_SEQ_MOD;
   function curvaStreamIngest(state, stream) {
     const usable =
       stream &&
@@ -1509,18 +1691,42 @@
       Array.isArray(stream.frames);
     if (!usable) return { state: null, frames: [], reset: !!state, available: false };
     const sameGen = !!state && state.generation === stream.generation;
-    let lastSeq = sameGen ? state.lastSeq : -1;
-    const reset = (!!state && !sameGen) || stream.gap === true;
+    const known = sameGen && Number.isInteger(state.lastSeq) && state.lastSeq >= 0;
     const zoneArr = (a) =>
       Array.isArray(a) &&
       a.length === CURVA_ZONES &&
       a.every((v) => Number.isInteger(v) && v >= 0);
+    const raw = stream.frames.filter(
+      (f) => f && Number.isInteger(f.seq) && f.seq >= 0 && f.seq < CURVA_SEQ_MOD,
+    );
+    // Reference point just before the oldest frame we may accept: the last
+    // accepted seq, else one before the oldest seq of this batch (a batch
+    // spanning the wrap has its oldest frame in the upper half).
+    let ref = -1;
+    if (known) ref = state.lastSeq;
+    else if (raw.length) {
+      const seqs = raw.map((f) => f.seq);
+      const min = Math.min(...seqs),
+        max = Math.max(...seqs);
+      const oldest =
+        max - min >= CURVA_SEQ_HALF ? Math.min(...seqs.filter((s) => s >= CURVA_SEQ_HALF)) : min;
+      ref = (oldest - 1 + CURVA_SEQ_MOD) % CURVA_SEQ_MOD;
+    }
+    const keyed = raw
+      .map((f) => ({ f, key: curvaSeqAhead(ref, f.seq) }))
+      .filter((e) => e.key > 0 && e.key < CURVA_SEQ_HALF)
+      .sort((a, b) => a.key - b.key);
     const frames = [];
-    const sorted = stream.frames
-      .filter((f) => f && Number.isInteger(f.seq) && f.seq >= 0)
-      .sort((a, b) => a.seq - b.seq);
-    for (const f of sorted) {
-      if (f.seq <= lastSeq) continue;
+    let lastSeq = known ? state.lastSeq : -1,
+      prevKey = 0,
+      located = false;
+    for (const { f, key } of keyed) {
+      if (key === prevKey) continue; // same seq twice in one batch
+      // First frame after a generation change is always a break; with no
+      // previous state at all (capture start) the caller starts disarmed.
+      const gapBefore = lastSeq >= 0 ? curvaSeqAhead(lastSeq, f.seq) !== 1 : !!state && !sameGen;
+      if (gapBefore) located = true;
+      prevKey = key;
       lastSeq = f.seq;
       const ok = zoneArr(f.peak) && zoneArr(f.range16);
       frames.push({
@@ -1529,8 +1735,16 @@
         valid: f.valid === true && ok,
         peak: ok ? [...f.peak] : Array(CURVA_ZONES).fill(0),
         range16: ok ? [...f.range16] : Array(CURVA_ZONES).fill(0),
+        gapBefore,
       });
     }
+    // Host queue overflow without a visible seq jump: the break position is
+    // unknown, so cut conservatively before the first new frame.
+    if (stream.gap === true && !located && frames.length) {
+      frames[0].gapBefore = true;
+      located = true;
+    }
+    const reset = (!!state && !sameGen) || stream.gap === true || located;
     return {
       state: { generation: stream.generation, lastSeq },
       frames,
@@ -1578,11 +1792,16 @@
   // window peak (plus any snapshot delta seen during the run). The tracker
   // starts disarmed and only arms after a below-margin window, so a press
   // already held when the zone starts (or across a break) never counts.
-  // `batch` = { frames (seq-deduped by curvaStreamIngest), reset }; a reset
-  // (gap / generation change / stream lost) or an invalid window discards
-  // the run in progress, as does another zone dominating the window.
+  // `batch` = { frames (seq-deduped by curvaStreamIngest, arrival order),
+  // reset }. A stream break discards the run in progress *at the break*
+  // (P2-01): before a frame marked `gapBefore`, or whose seq does not follow
+  // the previous window (mod 2^32, so the u32 wrap is continuous). Runs that
+  // completed before the break still count, so every tap's press and release
+  // lie inside one continuous stretch. `reset` with no locatable break in
+  // the batch (stream lost, legacy callers) cuts before the first frame. An
+  // invalid window or another zone dominating also discards the run.
   function curvaTapStreamCreate() {
-    return { armed: false, inRun: false, peak: 0 };
+    return { armed: false, inRun: false, peak: 0, seq: null };
   }
   function curvaTapStreamStep(state, batch, target, onMargin, options = {}) {
     if (
@@ -1593,8 +1812,13 @@
       onMargin.length !== CURVA_ZONES
     )
       throw Error("Curva 轻拍采样参数无效");
-    const gap = options.dominanceGap ?? CURVA_CAL_DOMINANCE_GAP;
-    let { armed, inRun, peak } = state ?? curvaTapStreamCreate();
+    const gap = options.dominanceGap ?? CURVA_CAL_DOMINANCE_GAP,
+      enabled =
+        Array.isArray(options.enabled) && options.enabled.length === CURVA_ZONES
+          ? options.enabled
+          : null;
+    let { armed, inRun, peak, seq } = state ?? curvaTapStreamCreate();
+    if (!Number.isInteger(seq)) seq = null;
     const taps = [];
     let wrong = false,
       reset = false;
@@ -1603,14 +1827,27 @@
       peak = 0;
       armed = rearm;
     };
-    if (batch?.reset) {
+    // Arrival order is kept on purpose: one drained batch may span a
+    // generation change or the u32 wrap, where sorting by seq would
+    // interleave unrelated windows.
+    const frames = Array.isArray(batch?.frames)
+      ? batch.frames.filter((f) => f && Number.isInteger(f.seq))
+      : [];
+    const breakAt = frames.map((f, i) => {
+      const prev = i ? frames[i - 1].seq : seq;
+      return f.gapBefore === true || (prev !== null && curvaSeqAhead(prev, f.seq) !== 1);
+    });
+    if (batch?.reset && !breakAt.includes(true)) {
       reset = true;
       discard(false);
     }
-    const frames = Array.isArray(batch?.frames)
-      ? [...batch.frames].filter((f) => f && Number.isInteger(f.seq)).sort((a, b) => a.seq - b.seq)
-      : [];
-    for (const f of frames) {
+    for (let k = 0; k < frames.length; k++) {
+      const f = frames[k];
+      seq = f.seq;
+      if (breakAt[k]) {
+        if (inRun) reset = true;
+        discard(false);
+      }
       if (!f.valid || !Array.isArray(f.peak) || f.peak.length !== CURVA_ZONES) {
         if (inRun) reset = true;
         discard(false);
@@ -1620,7 +1857,13 @@
         above = v > onMargin[target];
       let other = -Infinity;
       for (let i = 0; i < CURVA_ZONES; i++)
-        if (i !== target && Number.isFinite(f.peak[i]) && f.peak[i] > onMargin[i] && f.peak[i] > other)
+        if (
+          i !== target &&
+          (!enabled || enabled[i]) &&
+          Number.isFinite(f.peak[i]) &&
+          f.peak[i] > onMargin[i] &&
+          f.peak[i] > other
+        )
           other = f.peak[i];
       if (other !== -Infinity && (!above || other > v + gap)) {
         // Wrong zone (or a stronger neighbour): never counted as a tap.
@@ -1643,12 +1886,12 @@
       if (inRun) peak = Math.max(peak, snap);
       else if (taps.length) taps[taps.length - 1] = Math.max(taps[taps.length - 1], snap);
     }
-    return { state: { armed, inRun, peak }, taps, wrong, reset, inRun };
+    return { state: { armed, inRun, peak, seq }, taps, wrong, reset, inRun };
   }
   // ---------- Online update (docs/ONLINE_UPDATE_ARCHITECTURE.md §四/§五) ----------
   // Pure helpers shared by renderer.js (badge, banner, firmware page, 60 s
   // local fallback) and the tests. Nothing here talks to the host.
-  const STUDIO_VERSION = "0.1.0-alpha.13",
+  const STUDIO_VERSION = "0.1.0-alpha.14",
     UPDATE_SKELETON_MS = 5000,
     UPDATE_FALLBACK_MS = 60000,
     UPDATE_REFRESH_COOLDOWN_MS = 10000,
@@ -1685,7 +1928,7 @@
     return 0;
   }
   const cleanVersion = (v) => String(v).trim().replace(/^v/, "");
-  // Header badge text: "0.1.0-alpha.13" → "ALPHA 13"; releases → "v1.0.0".
+  // Header badge text: "0.1.0-alpha.14" → "ALPHA 14"; releases → "v1.0.0".
   function versionBadge(version) {
     const v = parseVersion(version);
     if (!v) return "—";
@@ -1961,6 +2204,7 @@
     CURVA_FAULT_CODES,
     curvaFaultCodes,
     curvaFaultZoneSet,
+    curvaZeroDriftOutcome,
     curvaStreamIngest,
     curvaStreamPeak,
     curvaStreamRange16,
@@ -1969,6 +2213,8 @@
     curvaTapStreamStep,
     CURVA_ZONE_DISABLED_RAW,
     curvaZoneDisabled,
+    curvaEnabledMask,
+    curvaEnabledZones,
     curvaNormalizeBase,
     curvaPatchBase,
     curvaZoneToggleRaw,

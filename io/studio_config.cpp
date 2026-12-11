@@ -1,8 +1,10 @@
 #include "studio_config.hpp"
+#include "online_update.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <charconv>
+#include <cstdio>
 #include <set>
 #include <sstream>
 
@@ -538,6 +540,76 @@ Json parse_config(std::string_view source, const Json &base, const std::string &
     : latency({})}};
   return Object{{"config", std::move(config)}, {"format", full ? "ini" : "legacy-ini"},
                 {"metadata", std::move(meta)}, {"note", "已载入配置，应用参数后生效"}};
+}
+
+namespace {
+Bytes backup_bytes(const Json &value, size_t size) {
+  Bytes bytes;
+  for (const auto &item : value.array()) bytes.push_back(uint8_t(item.integer(0, 255)));
+  if (bytes.size() != size) throw std::runtime_error("配置备份长度无效");
+  return bytes;
+}
+
+// FILETIME order within the same savedAt second; zero-padded so it compares as text.
+std::string backup_tick() {
+  char text[24]{};
+  std::snprintf(text, sizeof text, "%020llu", static_cast<unsigned long long>(filetime_now()));
+  return text;
+}
+}
+
+std::string config_backup_record(std::string_view serial, std::string_view product, unsigned kind,
+                                 uint32_t schema, std::string_view version, std::span<const uint8_t> config,
+                                 const std::optional<Bytes> &delay) {
+  return Json(Object{{"serial", std::string(serial)}, {"product", std::string(product)}, {"kind", kind},
+    {"schema", schema}, {"version", std::string(version)},
+    {"savedAt", update_timestamp()}, {"savedTick", backup_tick()},
+    {"config", decode_config(config)}, {"rawConfig", json_bytes(config)}, {"crc32", update_crc32(config)},
+    {"delay", delay ? Json(json_bytes(*delay)) : Json{}}}).dump();
+}
+
+std::optional<ConfigSnapshot> read_config_backup(std::string_view text, std::string_view serial, unsigned kind,
+                                                 uint32_t schema, std::string_view version) {
+  try {
+    const auto record = Json::parse(text);
+    // Pre-identity backups (no kind/schema) never match: they cannot prove compatibility.
+    if (record.get("serial").string() != serial || record.get("kind").null() ||
+        record.get("kind").integer() != kind || record.get("schema").null() ||
+        record.get("schema").integer() != schema || record.get("version").string() != version)
+      return {};
+    auto config = backup_bytes(record.get("rawConfig"), 121);
+    if (record.get("crc32").integer() != update_crc32(config)) return {};
+    static_cast<void>(decode_config(config));
+    std::optional<Bytes> delay;
+    if (!record.get("delay").null()) {
+      delay = backup_bytes(record.get("delay"), 7);
+      if ((*delay)[6] > 1 || !le(*delay, 4, 2) || le(*delay, 0, 2) > le(*delay, 4, 2) ||
+          le(*delay, 2, 2) > le(*delay, 4, 2)) return {};
+    }
+    const auto &tick = record.get("savedTick");
+    return ConfigSnapshot{std::string(version), record.get("savedAt").string() + (tick.null() ? "" : tick.string()),
+                          std::move(config), std::move(delay)};
+  } catch (const std::exception &) { return {}; }
+}
+
+ConfigRestorePlan plan_config_restore(std::vector<ConfigSnapshot> target_backups, ConfigSnapshot current,
+                                      std::string_view target_version, uint32_t current_schema,
+                                      uint32_t target_schema) {
+  ConfigRestorePlan plan;
+  plan.schema = target_schema;
+  const bool downgrade = compare_update_versions(target_version, current.version) < 0;
+  std::erase_if(target_backups, [&](const ConfigSnapshot &backup) { return backup.version != target_version; });
+  const auto newest = std::ranges::max_element(target_backups, {}, &ConfigSnapshot::saved_at);
+  if ((downgrade || target_schema != current_schema) && newest != target_backups.end()) {
+    plan.source = ConfigRestoreSource::target_backup;
+    plan.snapshot = std::move(*newest);
+  } else if (target_schema == current_schema) {
+    // Same layout: replaying is safe, but an older target may not accept the newer delay range.
+    plan.source = ConfigRestoreSource::current;
+    plan.snapshot = std::move(current);
+    plan.delay_optional = downgrade;
+  }
+  return plan;
 }
 
 }

@@ -212,6 +212,12 @@ void touch_apply_config(Touch *t, const Config *c, uint32_t now) {
       t->disabled_mask |= zone_bit(i);
       t->disabled_sources |= zone_bit(c->map[i]);
     }
+  /* A zone disabled during the first calibration never got a baseline. Once a
+     baseline session exists, every enabled source without one joins the
+     recovery queue: it stays untriggerable (and reports not-ready via
+     touch_fault_code) until 16 fresh, stable idle frames build its base. */
+  if (t->mode == TOUCH_ITO && t->base_sources)
+    t->pending_sources |= ALL_ZONES & ~t->disabled_sources & ~t->base_sources;
   t->have_base = (t->base_sources & ~t->disabled_sources) != 0;
   t->recovery_history.count = 0;
   clear_cal_faults(t);
@@ -271,7 +277,7 @@ static void cal_failed(Touch *t) {
     t->cal_blocked = false;
   } else {
     t->calibrated = t->have_base = false;
-    t->base_sources = 0;
+    t->base_sources = t->pending_sources = 0; // A full calibration is required.
     t->cal_blocked = true;
   }
 }

@@ -171,19 +171,34 @@ class Transaction {
     return false;
   }
 
+  // Resumable from every intermediate state: nothing renamed, previous `.old` retired,
+  // install moved to `.old` but `.new` not promoted, or both renamed but log not advanced.
   void swap() {
-    if (directory_exists(install_) && directory_exists(staged_) && !directory_exists(old_))
-      rename_directory(install_, old_);
-    if (!directory_exists(install_) && directory_exists(staged_) && directory_exists(old_)) {
-      try { rename_directory(staged_, install_); }
-      catch (...) {
-        rename_directory(old_, install_);
-        launch_restored_studio(install_);
-        throw;
-      }
+    const auto &retire = state_.get("retireOld");
+    const StudioSwapPaths paths{install_, staged_, old_,
+      retire.null() ? Path{} : update_sibling(install_, L".previous." + wide(retire.string()))};
+    StudioSwapStep step = StudioSwapStep::invalid;
+    // No Studio can be running while the install directory is (or was) moved away.
+    bool stashed = !directory_exists(install_);
+    try {
+      step = drive_studio_swap(paths, !retire.null(), [](const Path &path) { return directory_exists(path); },
+                               [&](const Path &from, const Path &to) {
+                                 rename_directory(from, to);
+                                 if (from == install_) stashed = true;
+                               });
+    } catch (...) {
+      // Promotion failed and `.old` went back into place: restart the old Studio.
+      try {
+        if (stashed && directory_exists(install_) && !directory_exists(old_)) launch_restored_studio(install_);
+      } catch (const std::exception &) {}
+      throw;
     }
-    if (!directory_exists(install_) || directory_exists(staged_) || !directory_exists(old_))
-      throw std::runtime_error("无法确认 Studio 目录切换状态");
+    if (step == StudioSwapStep::restore_old) {
+      save("abandoned");
+      launch_restored_studio(install_);
+      throw std::runtime_error("暂存的新版 Studio 目录已丢失，已恢复并重新启动旧版");
+    }
+    if (step != StudioSwapStep::swapped) throw std::runtime_error("无法确认 Studio 目录切换状态");
     save("trial");
   }
 
@@ -214,11 +229,13 @@ public:
     const auto &phase = state_.get("phase").string();
     if (!valid_update_token(state_.get("id").string()) || !valid_update_version(state_.get("version").string()) ||
         (phase != "swap" && phase != "trial" && phase != "rollback" &&
-         phase != "committed" && phase != "rolled-back"))
+         phase != "committed" && phase != "rolled-back" && phase != "abandoned"))
       throw std::runtime_error("Studio 更新事务日志无效");
     state_.get("attempts").integer(0, 2);
     if (!state_.get("attempt").null() && !valid_update_token(state_.get("attempt").string()))
       throw std::runtime_error("Studio 更新试启动记录无效");
+    if (!state_.get("retireOld").null() && !valid_update_token(state_.get("retireOld").string()))
+      throw std::runtime_error("Studio 更新事务的旧目录记录无效");
     state_.get("pid").integer();
   }
 
@@ -226,16 +243,19 @@ public:
     if (!plain_update_path(install_ / studio_executable, false) ||
         !directory_exists(staged_) || !plain_update_path(staged_ / studio_executable, false))
       throw std::runtime_error("缺少已暂存的 Studio 更新目录或主程序");
-    if (!state_.null() && state_.get("phase").string() != "committed" &&
-        state_.get("phase").string() != "rolled-back")
+    const auto phase = state_.null() ? std::string() : state_.get("phase").string();
+    if (!studio_phase_settled(phase))
       throw std::runtime_error("已有未完成的更新事务，请重新运行原更新器的 --resume 命令");
+    // A leftover `.old` is only retired when the log proves which transaction produced it.
+    Json retire;
     if (directory_exists(old_)) {
-      if (state_.null() || state_.get("phase").string() != "committed")
-        throw std::runtime_error("已存在来源不明的 .old 目录");
-      rename_directory(old_, update_sibling(install_, L".previous." + wide(state_.get("id").string())));
+      if (phase == "committed") retire = state_.get("id");
+      else if (phase == "abandoned" && !state_.get("retireOld").null()) retire = state_.get("retireOld");
+      else throw std::runtime_error("已存在来源不明的 .old 目录");
     }
+    // The log is durable before the first rename (including retiring `.old`); swap() does every rename.
     state_ = Object{{"id", token()}, {"version", std::move(version)}, {"attempts", 0},
-                    {"attempt", nullptr}, {"pid", 0}};
+                    {"attempt", nullptr}, {"pid", 0}, {"retireOld", std::move(retire)}};
     save("swap");
   }
 

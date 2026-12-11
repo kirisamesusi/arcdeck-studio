@@ -7,7 +7,7 @@ project(curva_rp2040 C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 pico_sdk_init()
 option(ARCDECK_PRIME_KEYS "Build the Prime Zero Keys firmware" OFF)
-set(FW_VERSION "0.2.0")
+set(FW_VERSION "0.2.1")
 # Capability bits: TOUCH_PSOC, KEYS_14, LED_WS2812, IO_HID (low to high).
 if(ARCDECK_PRIME_KEYS)
   set(FW_PRODUCT_NAME "ArcDeck Prime Zero Keys")

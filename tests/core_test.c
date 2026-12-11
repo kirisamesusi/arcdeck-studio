@@ -329,6 +329,98 @@ static void test_ito_disabled_zone(void) {
   assert(!t.active[6]);
 }
 
+static uint8_t zone_fault(const Touch *t, const Config *c, unsigned zone) {
+  uint8_t out[TOUCH_TELEMETRY_EXT_SIZE];
+  const uint8_t faults = MGMT_TOUCH_VIEW_FAULTS;
+  assert(touch_telemetry_request(t, c, out, 0, 0, 0, &faults, 1) ==
+         TOUCH_TELEMETRY_EXT_SIZE);
+  return (out[TOUCH_TELEMETRY_SIZE + zone / 2] >> (4 * (zone % 2))) & 0x0f;
+}
+
+/* P1-01: a zone disabled during the first calibration has no baseline. When it
+   is re-enabled (live, or across a restart with/without a stored reference) it
+   must stay untriggerable and report not-ready until 16 fresh, stable idle
+   frames rebuild its baseline. */
+static void test_ito_reenabled_zone_recovers_baseline(void) {
+  enum { ZONE = 5 };
+  const uint64_t bit = UINT64_C(1) << ZONE;
+  Config c;
+  Touch t = {0};
+  const TouchSettings blank = {.mode = TOUCH_ITO};
+  config_defaults(&c);
+  c.threshold[ZONE] = UINT16_MAX;
+  assert(touch_configure(&t, &c, &blank, 0));
+  fill_raw(&t);
+  touch_start_calibration(&t, 0);
+  for (uint32_t frame = 1; frame <= TOUCH_CAL_FRAMES; frame++)
+    next_frame(&t, &c, frame * 3);
+  assert(t.have_confirmed && !(t.base_sources & bit) && !t.pending_sources);
+  TouchSettings saved = blank;
+  assert(touch_reference_for_save(&t, &c, &saved));
+  assert(saved.have_ref && saved.ref_base[ZONE] == 0 && saved.ref_base[0] == RAW_BASE * Q8);
+
+  // Path 1: live re-enable joins the recovery queue and never triggers early.
+  c.threshold[ZONE] = 2000;
+  touch_apply_config(&t, &c, 48);
+  assert(t.pending_sources == bit && touch_has_base(&t));
+  assert(zone_fault(&t, &c, ZONE) == TOUCH_FAULT_BAD_VALUE);
+  t.raw[ZONE] = 13000; // A touch while pending is neither a press nor a sample.
+  next_frame(&t, &c, 51);
+  assert(!t.active[ZONE] && t.pending_sources == bit);
+  t.raw[ZONE] = RAW_BASE;
+  uint32_t now = 51;
+  for (unsigned frame = 1; frame < TOUCH_CAL_FRAMES; frame++) {
+    next_frame(&t, &c, now += 3);
+    assert(t.pending_sources == bit && !t.active[ZONE]);
+  }
+  next_frame(&t, &c, now += 3); // 16th consecutive qualified idle frame.
+  assert(!t.pending_sources && (t.base_sources & bit));
+  assert(t.base_q8[ZONE] == RAW_BASE * Q8 && zone_fault(&t, &c, ZONE) == TOUCH_FAULT_OK);
+  t.raw[ZONE] = 13000;
+  next_frame(&t, &c, now += 3);
+  assert(t.active[ZONE]);
+
+  // Path 2: restart with the old reference, which has no entry for the zone.
+  Touch r = {0};
+  assert(touch_configure(&r, &c, &saved, 0));
+  assert(r.cal_retry && r.pending_sources == bit && !(r.base_sources & bit));
+  assert(zone_fault(&r, &c, ZONE) == TOUCH_FAULT_BAD_VALUE);
+  fill_raw(&r);
+  r.raw[ZONE] = 13000;
+  next_frame(&r, &c, 3);
+  assert(!r.active[ZONE]);
+  r.raw[ZONE] = RAW_BASE;
+  for (uint32_t frame = 2; frame <= TOUCH_CAL_FRAMES; frame++)
+    next_frame(&r, &c, frame * 3);
+  assert(r.cal_succeeded && !r.cal_retry && !r.cal_fault_mask);
+  assert(r.pending_sources == bit && !r.active[ZONE]);
+  next_frame(&r, &c, 51);
+  assert(!r.pending_sources && r.base_q8[ZONE] == RAW_BASE * Q8);
+  r.raw[ZONE] = 13000;
+  next_frame(&r, &c, 54);
+  assert(r.active[ZONE]);
+
+  // Path 3: restart without any reference needs an explicit calibration; no
+  // zone (re-enabled or not) silently self-calibrates or triggers.
+  Touch n = {0};
+  assert(touch_configure(&n, &c, &blank, 0));
+  fill_raw(&n);
+  for (uint32_t frame = 1; frame <= 2 * TOUCH_CAL_FRAMES; frame++)
+    next_frame(&n, &c, frame * 3);
+  assert(!touch_has_base(&n) && !n.pending_sources && !n.base_sources);
+  n.raw[ZONE] = 13000;
+  next_frame(&n, &c, 99);
+  assert(!n.active[ZONE]);
+  n.raw[ZONE] = RAW_BASE;
+  touch_start_calibration(&n, 99);
+  for (uint32_t frame = 1; frame <= TOUCH_CAL_FRAMES; frame++)
+    next_frame(&n, &c, 99 + frame * 3);
+  assert(touch_has_base(&n) && (n.base_sources & bit) && !n.pending_sources);
+  n.raw[ZONE] = 13000;
+  next_frame(&n, &c, 99 + 17 * 3);
+  assert(n.active[ZONE]);
+}
+
 static void test_ito_fault_priorities(void) {
   Config c;
   Touch t = {0};
@@ -624,12 +716,13 @@ int main(int argc, char **argv) {
   test_ito_reference_save();
   test_ito_boot_isolates_bad_references();
   test_ito_disabled_zone();
+  test_ito_reenabled_zone_recovers_baseline();
   test_ito_fault_priorities();
   test_ito_a_delay();
   test_ito_300hz_window();
   puts("CORE PASS: CRC, config validation, framed commands, both PSoC formats, "
        "resync, timeout, Classic, Enhanced valley lock and idle drift, ITO "
        "hold, release, bidirectional drift, calibration and stream gaps, "
-       "Flash reference gate, cold boot isolation, disabled zones, cmd30 faults, A delay, 300 Hz windows");
+       "Flash reference gate, cold boot isolation, disabled zones, re-enabled zone recovery, cmd30 faults, A delay, 300 Hz windows");
   return 0;
 }

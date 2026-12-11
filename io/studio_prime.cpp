@@ -1,5 +1,7 @@
 #include "studio_prime.hpp"
 
+#include <array>
+#include <map>
 #include <set>
 #include <thread>
 
@@ -18,6 +20,37 @@ uint8_t filter(const Json &value) {
 void equal(const Json &actual, const Json &expected) {
   if (actual.dump() != expected.dump()) throw std::runtime_error("PRIME 参数读回与写入值不一致");
 }
+
+// Single-register advanced parameters. They are only read back during a save
+// when they were written in this session (see PrimeControls::modified_).
+struct AdvancedField {
+  const char *key;
+  uint8_t opcode;
+  Bytes query, write_prefix;
+  size_t from, size;
+};
+
+const std::array<AdvancedField, 5> &advanced_fields() {
+  static const std::array<AdvancedField, 5> fields{{
+    {"reportRateHz", 0x50, {}, {}, 1, 2},
+    {"filterShift", 0x51, {}, {}, 1, 1},
+    {"adaptive", 0x55, {0xff}, {}, 1, 1},
+    {"recipe", 0x4f, {0}, {0}, 2, 1},
+    {"baseTune", 0x59, {}, {}, 1, 5},
+  }};
+  return fields;
+}
+
+// Marks an A-zone delay the firmware cannot report and Studio did not change.
+constexpr uint8_t unreadable_delay = 0xff;
+}
+
+const char *PrimeControls::persisted_name(Persisted state) {
+  switch (state) {
+    case Persisted::saved: return "saved";
+    case Persisted::dirty: return "dirty";
+    default: return "unknown";
+  }
 }
 
 PrimeControls::PrimeControls(PrimeChannel &channel)
@@ -72,28 +105,65 @@ Bytes PrimeControls::read_acc_lut(bool allow_unsupported) {
   return lut;
 }
 
+// The eight A-zone delays as 16 little-endian bytes, or empty when the firmware
+// has no 0x5B readback and Studio has not changed any delay. A delay written in
+// this session is always read back (per zone through 0x5A when 0x5B omits it).
+Bytes PrimeControls::read_a_delays(bool allow_unsupported) {
+  const bool touched = modified_.contains("aDelay");
+  const auto reply = run(0x5b, {}, allow_unsupported || touched);
+  if (reply.empty() && !touched) return {};
+  Bytes delays;
+  for (uint8_t i = 0; i < 8; ++i) {
+    const size_t offset = 1 + 2 * size_t(i);
+    if (offset + 2 <= reply.size()) {
+      delays.insert(delays.end(), reply.begin() + offset, reply.begin() + offset + 2);
+    } else if (touched) {
+      const auto single = run(0x5a, {i});
+      if (single[1] != i) throw std::runtime_error("PRIME A 区延迟返回了不同分区");
+      delays.insert(delays.end(), single.begin() + 2, single.begin() + 4);
+    } else {
+      delays.insert(delays.end(), {unreadable_delay, unreadable_delay});
+    }
+  }
+  return delays;
+}
+
 PrimeControls::ZoneSettings PrimeControls::read_zones() {
   return {read_table(0x41), read_table(0x49), read_table(0x4a)};
 }
 
-Json PrimeControls::ZoneSettings::json(const std::string &fw, bool dirty) const {
+Json PrimeControls::ZoneSettings::json(const std::string &fw, Persisted state) const {
   return Object{{"fw", fw}, {"thresholds", json_bytes(thresholds)}, {"gates", json_bytes(gates)},
-    {"gains", json_bytes(gains)}, {"dirty", dirty}};
+    {"gains", json_bytes(gains)}, {"dirty", state == Persisted::dirty},
+    {"persistedState", persisted_name(state)}};
 }
 
 Json PrimeControls::read() {
   const auto fw = version();
-  return read_zones().json(fw, dirty_);
+  return read_zones().json(fw, persisted_);
+}
+
+void PrimeControls::mark_saved() {
+  persisted_ = Persisted::saved;
+  modified_.clear();
 }
 
 void PrimeControls::save_and_verify(const ZoneSettings &zones) {
   struct Settings {
     ZoneSettings zones;
     uint8_t agc{};
-    Bytes baseline, zone_filter, acc_lut;
+    Bytes baseline, zone_filter, acc_lut, a_delay;
+    std::map<std::string, Bytes, std::less<>> advanced;
     bool operator==(const Settings &) const = default;
   };
+  // Optional tables are best-effort on the RAM snapshot unless Studio changed
+  // them; once captured, the post-RELOAD readback must reproduce them exactly.
+  const auto optional = [&](bool verifying, std::string_view key, auto read) -> Bytes {
+    if (verifying || modified_.contains(key)) return read(false);
+    try { return read(true); } catch (const std::runtime_error &) { return {}; }
+  };
   const auto capture = [&](ZoneSettings zone_values, const Settings *expected) {
+    const bool verifying = expected != nullptr;
     Settings settings;
     settings.zones = std::move(zone_values);
     settings.agc = run(0x4d, {0xff})[1] != 0;
@@ -102,23 +172,32 @@ void PrimeControls::save_and_verify(const ZoneSettings &zones) {
       const auto baseline = run(0x4b);
       settings.baseline = {uint8_t(baseline[1] != 0), baseline[2]};
     }
-    if (expected ? !expected->zone_filter.empty() : supports(20))
-      settings.zone_filter = read_table(0x54, !expected);
-    if (expected ? !expected->acc_lut.empty() : supports(28))
-      settings.acc_lut = read_acc_lut(!expected);
+    if (verifying ? !expected->zone_filter.empty() : supports(20))
+      settings.zone_filter = optional(verifying, "zoneFilter", [&](bool allow) { return read_table(0x54, allow); });
+    if (verifying ? !expected->acc_lut.empty() : supports(28))
+      settings.acc_lut = optional(verifying, "accLut", [&](bool allow) { return read_acc_lut(allow); });
+    if (verifying ? !expected->a_delay.empty() : supports(28) || modified_.contains("aDelay"))
+      settings.a_delay = optional(verifying, "aDelay", [&](bool allow) { return read_a_delays(allow); });
+    for (const auto &field : advanced_fields()) {
+      if (verifying ? !expected->advanced.contains(field.key) : !modified_.contains(field.key)) continue;
+      const auto reply = run(field.opcode, field.query);
+      const auto first = reply.begin() + ptrdiff_t(field.from);
+      settings.advanced[field.key] = Bytes(first, first + ptrdiff_t(field.size));
+    }
     return settings;
   };
 
   const auto expected = capture(zones, nullptr);
   constexpr unsigned max_attempts = 3;
-  dirty_ = true;
+  // Until the reloaded Flash copy matches, RAM must be treated as unsaved.
+  persisted_ = Persisted::dirty;
   for (unsigned attempt = 1; ; ++attempt) {
     run(0x44);
     // Reload the persisted values before comparing them with the RAM snapshot.
     run(0x45);
     const auto actual = capture(read_zones(), &expected);
     if (actual == expected) {
-      dirty_ = false;
+      mark_saved();
       return;
     }
     if (attempt == max_attempts)
@@ -136,9 +215,22 @@ void PrimeControls::save_and_verify(const ZoneSettings &zones) {
       if (!expected.acc_lut.empty() && (actual.acc_lut[offset] != expected.acc_lut[offset] ||
                                        actual.acc_lut[offset + 1] != expected.acc_lut[offset + 1]))
         run(0x56, {i, expected.acc_lut[offset], expected.acc_lut[offset + 1]});
+      if (i < 8 && !expected.a_delay.empty()) {
+        const auto lo = expected.a_delay[offset], hi = expected.a_delay[offset + 1];
+        if ((lo != unreadable_delay || hi != unreadable_delay) &&
+            (actual.a_delay[offset] != lo || actual.a_delay[offset + 1] != hi))
+          run(0x5a, {i, lo, hi});
+      }
     }
     if (actual.agc != expected.agc) run(0x4d, {expected.agc});
     if (actual.baseline != expected.baseline) run(0x4b, expected.baseline);
+    for (const auto &field : advanced_fields()) {
+      const auto wanted = expected.advanced.find(field.key);
+      if (wanted == expected.advanced.end() || actual.advanced.at(field.key) == wanted->second) continue;
+      auto payload = field.write_prefix;
+      payload.insert(payload.end(), wanted->second.begin(), wanted->second.end());
+      run(field.opcode, payload);
+    }
   }
 }
 
@@ -163,19 +255,20 @@ Json PrimeControls::set_zones(const Json &edit) {
   if (zones.empty()) throw std::runtime_error("请选择要更新的 PRIME 分区");
   const bool save = edit.get("save").boolean();
   for (const auto &[index, zone] : zones) {
-    dirty_ = true;
+    persisted_ = Persisted::dirty;
     if (!zone.get("threshold").null()) run(0x43, {index, byte(zone.get("threshold"))});
     if (!zone.get("gate").null()) run(0x48, {index, byte(zone.get("gate")), byte(zone.get("gain"))});
   }
   const auto settings = read_zones();
-  auto actual = settings.json(fw, dirty_);
+  auto actual = settings.json(fw, persisted_);
   for (const auto &[index, zone] : zones) {
     for (const auto key : {"threshold", "gate", "gain"})
       if (!zone.get(key).null()) equal(actual.get(std::string(key) + "s").at(index), zone.get(key));
   }
   if (save) {
     save_and_verify(settings);
-    actual["dirty"] = dirty_;
+    actual["dirty"] = persisted_ == Persisted::dirty;
+    actual["persistedState"] = persisted_name(persisted_);
   }
   return actual;
 }
@@ -183,12 +276,23 @@ Json PrimeControls::set_zones(const Json &edit) {
 Json PrimeControls::advanced() {
   const auto fw = version();
   const auto rate = run(0x50), filtering = run(0x51), adaptive = run(0x55, {0xff}), agc = run(0x4d, {0xff});
-  const auto recipe = run(0x4f, {0}), baseline = run(0x4b), base = run(0x59, {}, true);
-  Array lut, zones, delay(8);
+  const auto recipe = run(0x4f, {0}), baseline = run(0x4b);
+  // Optional registers degrade field by field: an old or partial firmware that
+  // rejects one of them must never take the other readable fields down with it.
+  const auto optional = [](auto read) {
+    try { return read(); } catch (const std::runtime_error &) { return decltype(read()){}; }
+  };
+  const auto base = optional([&] { return run(0x59, {}, true); });
+  Json lut = Array{};
+  Array zones, delay(8);
   if (supports(28)) {
-    const auto response = read_acc_lut();
-    for (size_t i = 0; i < response.size(); i += 2) lut.emplace_back(Array{response[i], response[i + 1]});
-    const auto delays = run(0x5b, {}, true);
+    const auto response = optional([&] { return read_acc_lut(true); });
+    if (response.size() == 68) {
+      Array pairs;
+      for (size_t i = 0; i < response.size(); i += 2) pairs.emplace_back(Array{response[i], response[i + 1]});
+      lut = std::move(pairs);
+    } else lut = Json{};
+    const auto delays = optional([&] { return run(0x5b, {}, true); });
     if (!delays.empty()) delay = a_delays(delays);
   }
   if (supports(20)) {
@@ -202,7 +306,8 @@ Json PrimeControls::advanced() {
     {"adaptive", bool(adaptive[1])}, {"agc", bool(agc[1])}, {"recipe", recipe[2]},
     {"baseline", Object{{"enabled", bool(baseline[1])}, {"step", baseline[2]}}},
     {"baseTune", std::move(base_tune)},
-    {"accLut", std::move(lut)}, {"aDelay", std::move(delay)}, {"zoneFilter", std::move(zones)}};
+    {"accLut", std::move(lut)}, {"aDelay", std::move(delay)}, {"zoneFilter", std::move(zones)},
+    {"dirty", persisted_ == Persisted::dirty}, {"persistedState", persisted_name(persisted_)}};
 }
 
 Json PrimeControls::set_advanced(const Json &edit) {
@@ -255,8 +360,10 @@ Json PrimeControls::set_advanced(const Json &edit) {
     add(0x59, std::move(payload));
   } else throw std::runtime_error("未知的 PRIME 高级参数");
   for (const auto &[op, payload] : commands) {
-    dirty_ = true;
+    persisted_ = Persisted::dirty;
     run(op, payload);
+    // Only a register the firmware accepted needs (and can get) a save readback.
+    modified_.insert(key);
   }
   const auto result = advanced();
   if (key == "aDelay") {
@@ -277,7 +384,8 @@ Json PrimeControls::handle(std::string_view op, const Json &arg) {
   if (op == "prime-read") return read();
   if (op == "prime-zone-apply") return set_zones(arg);
   if (op == "prime-save") { version(); save_and_verify(read_zones()); return true; }
-  if (op == "prime-reload") { run(0x45); dirty_ = false; return read(); }
+  // RELOAD copies Flash into RAM, so the two are known to match afterwards.
+  if (op == "prime-reload") { run(0x45); mark_saved(); return read(); }
   // PrimeChannel::exchange routes 0x46 through stream(), which manages monitor_ and stream_.
   if (op == "prime-stream") { run(0x46, {uint8_t(arg.boolean())}); return true; }
   if (op == "prime-raw") {

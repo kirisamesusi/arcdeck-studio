@@ -488,7 +488,7 @@ test("buildCurvaHealthCard: contact / saturation / crosstalk verdicts, frame gap
   assert.equal(card.global.notes.length, 2);
   assert.ok(card.global.notes[0].detail.includes(">100ms"));
   assert.equal(card.level, "red");
-  assert.deepEqual(card.summary, { red: 5, yellow: 2, green: 27, disabled: 0 });
+  assert.deepEqual(card.summary, { red: 5, yellow: 2, green: 27, disabled: 0, pending: 0 });
   // Only firmware status: saturation from base, missing baseline flagged globally.
   const bare = M.buildCurvaHealthCard({
     ...status,
@@ -524,7 +524,7 @@ test("buildCurvaHealthCard: many zones noisy together means floating ground / gl
   assert.equal(card.zones[20].label, "健康");
   assert.equal(card.global.kind, "float");
   assert.equal(card.level, "yellow");
-  assert.deepEqual(card.summary, { red: 0, yellow: 14, green: 20, disabled: 0 });
+  assert.deepEqual(card.summary, { red: 0, yellow: 14, green: 20, disabled: 0, pending: 0 });
 });
 
 test("exportCurvaDiagnosticsJson: reproducible JSON with mode label and no NaN leaks", () => {
@@ -763,7 +763,7 @@ test("buildCurvaHealthCard: index/grade/faulted/saturated and plain-language ver
   assert.equal(card.zones[3].faulted, true);
   assert.equal(card.zones[4].rangeRatio, 2);
   assert.equal(card.zones[6].crosstalkPct, 80);
-  assert.deepEqual(card.summary, { red: 4, yellow: 1, green: 29, disabled: 0 });
+  assert.deepEqual(card.summary, { red: 4, yellow: 1, green: 29, disabled: 0, pending: 0 });
   for (const z of card.zones) assert.equal(z.grade, z.level);
   // Panel-wide noise → floating ground / thick gloves.
   const hum = M.evaluateCurvaIdle(

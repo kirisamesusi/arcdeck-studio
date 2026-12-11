@@ -5375,6 +5375,15 @@ html[data-theme="dark"] .com-change-row:nth-child(4) {
   color: var(--ad-on-candy);
   font: 700 12px Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
 }
+/* P2-02: drift / range are recoverable (yellow); an unexplained failure
+   stays neutral instead of implying a hardware fault. */
+.zd-faults li:is([data-reason="drift"], [data-reason="range"]) {
+  background: var(--ito-yellow);
+}
+.zd-faults li[data-reason="unknown"] {
+  background: var(--ito-none);
+  color: var(--muted);
+}
 
 /* ---- 34-zone health card ---- */
 .ch-level[data-level="none"] {
@@ -5508,6 +5517,13 @@ html[data-theme="dark"] .com-change-row:nth-child(4) {
 }
 .ch-cell[data-level="red"] {
   background: var(--ito-red);
+}
+/* P2-02: "未校准" (no trusted baseline yet) — neutral dashed, never red. */
+.ch-cell[data-level="pending"] {
+  border-style: dashed;
+  background: var(--ito-none);
+  color: var(--muted);
+  box-shadow: none;
 }
 .ch-cell:is([data-level="yellow"], [data-level="red"])::after {
   position: absolute;
@@ -5864,6 +5880,13 @@ html[data-theme="dark"] .ch-cell {
 }
 html[data-theme="dark"] .ch-cell[data-level="none"] {
   border-color: var(--dm-border);
+  box-shadow: none;
+}
+html[data-theme="dark"] .ch-cell[data-level="pending"],
+html[data-theme="dark"] .zd-faults li[data-reason="unknown"] {
+  border-color: var(--dm-border);
+  background: var(--ito-none);
+  color: var(--muted);
   box-shadow: none;
 }
 html[data-theme="dark"] .ch-cell:is([data-level="yellow"], [data-level="red"])::after {
