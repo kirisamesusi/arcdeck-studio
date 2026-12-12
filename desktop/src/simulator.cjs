@@ -70,7 +70,7 @@ class Simulator {
     b.writeUInt32LE(t, 0);
     b.writeUInt32LE(Math.floor(t / 5), 4);
     b.writeUInt32LE(3, 16);
-    b.writeUInt16LE(1 << (Math.floor(t / 600) % 10), 20);
+    b.writeUInt16LE(1 << (Math.floor(t / 600) % 14), 20);
     b[22] = 1 | (this.maintenance ? 2 : 0) | (this.dirty ? 4 : 0) |
       32 | (this.linkDirty ? 16 : 0);
     for (let i = 0; i < 34; i++) {
@@ -107,7 +107,7 @@ class Simulator {
               schema: 1,
               flash: 2097152,
               bootRole: 1,
-              inputPresenceMask: 1023,
+              inputPresenceMask: 0x3fff,
               lightingPolicy: 1,
               touchModel: 161,
               ioHid: 1,

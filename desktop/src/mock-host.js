@@ -12,6 +12,8 @@
 //   &scenario=prime-advanced-unsupported  optional PRIME reads are rejected
 //   &scenario=curva-fault  Curva ITO zero-drift fails on A4 + B5 (fault mask)
 //   &scenario=curva-nobase Curva ITO boots without a trusted Flash reference
+//   &scenario=curva-rebuild 11 latched zones on a replaced panel; no auto taps.
+//                           hint("curva-buttons", mask) drives physical key bits.
 //   &scenario=curva-old-fw Curva firmware without the P1/P2 extensions:
 //                        capabilities.curvaZoneDisable false, snapshot
 //                        curvaStream: null, curva-ito-status / zero-drift
@@ -219,7 +221,7 @@
   }
   const defaults = (curvaZero) => ({
     threshold: Array(34).fill(2000),
-    map: curvaZero ? [...UI().CURVA_LEGACY_MAP] : Array.from({ length: 34 }, (_, i) => i),
+    map: curvaZero ? [...UI().CURVA_ZERO_MAP] : Array.from({ length: 34 }, (_, i) => i),
     key: [26, 8, 7, 6, 27, 29, 4, 20, 58, 59, 60, 61, 62, 63],
     role: 1,
     activeHigh: 0,
@@ -387,6 +389,7 @@
     let current = null,
       pressed = null,
       curvaCal = false,
+      curvaButtons = 0,
       tapUntil = 0,
       liveTimer = null,
       streamTimer = null;
@@ -448,9 +451,13 @@
     // Curva ITO 稳星 state (docs/CURVA_ITO_ULTIMATE_SPEC.md §2): persisted
     // mode, trusted baseline / Flash reference and the zones the simulated
     // panel keeps failing a confirmed-empty calibration on.
+    const replacement = backend === "curva" && scenario === "curva-rebuild";
+    const oldPanelOffset = (ito, i) => ito.replaced && (i < 10 || i === 18) ? 5296 : 0;
     function newIto() {
       const base = Array.from({ length: 34 }, (_, i) => 14000 + i * 57);
+      if (replacement) base[18] = 41544;
       return {
+        replaced: replacement,
         mode: 2,
         savedMode: 2,
         haveBase: scenario !== "curva-nobase",
@@ -496,7 +503,7 @@
         base: [...ito.base],
         d: Array.from({ length: 34 }, (_, i) =>
           Math.round(
-            (ito.badZones.includes(i) ? 160 : 6) * Math.sin(t / 170 + i) +
+            oldPanelOffset(ito, i) + (ito.badZones.includes(i) ? 160 : 6) * Math.sin(t / 170 + i) +
               (pressed === i ? 3200 : 0),
           ),
         ),
@@ -756,7 +763,7 @@
       schema: 1,
       flash: 2097152,
       bootRole: board()?.role || 1,
-      inputPresenceMask: 1023,
+      inputPresenceMask: backend === "curva" && !oldCurvaFw ? 0x3fff : 1023,
       lightingPolicy: 1,
       ioHid: 1,
       nfc: 1,
@@ -775,8 +782,8 @@
       const t = Date.now() - start;
       // Multi-board scenarios: the simulated player keeps tapping MOCK2 only.
       const buttons =
-        count === 1
-          ? 1 << (Math.floor(t / 600) % 10)
+        replacement ? curvaButtons : count === 1
+          ? 1 << (Math.floor(t / 600) % (backend === "curva" && !oldCurvaFw ? 14 : 10))
           : Date.now() < tapUntil ||
               (current === "MOCK2" && Math.floor(t / 400) % 3 === 0)
             ? 1
@@ -800,6 +807,13 @@
       const baseArr = Array.from({ length: 34 }, (_, i) =>
         curva ? 14000 + i * 57 : 0,
       );
+      if (replacement) {
+        const { ito } = boardState();
+        config.map.forEach((ch, i) => {
+          baseArr[ch] = ito.base[i];
+          rawArr[ch] = ito.base[i] + oldPanelOffset(ito, i) + (pressed === i ? 3200 : 0);
+        });
+      }
       // Like the real host: the key is always present, null on old firmware
       // (and on boards without the Curva stream).
       const curvaStream = curva && !oldCurvaFw ? streamWindows(t) : null;
@@ -881,7 +895,8 @@
         // P2-02: firmware accepts threshold 65535 as "zone disabled" in every
         // touch mode (old firmware rewrites it to 65534 in ITO 稳星).
         capabilities:
-          backend === "curva" && !touchOnly() ? { curvaZoneDisable: !oldCurvaFw } : {},
+          backend === "curva" && !touchOnly()
+            ? { curvaZoneDisable: !oldCurvaFw, curvaRebuild: !oldCurvaFw } : {},
         config: touchOnly() ? null : structuredClone(boardState().config),
         prime: hasTouch()
           ? {
@@ -911,6 +926,7 @@
       cancelConfigPick?.();
       liveTimer = streamTimer = null;
       curvaCal = false;
+      curvaButtons = 0;
       pressed = null;
       // A picked PRIME image and a simulated tap belong to this session only.
       chosen = null;
@@ -1159,8 +1175,14 @@
             throw Error("零漂复位参数无效");
           if (arg?.saveRef !== undefined && typeof arg.saveRef !== "boolean")
             throw Error("零漂复位参数无效");
-          // A hand left on the panel fails that zone just like real firmware:
-          // every out-of-range zone is reported, none is written into base.
+          if (arg?.rebuild !== undefined && typeof arg.rebuild !== "boolean")
+            throw Error("重建基线参数无效");
+          if (arg?.rebuild && (oldCurvaFw || ito.mode !== 2))
+            throw Error("当前固件或触摸模式不支持重建基线");
+          if (curvaButtons || (ito.replaced && !arg?.rebuild))
+            throw Error("手台忙碌，请退出游戏并松开按键");
+          // Inject a changing touch as a range error. A truly steady press
+          // is NOT distinguishable from a new baseline on physical hardware.
           // A disabled zone (threshold 65535) is skipped by the firmware, so
           // it can never fail the calibration (and always reports code 0).
           const threshold = st.config.threshold;
@@ -1191,8 +1213,10 @@
             };
           ito.drift++;
           ito.base = oldBase.map((v, i) =>
-            threshold[i] === 65535 ? v : v + ((i + ito.drift) % 5) - 2,
+            threshold[i] === 65535 ? v
+              : replacement ? v + oldPanelOffset(ito, i) : v + ((i + ito.drift) % 5) - 2,
           );
+          ito.replaced = false;
           ito.haveBase = true;
           const savedRef = arg?.saveRef === true;
           if (savedRef) ito.refBase = [...ito.base];
@@ -1587,6 +1611,8 @@
       hint(kind, data) {
         if (kind === "press") pressed = Number.isInteger(data) ? data : null;
         if (kind === "curva-cal") curvaCal = !!data;
+        if (replacement && kind === "curva-buttons" && inRange(data, 0, 0x3fff))
+          curvaButtons = data;
         // Curva ITO fault injection:
         // { badZones?, gap8ms?, gap100ms?, haveBase?, faultCodes? }.
         if (kind === "curva-ito" && backend === "curva" && data && typeof data === "object") {

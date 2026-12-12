@@ -318,11 +318,13 @@
     );
   }
   // Logical zone → physical input, inverse of docs/reference/curva-legacy.ini.
-  // Factory wiring for blank Curva Zero v1; opt-in repair for saved boards.
+  // Keep this historical wiring unchanged for original INI imports.
   const CURVA_LEGACY_MAP = Object.freeze([
     32, 28, 23, 19, 15, 11, 6, 2, 33, 29, 24, 20, 16, 12, 7, 3, 27, 9,
     0, 30, 25, 21, 17, 13, 8, 4, 1, 31, 26, 22, 18, 14, 10, 5,
   ]);
+  // Curva Zero v1 current wiring exchanges just C2 (17) and E7 (32).
+  const CURVA_ZERO_MAP = Object.freeze(swapMapping(CURVA_LEGACY_MAP, 17, 10));
   // The snapshot's global flag can mean that only some channels have a base.
   function curvaSnapshotDelta(s, ch) {
     const base = s?.baseline?.[ch], raw = s?.raw?.[ch];
@@ -447,6 +449,27 @@
         82: "↑",
       }, usage) ?? "键码 " + usage
     );
+  }
+  // The original Curva Zero firmware scanned all 14 inputs but returned
+  // a hardcoded 8+2 mask. Do not extrapolate to unknown boards or PRIME.
+  function inputSupportMask(backend, info) {
+    const mask = info?.inputPresenceMask;
+    if (!Number.isInteger(mask)) return null;
+    if (backend === "curva" && info.product === "Curva RP2040-Zero" &&
+        info.psocLink === 1 && mask === 1023)
+      return 0x3fff;
+    return mask & 0x3fff;
+  }
+  function curvaInputSummary(reported, observed, prefs) {
+    const describe = (bits) =>
+      `${countBits(bits & 255)} 主键 / ${countBits((bits >>> 8) & 63)} 功能键`;
+    const manual = prefs.presenceMode === "manual";
+    return {
+      count: "本次按过 " + describe(observed),
+      hint: manual ? "手动显示 " + describe(prefs.manualMask)
+        : reported === null ? "未报告支持数量，未按过的键待验证"
+        : "支持 " + describe(reported) + "，未按过的键待验证",
+    };
   }
   function presence(reported, observed, prefs) {
     if (prefs.presenceMode === "manual") return prefs.manualMask & 0x3fff;
@@ -1046,6 +1069,12 @@
     };
     let message;
     if (error) message = `零漂复位失败：${options.errorText ?? error?.message ?? String(error)}`;
+    else if (ok && options.rebuild)
+      message = result.savedRef
+        ? "基线已重建并保存至 Flash。请断电重连，复核空载和按下、松开。"
+        : refNotSaved
+          ? "运行基线已重建，但 Flash 保存失败。请检查连接和空载状态后重试。"
+          : "基线已重建，仅本次上电有效。验证触摸正常后，再次空载勾选重建和写入 Flash。";
     else if (ok)
       message = result.savedRef
         ? "新基线已写入，Flash 可信空载参考已保存。"
@@ -2327,6 +2356,7 @@
     curvaDeltaDisplay,
     curvaSnapshotDelta,
     CURVA_LEGACY_MAP,
+    CURVA_ZERO_MAP,
     readCurvaReceive,
     saveCurvaReceive,
     thresholdRaw,
@@ -2348,6 +2378,8 @@
     keyUsage,
     keyName,
     presence,
+    inputSupportMask,
+    curvaInputSummary,
     countBits,
     triggerMask,
     focusZone,

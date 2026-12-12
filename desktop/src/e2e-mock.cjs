@@ -138,6 +138,8 @@ async function curvaRepair() {
   await open({ backend: "curva", scenario: "curva-old-fw" });
   await connect("MOCK1", "curva");
   await until("last && config && !__e2e.disabled('apply-psoc-baud')", "PSoC read-back");
+  assert.equal(await js("$('curva-zd-rebuild-choice').hidden"), true);
+  assert.equal(await js("activeMask()"), 0x3fff, "known legacy 8+2 misreport");
   // Exercise the real view, not just model helpers: missing ≠ saturated.
   assert.deepEqual(await js(`(() => {
     const sample = structuredClone(last);
@@ -160,6 +162,11 @@ async function curvaRepair() {
   await until("!busy && draft.map[0] === 32", "mapping preset");
   assert.deepEqual(await js("[draft.map[7], draft.map[18], $('threshold-0').value]"), [2, 0, "187"]);
   assert.deepEqual(await js("api.call('action', 'read')"), before, "preset must only stage a draft");
+  assert.deepEqual(await js("[draft.map[17], draft.map[32]]"), [10, 9]);
+  await js("$('map-17').value = '9'; $('map-17').dispatchEvent(new Event('change'))");
+  assert.deepEqual(await js("[draft.map[17], draft.map[32]]"), [9, 10], "historical wiring opt-in");
+  await js("$('curva-preset-map').click()");
+  await until("!busy && draft.map[17] === 10", "current wiring draft");
   await js(`document.querySelector('button[data-page="advanced"]').click();
     $("psoc-format").value = "1";
     $("psoc-baud").value = "230400";
@@ -181,6 +188,50 @@ async function curvaRepair() {
   await until("!busy && __e2e.value('map-0') === '32'", "saved mapping");
   assert.equal(await js("__e2e.value('threshold-0')"), "187");
   assert.equal(await js("__e2e.value('psoc-baud')"), "230400");
+}
+
+async function curvaReplacement() {
+  await open({ backend: "curva", scenario: "curva-rebuild" });
+  await connect("MOCK1", "curva");
+  await until("last && !busy && !__e2e.disabled('curva-zero-drift-btn')", "panel snapshot");
+  assert.equal(await js("last.active.filter(Boolean).length"), 11);
+  assert.match(await js("__e2e.text('presence-hint')"), /支持 8 主键 . 6 功能键/);
+  const seen = () => js("__e2e.text('stat-inputs')");
+  assert.equal(await seen(), "本次按过 0 主键 / 0 功能键");
+  for (const [bits, all] of [[0x2001, false], [0, false], [0x2001, false],
+                             [0, false], [0x3fff, true], [0, true]]) {
+    await js(`api.hint("curva-buttons", ${bits})`);
+    await until(`last.buttons === ${bits}`, "button snapshot");
+    assert.equal(await seen(), all
+      ? "本次按过 8 主键 / 6 功能键" : "本次按过 1 主键 / 1 功能键");
+  }
+  await js("$('disconnect').click()");
+  await until("!connected && !busy", "disconnect");
+  await connect("MOCK1", "curva");
+  await until("last && !busy && !__e2e.disabled('curva-zero-drift-btn')", "new connection");
+  assert.equal(await seen(), "本次按过 0 主键 / 0 功能键");
+
+  await js("$('curva-zero-drift-btn').click(); $('curva-zd-start').click()");
+  await until("$('curva-zero-drift-dialog').dataset.phase === 'fail'", "ordinary busy guard");
+  assert.match(await js("__e2e.text('curva-zd-result-text')"), /忙碌.*勾选重建/);
+  await js("$('curva-zd-save-ref').click(); $('curva-zd-rebuild').click()");
+  assert.equal(await js("$('curva-zd-save-ref').checked"), false, "no inherited Flash opt-in");
+  await js("$('curva-zd-start').click()");
+  assert.equal(await js("$('curva-zero-drift-dialog').dataset.phase"), "counting");
+  assert.equal(await js("$('curva-zd-rebuild').disabled && $('curva-zd-save-ref').disabled"), true);
+  await until("$('curva-zero-drift-dialog').dataset.phase === 'ok' && !last.active.some(Boolean)", "RAM rebuild");
+  assert.match(await js("__e2e.text('curva-zd-result-text')"), /仅本次上电/);
+  assert.equal(await js("$('curva-zd-rebuild').checked"), false);
+  assert.equal((await js("api.call('action','curva-ito-status')")).refBase[18], 41544);
+  await js("$('curva-zd-rebuild').click(); $('curva-zd-save-ref').click(); $('curva-zd-start').click(); $('curva-zd-cancel').click()");
+  await until("!curvaZd && !$('curva-zero-drift-dialog').open", "cancel countdown");
+  await js("$('curva-zero-drift-btn').click()");
+  assert.equal(await js("$('curva-zd-rebuild').checked || $('curva-zd-save-ref').checked"), false);
+  await js("$('curva-zd-rebuild').click(); $('curva-zd-save-ref').click(); $('curva-zd-start').click()");
+  await until("$('curva-zero-drift-dialog').dataset.phase === 'ok'", "explicit Flash save");
+  assert.match(await js("__e2e.text('curva-zd-result-text')"), /保存至 Flash/);
+  assert.equal((await js("api.call('action','curva-ito-status')")).refBase[18], 46840);
+  assert.equal(await js("document.querySelector('footer > span:first-of-type').textContent"), await js("M.STUDIO_VERSION"));
 }
 
 async function dualOneP() {
@@ -243,9 +294,10 @@ app.whenReady().then(async () => {
   try {
     await backends();
     await curvaRepair();
+    await curvaReplacement();
     await dualOneP();
     await diy();
-    console.log("E2E PASS: four backends (visibility, disabled, focus, statistics), Curva receive + preset, dual-1P wizard, DIY pairing");
+    console.log("E2E PASS: four backends (visibility, disabled, focus, statistics), Curva receive + presets, panel rebuild, 8+6 inputs, dual-1P wizard, DIY pairing");
     app.exit(0);
   } catch (error) {
     console.error(error);

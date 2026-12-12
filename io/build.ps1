@@ -2,7 +2,8 @@ param(
     [string] $Zig = 'zig',
     [string] $Output = (Join-Path $PSScriptRoot 'out'),
     [string] $NativeOutput,
-    [switch] $TestOnly
+    [switch] $TestOnly,
+    [switch] $TestBuild
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,6 +51,7 @@ $resource = Join-Path (Resolve-Path -LiteralPath $Output) 'studio.res'
 if ($LASTEXITCODE) { throw 'ArcDeck Studio resource build failed' }
 $studioFlags = @('-municode', '-Wl,--subsystem,windows', '-fms-extensions', '-fexperimental-library',
     '-isystem', (Join-Path $sdk 'include'), '-I', (Join-Path $PSScriptRoot 'webview2_compat'))
+if ($TestBuild) { $studioFlags += '-DARCDECK_TEST_BUILD=1' }
 $studioLibraries = $serviceLibraries + @('-lole32', '-luuid', '-lcomctl32', '-lshell32')
 & $Zig @buildFlags @studioFlags @common @services @updateSources $inflate @studio $resource @studioLibraries '-o' (Join-Path $Output 'ArcDeckStudio.exe')
 if ($LASTEXITCODE) { throw 'ArcDeck Studio build failed' }

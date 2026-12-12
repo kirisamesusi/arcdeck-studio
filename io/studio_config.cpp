@@ -262,7 +262,38 @@ CurvaTouchTelemetry decode_curva_telemetry(std::span<const uint8_t> bytes, const
     {"base", decode_curva_samples(bytes.subspan(header, curva_base_size), map)},
     {"d", decode_curva_samples(bytes.subspan(header + curva_base_size, curva_base_size), map)},
     {"refBase", decode_curva_samples(bytes.subspan(header + 2 * curva_base_size, curva_base_size), map)}},
-    bool(bytes[3] & 8)};
+    bool(bytes[3] & 8), bool(bytes[3] & 16), bool(bytes[3] & 32)};
+}
+
+bool curva_rebuild_supported(uint32_t capabilities) {
+  constexpr uint32_t required = curva_extended_telemetry | curva_touch_rebuild;
+  return (capabilities & required) == required;
+}
+
+Bytes curva_calibration_request(uint32_t capabilities, bool rebuild) {
+  if (!rebuild) return {1};
+  if (!curva_rebuild_supported(capabilities))
+    throw std::runtime_error("当前固件不支持换膜后重建基线，请更新 Curva 固件");
+  return {1, 1};
+}
+
+bool curva_calibration_confirmed(const CurvaTouchTelemetry &result, bool rebuild) {
+  if (!rebuild) return result.confirmed;
+  const auto &status = result.status;
+  const auto &codes = status.get("faultCodes");
+  if (!result.rebuild || status.get("mode").integer() != 2 ||
+      status.get("calibrating").boolean() || codes.null())
+    throw std::runtime_error("未收到本次稳星重建结果，请重新检查设备；未请求写入 Flash");
+  if (result.interrupted)
+    throw std::runtime_error("重建已中止，未更改基线。请退出游戏、松开按键并保持连接");
+  // A faulty frame can arrive between the 16th sample and our poll.
+  // Never promote a stale confirmation to Flash in that case.
+  if (result.confirmed && (!status.get("haveBase").boolean() ||
+      !status.get("faultZones").array().empty() ||
+      std::any_of(codes.array().begin(), codes.array().end(),
+                  [](const Json &v) { return v.integer() != 0; })))
+    throw std::runtime_error("采样后触摸状态异常，未请求写入 Flash。请检查分区诊断后重试");
+  return result.confirmed;
 }
 
 Json preferences(const Json &value) {

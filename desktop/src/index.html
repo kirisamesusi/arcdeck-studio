@@ -373,7 +373,7 @@
               ><span><i class="legend-on"></i>触摸触发</span
               ><span data-cap="keys idle"
                 ><i class="legend-button"></i>按键按下</span
-              ><span data-cap="!touch-prime"
+              ><span id="input-legend" data-cap="!touch-prime"
                 >虚线：已识别按键 · 区域下方：灵敏度 · 上方：实时强度</span
               ><span data-cap="touch-prime"
                 >区域下方：阈值 · 上方：整形后实时 Level（0～255）</span
@@ -482,8 +482,8 @@
           </div>
           <div class="config-general">
             <button id="curva-preset-map" class="edit" data-cap="touch-curva" disabled
-              title="只替换映射草稿，不改灵敏度。适用于 A1 接 CH32、A8 接 CH2、D1 接 CH0 的参考排线。">
-              载入 curva.ini 映射
+              title="只替换映射草稿，不改灵敏度。Curva Zero：C2 接 CH10，E7 接 CH9。旧排线请把 C2 改回 9 自动对换。">
+              载入 Curva Zero 映射
             </button>
             <div class="hint" data-cap="!touch-prime">
               输入已有的物理通道时，自动交换两个分区的映射。<br />灵敏度
@@ -2620,12 +2620,16 @@
           <strong id="curva-zd-prompt" role="status" aria-live="assertive"
             >请双手离开面板</strong
           >
-          <p class="hint">
-            倒计时结束后固件确认 16 帧空载才写入新基线；任一区 16 帧极差超过
-            T/2 即判为失败并保留旧基线。
+          <p class="hint" id="curva-zd-hint">
+            3 秒后采集 16 帧。请移开手和物品，所有启用分区的读数都必须有效、稳定。
           </p>
         </div>
       </div>
+      <label id="curva-zd-rebuild-choice" class="zd-save-ref" hidden
+        ><input id="curva-zd-rebuild" type="checkbox" disabled /><span
+          >换膜 / 换主控后重建基线：我已确认接线完整，面板完全空载</span
+        ></label
+      >
       <label class="zd-save-ref"
         ><input id="curva-zd-save-ref" type="checkbox" disabled /><span
           >同时写入 Flash 可信空载参考（发货 / 换线后再勾选）</span

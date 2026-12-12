@@ -76,10 +76,11 @@ void config_defaults(Config *c) {
 void config_boot_wiring(Config *c, const char *target, bool saved) {
   if (saved || !target || strcmp(target, "arcdeck-curva-zero-v1"))
     return;
-  // Inverse of [TouchSheet] in docs/reference/curva-legacy.ini.
+  // Current Curva Zero harness: inverse of the historical [TouchSheet]
+  // except C2 -> CH10 and E7 -> CH9. UART frame order stays physical.
   static const uint8_t curva_zero_map[CHANNELS] = {
-      32, 28, 23, 19, 15, 11, 6, 2, 33, 29, 24, 20, 16, 12, 7, 3, 27, 9,
-      0, 30, 25, 21, 17, 13, 8, 4, 1, 31, 26, 22, 18, 14, 10, 5};
+      32, 28, 23, 19, 15, 11, 6, 2, 33, 29, 24, 20, 16, 12, 7, 3, 27, 10,
+      0, 30, 25, 21, 17, 13, 8, 4, 1, 31, 26, 22, 18, 14, 9, 5};
   memcpy(c->map, curva_zero_map, sizeof c->map);
 }
 #endif
@@ -257,6 +258,7 @@ bool touch_configure_mode(Touch *t, const Config *c, const TouchSettings *s,
   t->mode = mode;
   t->calibrated = t->have_base = t->have_confirmed = false;
   t->cal_succeeded = t->cal_blocked = false;
+  t->cal_rebuild = t->cal_interrupted = false;
   t->calibrating = t->cal_retry = false;
   t->base_sources = t->pending_sources = t->confirmed_sources = 0;
   t->stream_seen = t->stream_lost = false;
@@ -282,6 +284,7 @@ bool touch_configure_mode(Touch *t, const Config *c, const TouchSettings *s,
 void touch_start_calibration(Touch *t, uint32_t now) {
   touch_release(t);
   t->have_confirmed = t->cal_succeeded = t->cal_retry = false;
+  t->cal_rebuild = t->cal_interrupted = false;
   t->confirmed_sources = 0;
   clear_cal_faults(t);
   if (t->disabled_mask != ALL_ZONES)
@@ -289,7 +292,9 @@ void touch_start_calibration(Touch *t, uint32_t now) {
 }
 static void cal_failed(Touch *t) {
   t->calibrating = false;
-  if (t->cal_retry)
+  // A replacement panel must not replace a working RAM baseline with an
+  // older Flash reference on failure. No source is changed until frame 16.
+  if (t->cal_retry || t->cal_rebuild)
     return;
   if (have_ref(t)) {
     restore_reference(t);
@@ -309,16 +314,30 @@ static void cal_timeout(Touch *t) {
 }
 bool touch_reference_for_save(const Touch *t, const Config *c,
                               TouchSettings *next) {
-  if (!t->have_confirmed)
+  if (!t->have_confirmed ||
+      (t->cal_rebuild && (!t->stream_seen || t->stream_lost ||
+                          t->gap_broken || !touch_idle(t))))
     return false;
   TouchSettings candidate = *next;
   bool updated = false;
   for (unsigned i = 0; i < CHANNELS; i++) {
     unsigned p = c->map[i];
-    if (zone_disabled(t, c, i) || !(t->confirmed_sources & zone_bit(p)))
+    if (zone_disabled(t, c, i))
       continue;
+    if (!(t->confirmed_sources & zone_bit(p))) {
+      if (t->cal_rebuild)
+        return false;
+      continue;
+    }
     if (!reference_valid(t->confirmed_base[p]))
       return false;
+    if (t->cal_rebuild) {
+      // Entering maintenance clears active bits; check the live signal too.
+      int32_t d = (int32_t)t->raw[p] * TOUCH_Q8 - t->confirmed_base[p];
+      int32_t half = (int32_t)(c->threshold[i] / 2u) * TOUCH_Q8;
+      if (!raw_valid(t->raw[p]) || d < -half || d > half)
+        return false;
+    }
     candidate.ref_base[p] = t->confirmed_base[p];
     updated = true;
   }
@@ -341,6 +360,40 @@ static uint8_t next_slow_intervals(const Touch *t, uint32_t now) {
 static uint32_t gap_limit(bool slow) {
   return slow ? SLOW_GAP_MS : FAST_GAP_MS;
 }
+bool touch_idle(const Touch *t) {
+  for (unsigned i = 0; i < CHANNELS; i++)
+    if (t->active[i])
+      return false;
+  return true;
+}
+uint8_t touch_calibration_request(Touch *t, uint32_t now, bool busy,
+                                  const uint8_t *request, size_t len, uint8_t *out) {
+  // cmd29: keep empty and {1} protected. Only the exact {1,1} ITO
+  // request may disregard active bits computed against the previous panel.
+  bool rebuild = len == 2 && request[0] == 1 && request[1] == MGMT_CAL_REBUILD;
+  if (rebuild ? t->mode != TOUCH_ITO : len && (len != 1 || request[0] != 1))
+    return 2;
+  if (busy || (!rebuild && !touch_idle(t)) || (t->calibrating && !t->cal_retry))
+    return 3;
+  if (rebuild && (t->disabled_mask == ALL_ZONES || !t->stream_seen ||
+                  t->stream_lost || t->gap_broken ||
+                  now - t->stream_ms > gap_limit(t->slow_intervals == SLOW_LOCK_INTERVALS)))
+    return 4;
+  if (len)
+    touch_encode_base(t, out);
+  touch_start_calibration(t, now);
+  t->cal_rebuild = rebuild;
+  if (rebuild)
+    t->recovery_history.count = 0;
+  return 0;
+}
+void touch_interrupt_rebuild(Touch *t) {
+  if (t->calibrating && t->cal_rebuild) {
+    t->cal_interrupted = true;
+    t->processed_frames = t->frames; // Discard an already decoded final frame.
+    cal_failed(t);
+  }
+}
 void touch_poll(Touch *t, uint32_t now) {
   bool slow = t->slow_intervals == SLOW_LOCK_INTERVALS;
   if (t->stream_seen) {
@@ -352,6 +405,8 @@ void touch_poll(Touch *t, uint32_t now) {
     }
     if (gap > gap_limit(slow) && !t->gap_broken) {
       t->gap_broken = true;
+      if (t->calibrating && t->cal_rebuild)
+        cal_timeout(t);
       t->recovery_history.count = 0;
       t->cal_n = 0;
       memset(t->below, 0, sizeof t->below);
@@ -544,7 +599,9 @@ void touch_telemetry_view(const Touch *t, uint8_t out[TOUCH_TELEMETRY_SIZE],
   out[1] = touch_has_base(t);
   out[2] = t->calibrating;
   out[3] = (have_ref(t) ? 1 : 0) | (t->cal_retry ? 2 : 0) |
-           (t->cal_blocked ? 4 : 0) | (t->have_confirmed ? 8 : 0);
+           (t->cal_blocked ? 4 : 0) | (t->have_confirmed ? 8 : 0) |
+           (t->cal_rebuild ? MGMT_CAL_WAS_REBUILD : 0) |
+           (t->cal_interrupted ? MGMT_CAL_INTERRUPTED : 0);
   wr32(out + 4, (uint32_t)t->cal_fault_mask);
   wr32(out + 8, (uint32_t)(t->cal_fault_mask >> 32));
   wr32(out + 12, t->gap_8ms_count);
@@ -570,6 +627,8 @@ static uint8_t touch_fault_code(const Touch *t, const Config *c, unsigned zone) 
   uint8_t code = t->cal_fault_code[zone];
   if (t->stream_lost || code == TOUCH_FAULT_TIMEOUT)
     return TOUCH_FAULT_TIMEOUT;
+  if (t->cal_rebuild && code)
+    return code;
   unsigned p = c->map[zone];
   if ((t->pending_sources & zone_bit(p)) ||
       (t->mode == TOUCH_ITO && t->stream_seen && !raw_valid(t->raw[p])))
@@ -835,6 +894,13 @@ void touch_tick(Touch *t, const Config *c, uint32_t now) {
   if (t->processed_frames == t->frames)
     return;
   t->processed_frames = t->frames;
+  // Freeze recovery and baseline tracking for the whole rebuild, including
+  // a frame which caused touch_poll to abort it. Commit all sources or none.
+  if (collecting && t->cal_rebuild) {
+    if (t->calibrating)
+      calibrate_frame(t, c, now);
+    return;
+  }
   if (t->pending_sources & ~t->disabled_sources)
     recover_references(t, c);
   if (t->calibrating)

@@ -85,7 +85,7 @@ function defaults(target) {
   return {
     threshold: Array(34).fill(2000),
     map: target === "arcdeck-curva-zero-v1"
-      ? [...require("./ui-model.js").CURVA_LEGACY_MAP]
+      ? [...require("./ui-model.js").CURVA_ZERO_MAP]
       : Array.from({ length: 34 }, (_, i) => i),
     key: [26, 8, 7, 6, 27, 29, 4, 20, 58, 59, 60, 61, 62, 63],
     role: 1,

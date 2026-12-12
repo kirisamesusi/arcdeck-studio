@@ -16,15 +16,20 @@ async function board(t) {
   return { device, action: device.action.bind(device), sim: device.transport };
 }
 
-test("Curva: firmware default and preset invert TouchSheet exactly, full import still imports thresholds", () => {
+test("Curva: current harness swaps only C2/E7, historical TouchSheet import stays exact", () => {
   const text = fs.readFileSync(path.join(__dirname, "../docs/reference/curva-legacy.ini"), "utf8");
   const original = defaults();
   const { config } = parseConfigFile(text, original);
   assert.deepEqual(config.map, M.CURVA_LEGACY_MAP);
   const source = fs.readFileSync(path.join(__dirname, "../firmware/src/core.c"), "utf8");
   const firmware = source.match(/curva_zero_map\[CHANNELS\]\s*=\s*\{([^}]+)\}/);
-  assert.deepEqual(firmware[1].split(",").map(Number), config.map);
-  assert.deepEqual(defaults("arcdeck-curva-zero-v1").map, config.map);
+  const current = M.CURVA_ZERO_MAP;
+  assert.deepEqual([config.map[17], config.map[32]], [9, 10]);
+  assert.deepEqual([current[17], current[32]], [10, 9]);
+  assert.deepEqual(current.flatMap((v, i) => v !== config.map[i] ? [i] : []), [17, 32]);
+  assert.deepEqual(M.swapMapping(current, 17, 9), config.map);
+  assert.deepEqual(firmware[1].split(",").map(Number), current);
+  assert.deepEqual(defaults("arcdeck-curva-zero-v1").map, current);
   assert.deepEqual(defaults("arcdeck-prime-keys-v1").map, original.map);
   assert.equal(new Set(config.map).size, 34);
   assert.deepEqual([config.map[0], config.map[7], config.map[18]], [32, 2, 0]);
@@ -35,7 +40,7 @@ test("Curva: firmware default and preset invert TouchSheet exactly, full import 
 test("Curva: simulator and browser report RAW on the correct physical channel", async (t) => {
   const { action, sim } = await board(t);
   const config = await action("read");
-  assert.deepEqual(config.map, M.CURVA_LEGACY_MAP);
+  assert.deepEqual(config.map, M.CURVA_ZERO_MAP);
   assert.deepEqual(sim.saved.map, config.map);
   function check(frame, map) {
     const zone = frame.active.indexOf(true);
@@ -191,4 +196,82 @@ test("Curva: stale final read-back or dirty flag after both ACKs cannot report s
       return result;
     }, 1, 222222), /最终核对失败/);
   }
+});
+
+test("Curva: 8+6 is support, not evidence of attached switches; honor manual display", async (t) => {
+  const prefs = M.preferences();
+  const old = { product: "Curva RP2040-Zero", psocLink: 1, inputPresenceMask: 1023 };
+  assert.equal(M.inputSupportMask("curva", old), 0x3fff);
+  assert.equal(M.inputSupportMask("prime-combo", old), 1023);
+  assert.equal(M.inputSupportMask("curva", { ...old, product: "unknown" }), 1023);
+  assert.equal(M.inputSupportMask("curva", { ...old, psocLink: 0 }), 1023);
+  assert.equal(M.inputSupportMask("curva", {}), null);
+  assert.equal(M.inputSupportMask("curva", { ...old, inputPresenceMask: 3 }), 3);
+  assert.deepEqual(M.curvaInputSummary(0x3fff, 0, prefs), {
+    count: "本次按过 0 主键 / 0 功能键", hint: "支持 8 主键 / 6 功能键，未按过的键待验证",
+  });
+  assert.equal(M.curvaInputSummary(0x3fff, 0x3fff, prefs).count, "本次按过 8 主键 / 6 功能键");
+  const manual = { ...prefs, presenceMode: "manual", manualMask: 0x101 };
+  assert.deepEqual(M.curvaInputSummary(0x3fff, 0x2000, manual), {
+    count: "本次按过 0 主键 / 1 功能键", hint: "手动显示 1 主键 / 1 功能键",
+  });
+  assert.equal(M.presence(0x3fff, 0x2000, manual), 0x101);
+  const { device } = await board(t);
+  assert.equal(device.info.inputPresenceMask, 0x3fff);
+  for (const backend of ["curva", "prime-keys-only", "prime-combo"]) {
+    const host = Mock.create({ backend, emit() {} });
+    t.after(host.dispose);
+    const state = await host.handle("connect", ["MOCK1"]);
+    assert.equal(state.info.inputPresenceMask, backend === "curva" ? 0x3fff : 1023);
+  }
+});
+
+test("Curva: replacement mock, explicit rebuild, per-zone failure, RAM and Flash are independent", async (t) => {
+  const host = Mock.create({ backend: "curva", scenario: "curva-rebuild", emit() {} });
+  t.after(host.dispose);
+  const state = await host.handle("connect", ["MOCK1"]);
+  const action = (name, arg) => host.handle("action", [name, arg]);
+  const run = (arg) => action("curva-zero-drift", arg);
+  const current = () => action("curva-ito-status");
+  const initial = await action("snapshot");
+  assert.equal(state.capabilities.curvaRebuild, true);
+  assert.equal(initial.active.filter(Boolean).length, 11);
+  assert.deepEqual([initial.raw[0], initial.baseline[0], initial.buttons], [46840, 41544, 0]);
+  await assert.rejects(run({ saveRef: true }), /忙碌/);
+  await assert.rejects(run({ rebuild: 1 }), /参数无效/);
+  host.hint("curva-buttons", 1 << 13);
+  await assert.rejects(run({ rebuild: true }), /忙碌/);
+  host.hint("curva-buttons", 0);
+  const faultCodes = Array(34).fill(0);
+  faultCodes[18] = 2;
+  host.hint("curva-ito", { faultCodes });
+  const failed = await run({ rebuild: true, saveRef: true });
+  assert.deepEqual([failed.ok, failed.savedRef, failed.faultZones], [false, false, [18]]);
+  assert.equal(failed.faultCodes[18], 2);
+  assert.deepEqual(failed.oldBase, failed.newBase);
+  assert.deepEqual((await current()).refBase, failed.oldBase);
+  host.hint("curva-ito", { faultCodes: null });
+  const ram = await run({ rebuild: true });
+  assert.deepEqual([ram.ok, ram.savedRef, ram.oldBase[18], ram.newBase[18]], [true, false, 41544, 46840]);
+  assert.equal((await action("snapshot")).active.some(Boolean), false);
+  assert.equal((await current()).refBase[18], 41544);
+  assert.match(M.curvaZeroDriftOutcome(ram, { rebuild: true }).message, /仅本次上电/);
+  assert.match(M.curvaZeroDriftOutcome(ram, { rebuild: true, saveRef: true }).message, /Flash 保存失败/);
+  const saved = await run({ rebuild: true, saveRef: true });
+  assert.equal(saved.savedRef, true);
+  assert.equal((await current()).refBase[18], 46840);
+  assert.deepEqual(await action("read"), state.config);
+  for (const mode of [0, 1]) {
+    await action("curva-ito-mode", { mode });
+    await assert.rejects(run({ rebuild: true }), /不支持重建/);
+  }
+});
+
+test("Curva: no speculative rebuild on an older host/board pair", async (t) => {
+  const host = Mock.create({ backend: "curva", scenario: "curva-old-fw", emit() {} });
+  t.after(host.dispose);
+  const state = await host.handle("connect", ["MOCK1"]);
+  assert.equal(state.capabilities.curvaRebuild, false);
+  await assert.rejects(host.handle("action", ["curva-zero-drift", { rebuild: true }]), /不支持重建/);
+  assert.equal((await host.handle("action", ["curva-zero-drift", { saveRef: false }])).ok, true);
 });

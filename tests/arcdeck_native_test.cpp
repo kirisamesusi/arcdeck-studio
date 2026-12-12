@@ -220,6 +220,41 @@ void test_curva_telemetry() {
   codes[33] = 4;
   expected["faultCodes"] = codes;
   assert(decoded_ext.confirmed && decoded_ext.status.dump() == expected.dump());
+
+  // No legacy/reduced-capability command probes and no fallback to an
+  // ordinary zero drift (which would mis-handle a latched touch).
+  for (const auto caps : {0u, 1u, 2u, 3u, 4u, 6u}) {
+    assert(curva_calibration_request(caps, false) == Bytes{1});
+    assert(rejected([&] { curva_calibration_request(caps, true); }));
+  }
+  assert(curva_calibration_request(7, true) == (Bytes{1, 1}));
+  assert(!decoded.rebuild && !decoded_ext.interrupted);
+  assert(curva_calibration_confirmed(decoded, false));
+  assert(rejected([&] { curva_calibration_confirmed(decoded_ext, true); }));
+  auto rebuild = Bytes(extended.size());
+  rebuild[0] = 2;
+  rebuild[1] = 1;
+  rebuild[3] = 16;
+  const auto check = [&] {
+    return curva_calibration_confirmed(decode_curva_telemetry(rebuild, map), true);
+  };
+  assert(!check());
+  rebuild[3] = 16 | 8;
+  assert(check());
+  rebuild.back() = 1;
+  assert(rejected(check));
+  rebuild.back() = 0;
+  rebuild[4] = 1;
+  assert(rejected(check));
+  rebuild[4] = 0;
+  rebuild[3] = 16 | 32;
+  assert(rejected(check));
+  rebuild[3] = 16 | 8;
+  rebuild[2] = 1;
+  assert(rejected(check));
+  rebuild[2] = 0;
+  rebuild[0] = 0;
+  assert(rejected(check));
   assert(rejected([&] { decode_curva_telemetry(std::span(extended).first(extended.size() - 1), map); }));
   extended.back() = 0x51;
   assert(rejected([&] { decode_curva_telemetry(extended, map); }));

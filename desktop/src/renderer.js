@@ -431,6 +431,9 @@ function updateControls() {
   $("curva-zd-start").disabled =
     !itoReady || busy || zdRunning || !!last?.game;
   $("curva-zd-save-ref").disabled = !itoReady || busy || zdRunning;
+  const allowRebuild = itoReady && connCaps.curvaRebuild === true && curvaItoStatus.mode === 2;
+  $("curva-zd-rebuild-choice").hidden = !allowRebuild;
+  $("curva-zd-rebuild").disabled = !allowRebuild || busy || zdRunning || !!last?.game;
   $("curva-cal-track").hidden = optimiser?.mode !== "curva";
   document.querySelectorAll('input[name="curva-cal-track"]').forEach(
     (radio) =>
@@ -1749,10 +1752,11 @@ function renderFunctionKeys() {
   renderKeys();
 }
 function renderPresence() {
-  const mask = activeMask();
+  const mask = activeMask(),
+    curva = connected && backend === "curva" ? M.curvaInputSummary(reportedPresence, observedPresence, prefs) : null;
   text(
     "stat-inputs",
-    connected
+    curva ? curva.count : connected
       ? M.countBits(mask & 255) +
           " 个按键 / " +
           M.countBits(mask >> 8) +
@@ -1761,7 +1765,7 @@ function renderPresence() {
   );
   text(
     "presence-hint",
-    !connected
+    curva ? curva.hint : !connected
       ? "连接后识别"
       : prefs.presenceMode === "manual"
         ? "手动指定"
@@ -4836,10 +4840,15 @@ function onConnection(s) {
   lightingStatus =
     connected && s.info ? { supported: s.info.lightingPolicy === 1 } : null;
   sim = !!s.sim;
-  reportedPresence =
-    connected && Number.isInteger(s.info?.inputPresenceMask)
-      ? s.info.inputPresenceMask
-      : null;
+  reportedPresence = connected ? M.inputSupportMask(backend, s.info) : null;
+  text("input-legend", backend === "curva"
+    ? "虚线：显示的主键位 · 区域下方：灵敏度 · 上方：实时强度"
+    : "虚线：已识别按键 · 区域下方：灵敏度 · 上方：实时强度");
+  $("presence-mode").querySelector('option[value="manual"]').textContent =
+    backend === "curva" ? "手动指定显示的输入" : "手动指定已连接输入";
+  text("presence-detail", backend === "curva"
+    ? "自动显示主控支持的输入。本次按过只统计收到的按键信号；未按过不代表未接线。手动指定只影响显示。"
+    : "优先使用设备报告的连接信息；没有报告时，首次按下后识别。");
   observedPresence = 0;
   received = 0;
   last = null;
@@ -5204,7 +5213,6 @@ function render(s) {
   const curva = caps.has("touch-curva");
   const fresh =
     connected && curva && Date.now() - received < 500 && s.psocOnline;
-  observedPresence |= s.buttons;
   if (curva) text("stat-link", !fresh ? "已断开" : s.calibrated ? "已连接" : "已连接 · 待校准");
   text("stat-frames", s.frames);
   text("stat-errors", s.errors + " / " + s.overflow);
@@ -5317,6 +5325,9 @@ function snapshot(s) {
   const gameChanged = !!s.game !== !!last?.game;
   received = Date.now();
   last = s;
+  // Count distinct physical input bits only on incoming snapshots, never
+  // on a UI repaint, touch hit or keyboard binding. Reset on every connection.
+  if (Number.isInteger(s.buttons)) observedPresence |= s.buttons & 0x3fff;
   render(s);
   if (backend === "curva") ingestCurvaStream(s.curvaStream);
   if (primeTest?.curva) renderCurvaTestLevels();
@@ -6145,9 +6156,24 @@ function stopCurvaZeroDrift() {
   $("curva-zero-drift-countdown").hidden = true;
   controls();
 }
+function resetCurvaZdOptions() {
+  $("curva-zd-rebuild").checked = $("curva-zd-save-ref").checked = false;
+  updateCurvaZdHint();
+}
+function updateCurvaZdHint() {
+  text("curva-zd-hint", $("curva-zd-rebuild").checked
+    ? "将忽略旧基线产生的触发，重新采集 16 帧。持续按住也可能被学成空载，请移开双手和物品。"
+    : "3 秒后采集 16 帧。请移开手和物品，所有启用分区的读数都必须有效、稳定。");
+}
+$("curva-zd-rebuild").addEventListener("change", () => {
+  // Never carry a Flash opt-in from one calibration path to the other.
+  $("curva-zd-save-ref").checked = false;
+  updateCurvaZdHint();
+});
 function openCurvaZeroDrift() {
   if (!curvaItoStatus) return;
   stopCurvaZeroDrift();
+  resetCurvaZdOptions();
   setCurvaZdPhase("idle", "准备", "请双手离开面板");
   renderCurvaZdCount(3);
   $("curva-zd-result").hidden = true;
@@ -6160,7 +6186,9 @@ function openCurvaZeroDrift() {
 function startCurvaZeroDrift() {
   const dialog = $("curva-zero-drift-dialog");
   if (!dialog.open || curvaZd || busy || !curvaItoStatus || last?.game) return;
-  const session = { timer: null, remaining: 3 },
+  const rebuild = $("curva-zd-rebuild").checked;
+  if (rebuild && (connCaps.curvaRebuild !== true || curvaItoStatus.mode !== 2)) return;
+  const session = { timer: null, remaining: 3, rebuild, saveRef: $("curva-zd-save-ref").checked },
     epoch = editEpoch;
   curvaZd = session;
   $("curva-zd-result").hidden = true;
@@ -6182,16 +6210,18 @@ function startCurvaZeroDrift() {
 async function runCurvaZeroDrift(session, epoch) {
   setCurvaZdPhase("sampling", "采样中", "正在确认 16 帧空载…");
   controls();
-  const saveRef = $("curva-zd-save-ref").checked;
+  const { saveRef, rebuild } = session;
   let result = null,
     error = null;
   try {
-    result = await api.call("action", "curva-zero-drift", { saveRef });
+    result = await api.call("action", "curva-zero-drift",
+      rebuild ? { saveRef, rebuild: true } : { saveRef });
   } catch (e) {
     error = e;
   }
   if (curvaZd !== session || epoch !== editEpoch) return;
   stopCurvaZeroDrift();
+  resetCurvaZdOptions();
   // P2-02: per-zone faultCodes (timeout / bad channel / range / drift) and
   // the real fallback (Flash reference vs running baseline vs none) come
   // from the reply; nothing is inferred beyond what the firmware reported.
@@ -6199,11 +6229,16 @@ async function runCurvaZeroDrift(session, epoch) {
     error,
     errorText: error ? curvaErrorText(error) : undefined,
     saveRef,
+    rebuild,
     status: curvaItoStatus,
     thresholds: config?.threshold ?? null,
   });
   setCurvaZdPhase(ok ? "ok" : "fail", ok ? "完成" : "失败", ok ? "零漂复位完成" : "零漂复位未通过");
-  text("curva-zd-result-text", message);
+  const canRetry = !rebuild && !$("curva-zd-rebuild-choice").hidden &&
+    error && /手台忙碌/.test(curvaErrorText(error));
+  text("curva-zd-result-text", canRetry
+    ? message + "。若换膜或换主控后空载仍亮，请确认无人触碰，再勾选重建基线。"
+    : message);
   $("curva-zd-faults").replaceChildren(
     ...faults.map((f) => {
       const li = document.createElement("li");
@@ -6696,9 +6731,9 @@ bind("apply-psoc-baud", async () => {
 });
 bind("curva-preset-map", () => {
   if (!connected || !caps.has("touch-curva") || !draft || last?.game) return;
-  draft.map = [...M.CURVA_LEGACY_MAP];
+  draft.map = [...M.CURVA_ZERO_MAP];
   renderMapping();
-  toast("仅载入映射草稿，未改灵敏度。核对全部参数后再应用并保存。");
+  toast("已载入 Curva Zero 草稿：C2→CH10、E7→CH9。未改灵敏度，请核对后再应用。");
 });
 $("table-clear").addEventListener("click", () => {
   selected.clear();
@@ -8765,6 +8800,8 @@ run(async () => {
   // Host capabilities (desktop vs. future Web tuning page) decide which
   // desktop-only cards exist even before a device is connected.
   await api.ready;
+  if (api.capabilities?.testBuild === true)
+    document.querySelector("footer > span:first-of-type").textContent = M.STUDIO_VERSION + " +test";
   recomputeCaps();
   controls();
   comAvailable = !!(await api.call("com-capabilities"))?.available;
