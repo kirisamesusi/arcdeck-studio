@@ -34,6 +34,7 @@ const MATRIX = {
   waveform: [1, 0, 0, 0],
   "export-csv": [1, 0, 0, 0],
   "presence-mode": [1, 1, 1, 0],
+  "curva-preset-map": [1, 0, 0, 0],
   "psoc-link-controls": [1, 0, 0, 0],
   "psoc-format": [1, 0, 0, 0],
   "prime-advanced-card": [0, 1, 0, 1],
@@ -110,6 +111,7 @@ async function backends() {
       assert.equal(await js("__e2e.text('stats-zone')"), await js("ArcDeckTopology.regions[0].name"));
     }
     if (curva) {
+      assert.deepEqual(await js("[config.map[0], config.map[7], config.map[18]]"), [32, 2, 0]);
       await until("/^\\d+$/.test(__e2e.text('stats-raw')) && /^\\d+$/.test(__e2e.text('stats-baseline'))", "Raw + Baseline");
       assert.match(await js("__e2e.text('stats-trigger')"), /共 \d+ 区/);
     }
@@ -129,6 +131,56 @@ async function backends() {
     await until("document.body.dataset.backend === 'none' && !busy", "disconnect");
     assert.deepEqual(await js("__e2e.leaked()"), [], `leaked after disconnecting ${backend}`);
   }
+}
+
+async function curvaRepair() {
+  // Exercise repair from an existing identity mapping, not the new default.
+  await open({ backend: "curva", scenario: "curva-old-fw" });
+  await connect("MOCK1", "curva");
+  await until("last && config && !__e2e.disabled('apply-psoc-baud')", "PSoC read-back");
+  // Exercise the real view, not just model helpers: missing ≠ saturated.
+  assert.deepEqual(await js(`(() => {
+    const sample = structuredClone(last);
+    sample.raw.fill(49000);
+    sample.baseline.fill(0);
+    sample.calibrated = false;
+    render(sample);
+    const missing = [__e2e.text("sensor-intensity-0"), __e2e.text("delta-0"), __e2e.text("stat-link")];
+    sample.calibrated = true;
+    sample.baseline[config.map[1]] = 14000;
+    render(sample);
+    return [...missing, __e2e.text("sensor-intensity-0"), __e2e.text("sensor-intensity-1")];
+  })()`), ["—", "—", "已连接 · 待校准", "—", "999"]);
+  const before = await js("api.call('action', 'read')");
+  assert.equal(before.map[0], 0);
+  await js(`document.querySelector('button[data-page="config"]').click();
+    $("threshold-0").value = "187";
+    $("threshold-0").dispatchEvent(new Event("change"));
+    $("curva-preset-map").click()`);
+  await until("!busy && draft.map[0] === 32", "mapping preset");
+  assert.deepEqual(await js("[draft.map[7], draft.map[18], $('threshold-0').value]"), [2, 0, "187"]);
+  assert.deepEqual(await js("api.call('action', 'read')"), before, "preset must only stage a draft");
+  await js(`document.querySelector('button[data-page="advanced"]').click();
+    $("psoc-format").value = "1";
+    $("psoc-baud").value = "230400";
+    $("apply-psoc-baud").click()`);
+  await until("!busy && /核对通过/.test(__e2e.text('psoc-link-status'))", "paired save");
+  assert.deepEqual(await js("api.call('action', 'read')"), { ...before, psocFormat: 1 });
+  assert.deepEqual(await js("[draft.map[0], $('threshold-0').value]"), [32, "187"]);
+  await js(`document.querySelector('button[data-page="config"]').click(); $("apply-config").click()`);
+  await until("!busy && config.map[0] === 32 && last.dirty", "explicit mapping apply");
+  await js(`document.querySelector('button[data-page="advanced"]').click();
+    $("psoc-baud").value = "222222"; $("psoc-format").value = "0"; $("apply-psoc-baud").click()`);
+  await until("!busy && /主配置有未保存/.test(__e2e.text('psoc-link-status'))", "dirty guard");
+  assert.equal((await js("api.call('action', 'psoc-link-read')")).baud, 230400);
+  assert.match(await js("__e2e.text('psoc-link-status')"), /先将格式选回新格式/);
+  await js(`$("psoc-format").value = "1"; $("psoc-format").dispatchEvent(new Event("change"));
+    document.querySelector('button[data-page="config"]').click(); $("save-config").click()`);
+  await until("!busy && !last.dirty", "explicit mapping save");
+  await js(`$("read-config").click()`);
+  await until("!busy && __e2e.value('map-0') === '32'", "saved mapping");
+  assert.equal(await js("__e2e.value('threshold-0')"), "187");
+  assert.equal(await js("__e2e.value('psoc-baud')"), "230400");
 }
 
 async function dualOneP() {
@@ -190,9 +242,10 @@ app.whenReady().then(async () => {
   });
   try {
     await backends();
+    await curvaRepair();
     await dualOneP();
     await diy();
-    console.log("E2E PASS: four backends (visibility, disabled, focus, statistics), dual-1P wizard, DIY pairing");
+    console.log("E2E PASS: four backends (visibility, disabled, focus, statistics), Curva receive + preset, dual-1P wizard, DIY pairing");
     app.exit(0);
   } catch (error) {
     console.error(error);

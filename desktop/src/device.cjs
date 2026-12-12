@@ -323,6 +323,8 @@ class Device extends EventEmitter {
       case "maintenance":
         await this.request(10, [arg ? 1 : 0]);
         return true;
+      case "snapshot":
+        return decodeSnapshot(await this.request(2));
       case "read":
         return decodeConfig(await this.request(3));
       case "apply": {

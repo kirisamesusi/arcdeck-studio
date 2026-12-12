@@ -262,6 +262,13 @@ void test_curva_stream() {
   assert(!batch.gap && batch.received_at == 11);
 
   assert(decode_snapshot(std::span(snapshot).first(prefix)).get("frames").integer() == 1200);
+  Bytes flags(prefix);
+  flags[22] = 16;
+  assert(decode_snapshot(flags).get("linkDirty").null()); // No support bit.
+  flags[22] = 32 | 4;
+  assert(!decode_snapshot(flags).get("linkDirty").boolean() && decode_snapshot(flags).get("dirty").boolean());
+  flags[22] = 32 | 16;
+  assert(decode_snapshot(flags).get("linkDirty").boolean() && !decode_snapshot(flags).get("dirty").boolean());
   const auto map = curva_reverse_endpoints();
   CurvaStream stream;
   const auto decoded = stream.ingest(batch, map);

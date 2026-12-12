@@ -481,6 +481,10 @@
             </div>
           </div>
           <div class="config-general">
+            <button id="curva-preset-map" class="edit" data-cap="touch-curva" disabled
+              title="只替换映射草稿，不改灵敏度。适用于 A1 接 CH32、A8 接 CH2、D1 接 CH0 的参考排线。">
+              载入 curva.ini 映射
+            </button>
             <div class="hint" data-cap="!touch-prime">
               输入已有的物理通道时，自动交换两个分区的映射。<br />灵敏度
               1～999；数值越小越灵敏。
@@ -1589,7 +1593,7 @@
                 >
               </div>
               <p class="hint">
-                这是触摸板发送数据的格式，不影响灵敏度标度。现有面板保持当前值即可，通常无需修改。
+                匹配触摸板发送格式。修改后用下方按钮与速率一起保存；没有速率选项的旧固件请在「参数与映射」应用并保存。
               </p>
             </div>
           </section>
@@ -1614,11 +1618,11 @@
                   </select></span
                 >
                 <button id="apply-psoc-baud" class="edit" disabled>
-                  应用并保存速率
+                  应用并保存格式和速率
                 </button>
               </div>
-              <p class="hint">
-                用于匹配触摸板发送速率。正常采集时保持当前值；切换后检查有效采样和接收异常。
+              <p id="psoc-link-status" class="hint" role="status">
+                等待读取设备格式和速率。
               </p>
             </div>
           </section>

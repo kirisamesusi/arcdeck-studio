@@ -512,7 +512,7 @@ Json StudioBackend::curva_touch(std::string_view name, const Json &arg) {
 
   const bool save = optional_flag("saveRef");
   auto old_base = decode_curva_samples(channel_.request(start_cal, calibration_view), map);
-  // Firmware ends the manual calibration within 200 ms, even without frames.
+  // Firmware allows 200 ms for fast senders or 300 ms for stable slow ITO.
   const auto deadline = GetTickCount64() + 500;
   CurvaTouchTelemetry result;
   for (;;) {

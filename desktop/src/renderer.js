@@ -142,7 +142,7 @@ const onlineUpdate = {
   studio: null,
 };
 let comEpoch = 0;
-let psocLinkReady = false;
+let psocLinkReady = false, psocActiveBaud = null, psocLinkNote = "";
 let inventory = { boards: [], primes: [] },
   connectPath = "",
   lastBoard = null,
@@ -404,7 +404,8 @@ function updateControls() {
     !(caps.has("serial-curva") || primeComReady);
   $("com-prime-role").disabled = !connected || busy;
   $("psoc-baud").disabled = $("apply-psoc-baud").disabled =
-    !connected || busy || !psocLinkReady;
+    !rp || !curva || busy || !psocLinkReady || !!last?.game;
+  $("curva-preset-map").disabled = !rp || !curva || busy || !!last?.game;
   $("batch-selected").disabled = !rp || busy || !selected.size || !curva;
   $("prime-batch-selected").disabled = !primeReady || busy || !selected.size;
   const board = selectedBoard();
@@ -1829,6 +1830,8 @@ function fill(c) {
   $("role").value = c.role;
   renderComTargets();
   $("psoc-format").value = c.psocFormat;
+  psocLinkNote = "";
+  renderPsocLinkStatus();
   renderMapping();
   if (backend === "curva") renderThresholds();
   renderFunctionKeys();
@@ -2510,10 +2513,7 @@ function curvaTestZone(z, s) {
   const T = config?.threshold?.[z],
     ch = config?.map?.[z],
     enabled = Number.isInteger(T) && T > 0 && T < 65535,
-    d =
-      s && Number.isInteger(ch) && Number.isFinite(s.raw?.[ch]) && Number.isFinite(s.baseline?.[ch])
-        ? Math.round(s.raw[ch] - s.baseline[ch])
-        : null,
+    d = M.curvaSnapshotDelta(s, ch),
     // T_on sits at mid-scale so every bar reads the same way.
     scale = enabled ? T * 2 : 1000;
   return {
@@ -2559,8 +2559,8 @@ function renderCurvaTestLevels() {
   text("prime-test-raw", M.curvaThresholdView(config?.threshold?.[i]).text);
   text("prime-test-trigger", frame ? (current.on ? "已触发" : "未触发") : "—");
   const link = $("prime-test-link");
-  link.textContent = frame ? "实时流" : "等待实时流";
-  link.dataset.tone = frame ? "on" : "off";
+  link.textContent = !frame ? "等待实时流" : current.d === null ? "本区无基线" : "实时流";
+  link.dataset.tone = current.d === null ? "off" : "on";
   const meter = $("prime-test-meter");
   meter.style.setProperty("--t", String(current.tScale));
   meter.querySelector(".pt-meter-fill").style.width = current.dScale * 100 + "%";
@@ -2742,7 +2742,7 @@ function renderTouchStats() {
   const f = touchFrame,
     zone = M.focusZone(touchSelection, f?.level);
   text("stats-zone", zone === null ? "点选分区" : names[zone]);
-  const at = (list) => (f && zone !== null && list ? String(list[zone]) : "—");
+  const at = (list) => (f && zone !== null && list?.[zone] != null ? String(list[zone]) : "—");
   text("stats-raw", at(f?.raw));
   text("stats-baseline", at(f?.baseline));
   text("stats-level", at(f?.level));
@@ -4786,6 +4786,8 @@ function onConnection(s) {
   text("backend-badge", connected ? Caps.LABELS[backend] : "未连接");
   comEpoch++;
   psocLinkReady = false;
+  psocActiveBaud = null;
+  psocLinkNote = "";
   // Drop every piece of state that belongs to the other hardware family.
   config = draft = null;
   document
@@ -4829,19 +4831,7 @@ function onConnection(s) {
       (s.info.touchModel === 161 ? "触摸：v1.6.1 判定" : "触摸：当前固件") +
         (s.info.ioHid === 1 ? " · 游戏 IO：HID 接口" : ""),
     );
-    const epoch = comEpoch;
-    api
-      .call("action", "psoc-link-read")
-      .then((value) => {
-        if (connected && epoch === comEpoch && value.supported) {
-          $("psoc-baud").value = value.baud;
-          psocLinkReady = true;
-          controls();
-        }
-      })
-      .catch((error) => {
-        if (connected && epoch === comEpoch) toast(error.message, true);
-      });
+    loadPsocBaud().catch((error) => toast(error.message, true));
   }
   lightingStatus =
     connected && s.info ? { supported: s.info.lightingPolicy === 1 } : null;
@@ -5215,7 +5205,7 @@ function render(s) {
   const fresh =
     connected && curva && Date.now() - received < 500 && s.psocOnline;
   observedPresence |= s.buttons;
-  if (curva) text("stat-link", fresh ? "已连接" : "已断开");
+  if (curva) text("stat-link", !fresh ? "已断开" : s.calibrated ? "已连接" : "已连接 · 待校准");
   text("stat-frames", s.frames);
   text("stat-errors", s.errors + " / " + s.overflow);
   text(
@@ -5225,6 +5215,8 @@ function render(s) {
       : "按键参数已保存或正在使用默认值。",
   );
   const mask = activeMask();
+  const levels = fresh ? config.map.map((ch) => M.curvaSnapshotDelta(s, ch) === null
+    ? null : M.intensity(s.raw[ch], s.baseline[ch])) : [];
   document.querySelectorAll("#topology .sensor").forEach((el, i) => {
     if (curva) el.classList.toggle("touch-on", fresh && s.active[i]);
     el.classList.toggle(
@@ -5236,11 +5228,9 @@ function render(s) {
         !!(s.buttons & (1 << i)),
     );
     if (!curva) return;
-    const source = config.map[i],
-      value = M.intensity(s.raw[source], s.baseline[source]);
-    text("sensor-intensity-" + i, fresh ? value : "—");
-    text("delta-" + i, fresh ? value : "—");
-    $("strength-" + i).value = fresh ? value : 0;
+    text("sensor-intensity-" + i, levels[i] ?? "—");
+    text("delta-" + i, levels[i] ?? "—");
+    $("strength-" + i).value = levels[i] ?? 0;
   });
   renderPresence();
   if (!curva) return;
@@ -5248,8 +5238,8 @@ function render(s) {
   touchFrame = fresh
     ? {
         raw: config.map.map((c) => s.raw[c]),
-        baseline: config.map.map((c) => s.baseline[c]),
-        level: config.map.map((c) => M.intensity(s.raw[c], s.baseline[c])),
+        baseline: config.map.map((c, i) => levels[i] === null ? null : s.baseline[c]),
+        level: levels,
         active: Array.from({ length: 34 }, (_, i) => !!s.active[i]),
       }
     : null;
@@ -5271,13 +5261,16 @@ function render(s) {
       "\n游戏会话      " +
       (s.game ? "活动中" : "无活动会话") +
       "\n持久化状态    " +
-      (s.dirty ? "RAM 参数未保存" : "已保存 / 默认值"),
+      (s.dirty ? "主配置未保存" : "主配置已保存 / 默认值") +
+      (caps.has("psoc-link") ? " · " + psocDirtyLabel(s) : ""),
   );
+  renderPsocLinkStatus();
   text(
     "config-status",
-    s.dirty
-      ? "设备中有未保存参数，保存后断电保留。"
-      : "参数已保存或正在使用默认值。",
+    draft?.map.some((ch, i) => ch !== config.map[i])
+      ? "映射草稿尚未应用。请核对全部参数，先应用再保存。"
+      : s.dirty ? "主配置中有未保存参数，保存后断电保留。"
+        : "主配置已保存或正在使用默认值。",
   );
 }
 // snapshot.curvaStream (P1-03): dedupe by seq; while a capture sink is open,
@@ -6621,14 +6614,91 @@ $("com-confirm-cancel").addEventListener("click", () =>
 $("com-confirm-apply").addEventListener("click", () =>
   $("com-confirm").close("apply"),
 );
+async function loadPsocBaud() {
+  const epoch = comEpoch;
+  try {
+    const value = await api.call("action", "psoc-link-read");
+    if (!connected || epoch !== comEpoch) return;
+    if (!value?.supported || ![230400, 222222].includes(value.baud))
+      throw Error("设备未返回有效的接收速率");
+    $("psoc-baud").value = value.baud;
+    psocActiveBaud = value.baud;
+    psocLinkReady = true;
+  } catch (error) {
+    if (!connected || epoch !== comEpoch) return;
+    psocActiveBaud = null;
+    psocLinkReady = false;
+    psocLinkNote = "速率读取失败，请重新读取设备。";
+    throw error;
+  } finally {
+    if (connected && epoch === comEpoch) {
+      renderPsocLinkStatus();
+      controls();
+    }
+  }
+}
+function psocDirtyLabel(s) {
+  return s?.linkDirty == null ? "速率保存状态未知" :
+    s.linkDirty ? "速率未保存" : "速率无待保存更改";
+}
+function renderPsocLinkStatus() {
+  if (!caps.has("psoc-link")) return;
+  const running = psocActiveBaud && config
+    ? "设备读回：" + (config.psocFormat ? "新格式" : "旧格式") + " · " + psocActiveBaud + "。"
+    : "设备格式和速率待核对。";
+  const pending = psocActiveBaud && config &&
+    (Number($("psoc-format").value) !== config.psocFormat || Number($("psoc-baud").value) !== psocActiveBaud);
+  const note = psocLinkNote || (last?.dirty ? "主配置未保存。" : "") + psocDirtyLabel(last) + "。";
+  const label = running + (pending ? "选择尚未应用。" : "") + note;
+  if ($("psoc-link-status").textContent !== label) text("psoc-link-status", label);
+}
+for (const id of ["psoc-format", "psoc-baud"]) {
+  $(id).addEventListener("change", () => {
+    psocLinkNote = "";
+    renderPsocLinkStatus();
+  });
+}
 bind("apply-psoc-baud", async () => {
-  const value = await api.call(
-    "action",
-    "psoc-link-apply",
-    Number($("psoc-baud").value),
-  );
-  $("psoc-baud").value = value.baud;
-  toast("触摸接收速率已应用并保存，请检查采集状态。");
+  if (!psocLinkReady || !connected || !caps.has("psoc-link") || !draft) return;
+  const epoch = editEpoch;
+  const current = () => epoch === editEpoch && connected && caps.has("psoc-link");
+  const action = async (name, arg) => {
+    if (!current()) throw Error("设备连接已变化");
+    const result = await api.call("action", name, arg);
+    if (!current()) throw Error("设备连接已变化");
+    return result;
+  };
+  try {
+    const result = await M.saveCurvaReceive(action,
+      Number($("psoc-format").value), Number($("psoc-baud").value));
+    if (!current()) return;
+    // Do not fill(): it would discard unsent map/key/threshold drafts.
+    config.psocFormat = draft.psocFormat = result.config.psocFormat;
+    psocActiveBaud = result.baud;
+    psocLinkNote = "保存已确认，参数核对通过。请另查有效帧和接收异常。";
+    toast(psocLinkNote);
+  } catch (error) {
+    if (!current()) return;
+    psocActiveBaud = null;
+    psocLinkNote = error.message;
+    // ACK loss may leave either setting active. Refresh RAM, not the selectors.
+    try {
+      const result = await M.readCurvaReceive(action);
+      if (!current()) return;
+      config.psocFormat = result.config.psocFormat;
+      psocActiveBaud = result.baud;
+      if (result.state.dirty) otherRamDirty = true;
+    } catch { /* Keep the uncertain state and the original error. */ }
+    if (current()) throw error;
+  } finally {
+    if (current()) renderPsocLinkStatus();
+  }
+});
+bind("curva-preset-map", () => {
+  if (!connected || !caps.has("touch-curva") || !draft || last?.game) return;
+  draft.map = [...M.CURVA_LEGACY_MAP];
+  renderMapping();
+  toast("仅载入映射草稿，未改灵敏度。核对全部参数后再应用并保存。");
 });
 $("table-clear").addEventListener("click", () => {
   selected.clear();
@@ -6655,7 +6725,12 @@ bind("read-config", async () => {
     toast("PRIME 参数已读取");
     return;
   }
-  fill(await api.call("action", "read"));
+  const epoch = editEpoch;
+  const actual = await api.call("action", "read");
+  if (epoch !== editEpoch || !connected) return;
+  fill(actual);
+  if (caps.has("psoc-link")) await loadPsocBaud();
+  if (epoch !== editEpoch || !connected) return;
   await refreshCurvaIto();
   toast("参数已读取");
 });
@@ -6679,7 +6754,8 @@ async function saveRp2040() {
   await api.call("action", "save");
   otherRamDirty = false;
   inlineSavePending = false;
-  toast("设备参数已保存");
+  psocLinkNote = "";
+  toast(caps.has("psoc-link") ? "主配置已保存，接收速率在高级设置中单独保存。" : "设备参数已保存");
 }
 bind("apply-config", async () => {
   if (!caps.has("touch-prime")) return applyRp2040();

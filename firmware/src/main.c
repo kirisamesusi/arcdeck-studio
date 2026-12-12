@@ -183,6 +183,9 @@ static void load_config(void) {
     sequence = sb;
     loaded_slot = 1;
   }
+#if !ARCDECK_PRIME_KEYS
+  config_boot_wiring(&config, arcdeck_fw_meta.target_id, va || vb);
+#endif
   persisted_config = config;
   lighting_defaults(&light_policy);
   nfc_light_load_defaults();
@@ -339,6 +342,8 @@ static void snapshot(uint8_t out[TOUCH_SNAPSHOT_SIZE], uint32_t now) {
   wr32(out + 12, uart_dropped);
   wr32(out + 16, touch.frames ? now - touch.last_frame_ms : 0xffffffff);
   out[22] |= touch_has_base(&touch) ? 1 : 0;
+  // Bit 5 advertises bit 4. A legacy snapshot does NOT certify a clean link.
+  out[22] |= 0x20 | (link_dirty ? 0x10 : 0);
   for (int i = 0; i < 34; i++) {
     uint16_t base = touch_baseline_raw(&touch, i);
     out[23 + 2 * i] = touch.raw[i];

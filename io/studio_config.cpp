@@ -170,6 +170,7 @@ Json decode_snapshot(std::span<const uint8_t> bytes) {
   return Object{{"uptime", le(bytes, 0, 4)}, {"frames", frames}, {"errors", le(bytes, 8, 4)},
     {"overflow", le(bytes, 12, 4)}, {"age", age}, {"buttons", le(bytes, 20, 2)},
     {"calibrated", bool(flags & 1)}, {"maintenance", bool(flags & 2)}, {"dirty", bool(flags & 4)},
+    {"linkDirty", (flags & 32) ? Json(bool(flags & 16)) : Json(nullptr)},
     {"game", bool(flags & 8)}, {"raw", values(bytes, 23, 34, 2)}, {"baseline", values(bytes, 91, 34, 2)},
     {"active", std::move(active)}, {"psocOnline", frames > 0 && age <= 100}, {"curvaStream", nullptr}};
 }

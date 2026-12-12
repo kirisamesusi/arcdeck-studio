@@ -217,9 +217,9 @@
       format: "json", note: "完整配置已载入",
     };
   }
-  const defaults = () => ({
+  const defaults = (curvaZero) => ({
     threshold: Array(34).fill(2000),
-    map: Array.from({ length: 34 }, (_, i) => i),
+    map: curvaZero ? [...UI().CURVA_LEGACY_MAP] : Array.from({ length: 34 }, (_, i) => i),
     key: [26, 8, 7, 6, 27, 29, 4, 20, 58, 59, 60, 61, 62, 63],
     role: 1,
     activeHigh: 0,
@@ -510,7 +510,7 @@
     function boardState() {
       const key = deviceKey();
       if (!boardStates.has(key)) {
-        const initial = { ...defaults(), role: board()?.role || 1 };
+        const initial = { ...defaults(backend === "curva" && !oldCurvaFw), role: board()?.role || 1 };
         boardStates.set(key, {
           config: structuredClone(initial),
           savedConfig: structuredClone(initial),
@@ -782,11 +782,10 @@
             ? 1
             : 0;
       const curva = backend === "curva";
-      const config = curvaCal ? boardState().config : null;
-      const pressPhys =
-        curva && curvaCal && Number.isInteger(pressed) && pressed >= 0 && pressed < 34
-          ? config.map[pressed]
-          : null;
+      const config = curva ? boardState().config : null;
+      // Hint and demo presses address logical zones; snapshot RAW is physical.
+      const zone = curvaCal ? pressed : Math.floor(t / 600) % 34;
+      const pressPhys = curva && Number.isInteger(zone) ? config.map[zone] : null;
       const rawArr = Array.from({ length: 34 }, (_, i) => {
         if (!curva) return 0;
         const base = 14000 + i * 57;
@@ -796,7 +795,7 @@
             pressPhys === i ? Math.round(3200 + 180 * Math.sin(t / 90)) : 0;
           return base + noise + touch;
         }
-        return Math.round(base + (Math.floor(t / 600) % 34 === i ? 3400 : 0));
+        return Math.round(base + (pressPhys === i ? 3400 : 0));
       });
       const baseArr = Array.from({ length: 34 }, (_, i) =>
         curva ? 14000 + i * 57 : 0,
@@ -813,16 +812,15 @@
         buttons,
         calibrated: curva,
         maintenance: false,
-        dirty: false,
+        dirty: curva && !!boardState().dirty,
+        linkDirty: curva && !oldCurvaFw ? false : null,
         game: false,
         psocOnline: curva,
         raw: rawArr,
         baseline: baseArr,
         active: Array.from({ length: 34 }, (_, i) => {
           if (!curva) return false;
-          if (curvaCal)
-            return rawArr[config.map[i]] - baseArr[config.map[i]] > config.threshold[i];
-          return Math.floor(t / 600) % 34 === i;
+          return rawArr[config.map[i]] - baseArr[config.map[i]] > config.threshold[i];
         }),
         curvaStream,
       };
@@ -1066,6 +1064,8 @@
     function action(name, arg) {
       const st = boardState();
       switch (name) {
+        case "snapshot":
+          return snapshot();
         case "read":
           return structuredClone(st.config);
         case "apply":
@@ -1075,6 +1075,7 @@
               throw Error("Prime Keys 不支持修改触摸阈值、映射或数据格式");
           }
           st.config = structuredClone(arg);
+          if (backend === "curva") st.dirty = true;
           // Old firmware in ITO 稳星 turns the disable sentinel into an
           // always-on noise floor (the UI must notice the read-back mismatch).
           if (backend === "curva" && oldCurvaFw && st.ito.mode === 2)
@@ -1083,6 +1084,7 @@
         case "save": {
           const b = board();
           st.savedConfig = structuredClone(st.config);
+          st.dirty = false;
           // Capture now: by the time the simulated reboot fires the page may
           // be connected to (and editing) a different board.
           const nextRole = st.config.role;

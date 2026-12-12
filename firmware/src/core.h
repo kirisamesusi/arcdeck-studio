@@ -58,7 +58,7 @@ typedef struct {
   uint16_t peak[CHANNELS], range16[CHANNELS], samples;
   uint32_t last_ms;
   uint64_t sources, peak_sources;
-  bool seen, broken;
+  bool seen, broken, slow_cadence;
 } TouchWindow;
 typedef struct {
   uint8_t samples[INPUT_DELAY_SLOTS];
@@ -77,7 +77,8 @@ typedef struct {
   uint8_t mode, cal_n;
   bool have_base, calibrating, cal_retry, cal_succeeded, have_confirmed;
   bool cal_blocked;
-  bool stream_seen, stream_lost, gap_8ms_seen, gap_100ms_seen;
+  bool stream_seen, stream_lost, gap_8ms_seen, gap_100ms_seen, gap_broken;
+  uint8_t slow_intervals;
   uint64_t cal_fault_mask;
   uint8_t cal_fault_code[CHANNELS];
   uint64_t disabled_mask, disabled_sources, base_sources, confirmed_sources;
@@ -103,6 +104,9 @@ typedef struct {
 typedef void (*PacketHandler)(uint8_t cmd, uint8_t seq, const uint8_t *data,
                               uint16_t len, void *ctx);
 void config_defaults(Config *c);
+#if !ARCDECK_PRIME_KEYS
+void config_boot_wiring(Config *c, const char *target, bool saved);
+#endif
 void config_encode(const Config *c, uint8_t out[CONFIG_SIZE]);
 bool config_decode(Config *c, const uint8_t *data, size_t len);
 bool touch_config_valid(const Config *c);

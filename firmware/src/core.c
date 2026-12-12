@@ -4,7 +4,12 @@
 #include <string.h>
 enum {
   TOUCH_Q8 = 256,
+  FAST_GAP_MS = 8,
+  SLOW_GAP_MS = 14, // 12 ms PSoC + jitter, well below a missed 12 ms frame.
+  SLOW_LOCK_INTERVALS = 4,
   CAL_TIMEOUT_MS = 200,
+  // Allow for cadence acquisition plus 16 fresh frames, not an open-ended wait.
+  SLOW_CAL_TIMEOUT_MS = 300,
   CAL_RETRY_MS = 1000,
   CAL_BOOT_LIMIT_MS = 10000,
   VALLEY_LOCK = 0x80,
@@ -65,6 +70,19 @@ void config_defaults(Config *c) {
   c->active_high = BOARD_BUTTON_DEFAULT_ACTIVE_HIGH_MASK;
   c->debounce_ms = 2;
 }
+#if !ARCDECK_PRIME_KEYS
+// Only unprovisioned Curva Zero boards get this logical-zone → physical-CH
+// table. A valid saved identity is as authoritative as a custom permutation.
+void config_boot_wiring(Config *c, const char *target, bool saved) {
+  if (saved || !target || strcmp(target, "arcdeck-curva-zero-v1"))
+    return;
+  // Inverse of [TouchSheet] in docs/reference/curva-legacy.ini.
+  static const uint8_t curva_zero_map[CHANNELS] = {
+      32, 28, 23, 19, 15, 11, 6, 2, 33, 29, 24, 20, 16, 12, 7, 3, 27, 9,
+      0, 30, 25, 21, 17, 13, 8, 4, 1, 31, 26, 22, 18, 14, 10, 5};
+  memcpy(c->map, curva_zero_map, sizeof c->map);
+}
+#endif
 void config_encode(const Config *c, uint8_t p[CONFIG_SIZE]) {
   for (int i = 0; i < 34; i++)
     wr16(p + 2 * i, c->threshold[i]);
@@ -242,6 +260,7 @@ bool touch_configure_mode(Touch *t, const Config *c, const TouchSettings *s,
   t->calibrating = t->cal_retry = false;
   t->base_sources = t->pending_sources = t->confirmed_sources = 0;
   t->stream_seen = t->stream_lost = false;
+  t->slow_intervals = 0;
   t->stream_frames = t->frames;
   memset(t->base_q8, 0, sizeof t->base_q8);
   memset(t->baseline, 0, sizeof t->baseline);
@@ -309,12 +328,30 @@ bool touch_reference_for_save(const Touch *t, const Config *c,
   *next = candidate;
   return true;
 }
+// Learn only from consecutive decoded ITO frames, never idle-loop polls.
+// A single long interval on a 300 Hz board is still a discontinuity.
+static uint8_t next_slow_intervals(const Touch *t, uint32_t now) {
+  uint32_t gap = now - t->stream_ms;
+  if (t->mode != TOUCH_ITO || !t->stream_seen ||
+      gap <= FAST_GAP_MS || gap > SLOW_GAP_MS)
+    return 0;
+  return t->slow_intervals < SLOW_LOCK_INTERVALS ? t->slow_intervals + 1
+                                                 : SLOW_LOCK_INTERVALS;
+}
+static uint32_t gap_limit(bool slow) {
+  return slow ? SLOW_GAP_MS : FAST_GAP_MS;
+}
 void touch_poll(Touch *t, uint32_t now) {
+  bool slow = t->slow_intervals == SLOW_LOCK_INTERVALS;
   if (t->stream_seen) {
     uint32_t gap = now - t->stream_ms;
-    if (gap > 8 && !t->gap_8ms_seen) {
+    // Telemetry reports literal >8 ms intervals even on a slow sender.
+    if (gap > FAST_GAP_MS && !t->gap_8ms_seen) {
       t->gap_8ms_seen = true;
       t->gap_8ms_count++;
+    }
+    if (gap > gap_limit(slow) && !t->gap_broken) {
+      t->gap_broken = true;
       t->recovery_history.count = 0;
       t->cal_n = 0;
       memset(t->below, 0, sizeof t->below);
@@ -329,7 +366,8 @@ void touch_poll(Touch *t, uint32_t now) {
     }
   }
   // A queued sample may have arrived just before an explicit calibration.
-  if (t->calibrating && (int32_t)(now - t->cal_start_ms) > CAL_TIMEOUT_MS)
+  int32_t timeout = slow ? SLOW_CAL_TIMEOUT_MS : CAL_TIMEOUT_MS;
+  if (t->calibrating && (int32_t)(now - t->cal_start_ms) > timeout)
     cal_timeout(t);
   if (t->cal_retry) {
     if ((int32_t)(now - t->cal_boot_ms) >= CAL_BOOT_LIMIT_MS) {
@@ -348,6 +386,7 @@ void touch_stream_reset(Touch *t, uint32_t now) {
     cal_timeout(t);
   t->stream_seen = false;
   t->stream_lost = true;
+  t->slow_intervals = 0;
   t->stream_frames = t->frames;
   t->recovery_history.count = 0;
   if (t->mode != TOUCH_ITO)
@@ -570,8 +609,10 @@ void touch_window_break(TouchWindow *w) {
 }
 void touch_window_sample(TouchWindow *w, const Touch *t, const Config *c,
                          uint32_t now) {
-  if (w->seen && now - w->last_ms > 8)
+  // main.c samples the window before touch_tick commits this frame.
+  if (w->seen && now - w->last_ms > gap_limit(w->slow_cadence))
     touch_window_break(w);
+  w->slow_cadence = next_slow_intervals(t, now) == SLOW_LOCK_INTERVALS;
   w->seen = true;
   w->last_ms = now;
   if (!w->samples) {
@@ -616,7 +657,7 @@ void touch_window_sample(TouchWindow *w, const Touch *t, const Config *c,
 }
 void touch_window_encode(TouchWindow *w, uint8_t out[TOUCH_WINDOW_SIZE],
                          uint32_t seq, uint32_t now) {
-  if (w->seen && now - w->last_ms > 8)
+  if (w->seen && now - w->last_ms > gap_limit(w->slow_cadence))
     touch_window_break(w);
   bool valid = w->samples && !w->broken && w->sources;
   wr32(out, seq);
@@ -781,6 +822,8 @@ void touch_tick(Touch *t, const Config *c, uint32_t now) {
   touch_poll(t, now);
   if (t->stream_frames != t->frames) {
     t->stream_frames = t->frames;
+    t->slow_intervals = next_slow_intervals(t, now);
+    t->gap_broken = false;
     t->stream_ms = now;
     t->stream_seen = true;
     t->stream_lost = t->gap_8ms_seen = t->gap_100ms_seen = false;

@@ -317,6 +317,65 @@
       Math.min(999, Math.round(((raw - baseline) * STEPS) / SCALE)),
     );
   }
+  // Logical zone → physical input, inverse of docs/reference/curva-legacy.ini.
+  // Factory wiring for blank Curva Zero v1; opt-in repair for saved boards.
+  const CURVA_LEGACY_MAP = Object.freeze([
+    32, 28, 23, 19, 15, 11, 6, 2, 33, 29, 24, 20, 16, 12, 7, 3, 27, 9,
+    0, 30, 25, 21, 17, 13, 8, 4, 1, 31, 26, 22, 18, 14, 10, 5,
+  ]);
+  // The snapshot's global flag can mean that only some channels have a base.
+  function curvaSnapshotDelta(s, ch) {
+    const base = s?.baseline?.[ch], raw = s?.raw?.[ch];
+    return s?.calibrated && Number.isInteger(ch) && Number.isFinite(raw) &&
+      Number.isFinite(base) && base > 0 && base < 65535 ? raw - base : null;
+  }
+  async function readCurvaReceive(action) {
+    const config = await action("read");
+    const link = await action("psoc-link-read");
+    const state = await action("snapshot");
+    if (![0, 1].includes(config?.psocFormat) || !link?.supported ||
+        ![230400, 222222].includes(link.baud) || typeof state?.dirty !== "boolean")
+      throw Error("无法核对设备的格式、速率或主配置状态");
+    return { config, baud: link.baud, state };
+  }
+  // cmd6 saves ALL 121 bytes; never construct this write from UI drafts.
+  // cmd16 is a separate commit. Do not imply an atomic or automatic rollback.
+  async function saveCurvaReceive(action, psocFormat, baud) {
+    if (![0, 1].includes(psocFormat) || ![230400, 222222].includes(baud))
+      throw Error("触摸格式或速率无效");
+    const { config, state } = await readCurvaReceive(action);
+    if (state.game) throw Error("游戏会话中，未写入触摸设置");
+    if (state.dirty) {
+      const restore = config.psocFormat !== psocFormat
+        ? "先将格式选回" + (config.psocFormat ? "新格式" : "旧格式") + "，" : "";
+      throw Error("主配置有未保存的参数。" + restore + "到「参数与映射」核对并保存主配置后再重试。");
+    }
+    const next = { ...config, psocFormat };
+    const matches = (actual) => actual && Object.keys(next).every(
+      (k) => JSON.stringify(actual[k]) === JSON.stringify(next[k]));
+    let stage = "格式未更改，速率保存未确认";
+    try {
+      if (config.psocFormat !== psocFormat) {
+        stage = "格式应用未确认，速率未写入";
+        const applied = await action("apply", next);
+        if (!matches(applied)) throw Error("主配置读回不一致，未保存");
+        stage = "格式已应用但保存未确认，速率未写入";
+        if (await action("save") !== true) throw Error("未收到保存确认");
+        stage = "格式已保存，速率保存未确认";
+      }
+      const result = await action("psoc-link-apply", baud);
+      if (!result?.supported || result.baud !== baud) throw Error("速率读回不一致");
+      stage = "已收到保存确认，最终核对失败";
+      const actual = await readCurvaReceive(action);
+      if (actual.baud !== baud || !matches(actual.config))
+        throw Error("主配置或速率读回不一致");
+      if (actual.state.dirty || actual.state.linkDirty === true)
+        throw Error("设备仍有未保存参数");
+      return actual;
+    } catch (error) {
+      throw Error(stage + "：" + error.message);
+    }
+  }
   function swapMapping(mapping, index, value) {
     if (!Number.isInteger(value) || value < 0 || value > 33)
       throw Error("物理通道应为 0～33 的整数");
@@ -1589,7 +1648,7 @@
       );
     if (gap8ms >= CURVA_ITO_GAP8_WARN)
       notes.push(
-        curvaIssue("contact", "yellow", `帧间隔 >8ms 共 ${gap8ms} 次：检查 PSoC 排线是否松动`),
+        curvaIssue("contact", "yellow", `帧间隔 >8ms 共 ${gap8ms} 次：稳定慢帧也会计数，请结合断流和接收异常判断`),
       );
     if (floatingGround)
       notes.push(
@@ -2266,6 +2325,10 @@
     METRONOME_MAX_UI_DELAY_MS,
     thresholdDisplay,
     curvaDeltaDisplay,
+    curvaSnapshotDelta,
+    CURVA_LEGACY_MAP,
+    readCurvaReceive,
+    saveCurvaReceive,
     thresholdRaw,
     intensity,
     curvaBaselineWindow,

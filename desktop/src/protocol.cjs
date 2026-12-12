@@ -81,10 +81,12 @@ class Parser {
     }
   }
 }
-function defaults() {
+function defaults(target) {
   return {
     threshold: Array(34).fill(2000),
-    map: Array.from({ length: 34 }, (_, i) => i),
+    map: target === "arcdeck-curva-zero-v1"
+      ? [...require("./ui-model.js").CURVA_LEGACY_MAP]
+      : Array.from({ length: 34 }, (_, i) => i),
     key: [26, 8, 7, 6, 27, 29, 4, 20, 58, 59, 60, 61, 62, 63],
     role: 1,
     activeHigh: 0,
@@ -151,6 +153,7 @@ function decodeSnapshot(b) {
     calibrated: !!(b[22] & 1),
     maintenance: !!(b[22] & 2),
     dirty: !!(b[22] & 4),
+    linkDirty: b[22] & 32 ? !!(b[22] & 16) : null,
     game: !!(b[22] & 8),
     raw: Array.from({ length: 34 }, (_, i) => b.readUInt16LE(23 + 2 * i)),
     baseline: Array.from({ length: 34 }, (_, i) => b.readUInt16LE(91 + 2 * i)),
