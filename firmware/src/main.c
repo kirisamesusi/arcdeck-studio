@@ -42,6 +42,13 @@ static const uint8_t pins[] = {BOARD_BUTTON_PINS(PIN_ENTRY)};
 #undef PIN_ENTRY
 _Static_assert(sizeof pins == sizeof config.key, "Button pins must match Config");
 static uint32_t changed[sizeof pins];
+#if ARCDECK_OPTICAL_LAB && !ARCDECK_PRIME_KEYS
+#include "optical_lab.h"
+#define OPTICAL_CAP MGMT_CAP_OPTICAL_LAB
+static OpticalLab optical;
+#else
+#define OPTICAL_CAP 0
+#endif
 static uint32_t mgmt_ms, sequence;
 static uint32_t io_last_ms, psoc_baud = 230400;
 static bool io_seen, legacy_hid;
@@ -388,6 +395,10 @@ static void stream_flush(void) {
     stream_tx_len = 0;
 }
 static void stream_set(uint8_t mode, uint32_t now) {
+#if ARCDECK_OPTICAL_LAB && !ARCDECK_PRIME_KEYS
+  if (mode == STREAM_OFF)
+    optical = (OpticalLab){0};
+#endif
   if (mode == live)
     return;
   live = mode;
@@ -485,6 +496,65 @@ static void inputs_configure(void) {
   memset(changed, 0, sizeof changed);
   delay_rings_reset();
 }
+#if ARCDECK_OPTICAL_LAB && !ARCDECK_PRIME_KEYS
+static uint8_t optical_levels(uint8_t mask) {
+  uint8_t levels = 0;
+  for (unsigned i = 0; i < 8; i++)
+    if ((mask & (1u << i)) && gpio_get(pins[i]) == !!(config.active_high & (1u << i)))
+      levels |= 1u << i;
+  return levels;
+}
+static void optical_pull(uint8_t mask, bool opposite) {
+  for (unsigned i = 0; i < 8; i++)
+    if (mask & (1u << i)) {
+      if (!!(config.active_high & (1u << i)) != opposite)
+        gpio_pull_down(pins[i]);
+      else
+        gpio_pull_up(pins[i]);
+    }
+}
+static uint8_t optical_command(uint32_t now, const uint8_t *p, uint16_t n, uint8_t *out) {
+  if ((n != 1 && n != 2) || p[0] != OPTICAL_TOKEN ||
+      (n == 2 && !optical_valid_mask(p[1])))
+    return 2;
+  bool paused = !live || maintenance || touch.calibrating || flash_busy(now) ||
+                io_command_head != io_command_tail || tud_cdc_n_available(0);
+  if (n == 2) {
+    // Explicit start only, never infer polarity from a key held at boot.
+    if (p[1] && (paused || buttons || candidate || optical_levels(p[1])))
+      return 3;
+    optical = (OpticalLab){.selected = p[1]};
+  } else if (paused) {
+    optical_break(&optical);
+  } else if (optical.selected &&
+             (!optical.sampled || now - optical.sampled_ms >= OPTICAL_MIN_MS)) {
+    // Only when Studio explicitly polls an armed, idle lab session. Stay in
+    // GPIO_IN; UART IRQs remain enabled. No debounce/game/rebuild GPIO read
+    // runs inside this transaction, even if a key changes during the test.
+    uint8_t mask = optical.selected;
+    uint8_t before = optical_levels(mask);
+    optical_pull(mask, true);
+    busy_wait_us_32(80);
+    uint8_t opposite = optical_levels(mask);
+    optical_pull(mask, false);
+    busy_wait_us_32(120);
+    uint8_t after = optical_levels(mask);
+    uint8_t removed = optical_observe(&optical, now, before, opposite, after,
+                                       candidate, buttons, changed,
+                                       button_delay_ms + config.debounce_ms);
+    if (removed) {
+      // Confirmed at rest for longer than the configured delay. No other
+      // key, ring position, function switch or touch path is reset.
+      buttons &= ~removed;
+      candidate &= ~removed;
+      for (size_t j = 0; j < INPUT_DELAY_SLOTS; j++)
+        btn_delay_ring[j] &= ~removed;
+    }
+  }
+  optical_view(&optical, paused && optical.selected, out);
+  return 0;
+}
+#endif
 static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
                    void *ctx) {
   uint32_t now = *(const uint32_t *)ctx;
@@ -522,7 +592,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
 #if !ARCDECK_PRIME_KEYS
         , touch.mode == TOUCH_CLASSIC ? 161u : touch.mode == TOUCH_ENHANCED ? 180u : 200u,
         (unsigned)(MGMT_CAP_TOUCH_STREAM | MGMT_CAP_TOUCH_DISABLE |
-                   MGMT_CAP_TOUCH_REBUILD)
+                   MGMT_CAP_TOUCH_REBUILD | OPTICAL_CAP)
 #endif
     );
     if (written < 0 || (size_t)written >= MGMT_MAX)
@@ -553,6 +623,10 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     )
       status = 2;
     else {
+#if ARCDECK_OPTICAL_LAB && !ARCDECK_PRIME_KEYS
+      if ((config.active_high ^ next.active_high) & 0xff)
+        optical = (OpticalLab){0};
+#endif
       config = next;
       dirty = true;
 #if !ARCDECK_PRIME_KEYS
@@ -781,6 +855,13 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 5;
     break;
 #if !ARCDECK_PRIME_KEYS
+#if ARCDECK_OPTICAL_LAB
+  case OPTICAL_CMD:
+    status = optical_command(now, p, n, out);
+    if (!status)
+      len = OPTICAL_VIEW;
+    break;
+#endif
   case MGMT_TOUCH_MODE_READ:
     if (n)
       status = 2;

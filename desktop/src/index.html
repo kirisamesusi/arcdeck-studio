@@ -1567,6 +1567,27 @@
               </p>
             </div>
             <div id="presence-inputs" class="presence-inputs" hidden></div>
+            <div id="curva-optical-lab" hidden>
+              <div class="row">
+                <label for="curva-optical-channel">主键光眼验证（实验）</label>
+                <span class="select-shell">
+                  <select id="curva-optical-channel" disabled>
+                    <option value="1">主键 1</option>
+                    <option value="2">主键 2</option>
+                    <option value="4">主键 3</option>
+                    <option value="8">主键 4</option>
+                    <option value="16">主键 5</option>
+                    <option value="32">主键 6</option>
+                    <option value="64">主键 7</option>
+                    <option value="128">主键 8</option>
+                    <option value="255">全部主键</option>
+                  </select>
+                </span>
+                <label><input type="checkbox" id="curva-optical-ready" disabled />已松开全部按键</label>
+                <button type="button" id="curva-optical-toggle" disabled>开始验证</button>
+              </div>
+              <p class="hint" id="curva-optical-state" role="status">仅本次连接有效。只测有源光眼，先试一个主键；不改键位和极性。</p>
+            </div>
             <div class="row presence-actions">
               <button id="save-presence" class="primary">保存软件设置</button>
               <span class="hint">与基础设置共用同一份软件配置：按键识别与灯光偏好保存在此电脑，并向支持灯光策略的已连接设备同步灯光偏好。</span>

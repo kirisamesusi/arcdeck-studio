@@ -213,7 +213,7 @@ test("Curva: 8+6 is support, not evidence of attached switches; honor manual dis
   assert.equal(M.curvaInputSummary(0x3fff, 0x3fff, prefs).count, "本次按过 8 主键 / 6 功能键");
   const manual = { ...prefs, presenceMode: "manual", manualMask: 0x101 };
   assert.deepEqual(M.curvaInputSummary(0x3fff, 0x2000, manual), {
-    count: "本次按过 0 主键 / 1 功能键", hint: "手动显示 1 主键 / 1 功能键",
+    count: "本次按过 0 主键 / 1 功能键", hint: "手动显示 1 主键 / 6 功能键",
   });
   assert.equal(M.presence(0x3fff, 0x2000, manual), 0x101);
   const { device } = await board(t);
@@ -274,4 +274,71 @@ test("Curva: no speculative rebuild on an older host/board pair", async (t) => {
   assert.equal(state.capabilities.curvaRebuild, false);
   await assert.rejects(host.handle("action", ["curva-zero-drift", { rebuild: true }]), /不支持重建/);
   assert.equal((await host.handle("action", ["curva-zero-drift", { saveRef: false }])).ok, true);
+});
+
+test("Curva: only qualified, floating, released optical channels hide; six function keys are fixed", () => {
+  const auto = M.preferences(), manual = { ...auto, presenceMode: "manual", manualMask: 3 };
+  const lab = { selected: 255, verified: 0, present: 0, floating: 255, paused: false };
+  assert.equal(M.curvaVisibleKeys(255, auto, lab, 0), 0x3fff);
+  assert.match(M.curvaOpticalText(lab), /无法判断接线/);
+  for (let i = 0; i < 8; i++) {
+    const bit = 1 << i;
+    const unplugged = { ...lab, verified: bit };
+    assert.equal(M.curvaVisibleKeys(255, auto, unplugged, 0), 0x3fff ^ bit);
+    assert.equal(M.curvaVisibleKeys(255, auto, unplugged, bit), 0x3fff);
+    assert.equal(M.curvaVisibleKeys(255, auto, null, 0), 0x3fff);
+    assert.equal(M.curvaVisibleKeys(255, auto, { ...unplugged, paused: true }, 0), 0x3fff);
+    assert.equal(M.curvaVisibleKeys(3, manual, unplugged, 0), 0x3f03);
+    assert.equal(M.curvaVisibleKeys(0, auto, null, 0), 0x3f00);
+  }
+});
+
+test("Curva: session-only optical lab, explicit consent and no legacy or PRIME probes", async (t) => {
+  for (const [backend, scenario] of [["curva", "curva-old-fw"], ["curva", ""], ["prime-combo", "curva-optical"],
+      ["curva", "curva-optical"]]) {
+    const mock = Mock.create({ backend, scenario, emit() {} });
+    t.after(mock.dispose);
+    const connect = () => mock.handle("connect", ["MOCK1"]);
+    const { capabilities, config } = await connect();
+    const check = (arg) => mock.handle("action", ["curva-optical", arg]);
+    const snapshot = () => mock.handle("action", ["snapshot"]);
+    if (backend !== "curva" || scenario !== "curva-optical") {
+      assert(!capabilities.curvaOpticalLab);
+      await assert.rejects(check({ mask: 1, rested: true }), /不支持/);
+      continue;
+    }
+    assert(capabilities.curvaOpticalLab);
+    assert.equal((await snapshot()).curvaOptical, null);
+    for (const arg of [{ mask: 1 }, { mask: 1, rested: 1 }, { mask: 3, rested: true },
+        { mask: 256, rested: true }]) await assert.rejects(check(arg), /松开/);
+    mock.hint("curva-buttons", 1);
+    await assert.rejects(check({ mask: 1, rested: true }), /忙碌/);
+    mock.hint("curva-buttons", 0);
+    assert.equal((await check({ mask: 1, rested: true })).selected, 1);
+    assert.equal((await check({ mask: 0 })).selected, 0);
+    assert.equal((await check({ mask: 255, rested: true })).selected, 255);
+    await mock.handle("disconnect", []);
+    assert.deepEqual((await connect()).config, config);
+    assert.equal((await snapshot()).curvaOptical, null);
+  }
+});
+
+test("Curva: slow 81 us floating input cannot be called connected on a press/release alone", () => {
+  const weak = { selected: 1, ready: 1, down: 1, verified: 1, present: 1, floating: 0, paused: false };
+  let s = null;
+  for (let n = 0; n < 64; n++) {
+    s = M.curvaOpticalEvidence(s, weak);
+    assert.match(M.curvaOpticalText(s), /候选/);
+    assert.equal(s.restored, 0);
+  }
+  const open = { ...weak, present: 0, floating: 1 };
+  const detached = M.curvaOpticalEvidence(s, open);
+  assert.equal(detached.restored, 0);
+  assert.equal(M.curvaOpticalEvidence(detached, weak).restored, 1);
+  const paused = M.curvaOpticalEvidence(detached, { ...open, paused: true });
+  assert.equal(M.curvaOpticalEvidence(paused, weak).restored, 0);
+  const unknown = M.curvaOpticalEvidence(s, { ...open, verified: 0 });
+  assert.equal(M.curvaOpticalEvidence(unknown, weak).restored, 0);
+  assert.equal(M.curvaOpticalEvidence(detached, null), null);
+  assert.equal(M.curvaOpticalEvidence(detached, { ...weak, selected: 255 }).restored, 0);
 });

@@ -290,6 +290,7 @@ const reader = {
 let prefs = M.preferences(),
   reportedPresence = null,
   observedPresence = 0,
+  curvaOptical = null,
   listening = null,
   inlineTimer,
   editEpoch = 0,
@@ -368,7 +369,18 @@ function updateControls() {
     .forEach((el) => (el.disabled ||= !primeAdvanced || !primeBodyOpen));
   document
     .querySelectorAll("#presence-inputs input")
-    .forEach((el) => (el.disabled = $("presence-inputs").hidden));
+    .forEach((el, i) => {
+      el.parentElement.hidden = curva && i >= 8;
+      el.disabled = $("presence-inputs").hidden || el.parentElement.hidden;
+    });
+  const lab = rp && curva && connCaps.curvaOpticalLab === true;
+  const armed = !!curvaOptical?.selected;
+  $("curva-optical-lab").hidden = !lab;
+  $("curva-optical-channel").disabled = $("curva-optical-ready").disabled =
+    !lab || armed || busy || !!last?.game;
+  $("curva-optical-toggle").disabled = !lab || busy ||
+    (!armed && (!$("curva-optical-ready").checked || !!last?.game));
+  text("curva-optical-toggle", armed ? "停止验证" : "开始验证");
   document
     .querySelectorAll("#prime-zfilter .prime-edit, #prime-zfilter-apply")
     .forEach((el) => (el.disabled ||= !features.zoneFilter));
@@ -538,12 +550,22 @@ function updateControls() {
   renderReader();
   renderOnlineUpdate();
 }
+function liveOptics() {
+  return connected && curvaOptical?.selected && received && Date.now() - received < 500 &&
+    !last?.game && !last?.maintenance ? curvaOptical : null;
+}
 function activeMask() {
-  return M.presence(reportedPresence, observedPresence, prefs);
+  const mask = M.presence(reportedPresence, observedPresence, prefs);
+  return connected && backend === "curva"
+    ? M.curvaVisibleKeys(mask, prefs, liveOptics(), last?.buttons ?? 0) : mask;
 }
 // Clears stale RP2040 live state. PRIME touch display has its own source
 // (prime-levels) and is redrawn by renderPrimeLevels().
 function clearLive() {
+  if (curvaOptical?.selected) {
+    curvaOptical.opened = 0;
+    renderPresence();
+  }
   document
     .querySelectorAll("#topology .sensor")
     .forEach((el) => el.classList.remove("button-on"));
@@ -1754,6 +1776,16 @@ function renderFunctionKeys() {
 function renderPresence() {
   const mask = activeMask(),
     curva = connected && backend === "curva" ? M.curvaInputSummary(reportedPresence, observedPresence, prefs) : null;
+  const optical = liveOptics();
+  if (curva && connCaps.curvaOpticalLab)
+    text("curva-optical-state", M.curvaOpticalText(curvaOptical?.selected && !optical
+      ? { selected: curvaOptical.selected, paused: true } : optical));
+  if (curva && optical && !optical.paused && prefs.presenceMode === "auto") {
+    const off = M.countBits(optical.verified & optical.floating & ~optical.present);
+    const present = M.countBits(optical.present & optical.restored);
+    curva.hint = "光眼在位 " + present + "，断开 " + off +
+      "，待验证 " + (M.countBits(optical.selected) - off - present);
+  }
   text(
     "stat-inputs",
     curva ? curva.count : connected
@@ -4783,6 +4815,9 @@ function onConnection(s) {
       ? { ...s.capabilities }
       : {};
   curvaStreamState = null;
+  curvaOptical = null;
+  $("curva-optical-ready").checked = false;
+  $("curva-optical-channel").value = "1";
   currentCom = null;
   recomputeCaps();
   resetReader();
@@ -4845,9 +4880,12 @@ function onConnection(s) {
     ? "虚线：显示的主键位 · 区域下方：灵敏度 · 上方：实时强度"
     : "虚线：已识别按键 · 区域下方：灵敏度 · 上方：实时强度");
   $("presence-mode").querySelector('option[value="manual"]').textContent =
-    backend === "curva" ? "手动指定显示的输入" : "手动指定已连接输入";
+    backend === "curva" ? "手动指定显示的主键" : "手动指定已连接输入";
   text("presence-detail", backend === "curva"
-    ? "自动显示主控支持的输入。本次按过只统计收到的按键信号；未按过不代表未接线。手动指定只影响显示。"
+    ? (connCaps.curvaOpticalLab
+      ? "光眼需本次先验证。自动模式只隐藏已验证后信号断开的主键。"
+      : "当前组合不检测光眼接线，自动模式显示支持的主键。") +
+      "手动模式固定主键虚线。6 个功能键始终可改，按下时才亮。"
     : "优先使用设备报告的连接信息；没有报告时，首次按下后识别。");
   observedPresence = 0;
   received = 0;
@@ -5325,6 +5363,11 @@ function snapshot(s) {
   const gameChanged = !!s.game !== !!last?.game;
   received = Date.now();
   last = s;
+  if (backend === "curva" && connCaps.curvaOpticalLab && Object.hasOwn(s, "curvaOptical")) {
+    const wasArmed = !!curvaOptical?.selected;
+    curvaOptical = M.curvaOpticalEvidence(curvaOptical, s.curvaOptical);
+    if (wasArmed !== !!curvaOptical?.selected) controls();
+  }
   // Count distinct physical input bits only on incoming snapshots, never
   // on a UI repaint, touch hit or keyboard binding. Reset on every connection.
   if (Number.isInteger(s.buttons)) observedPresence |= s.buttons & 0x3fff;
@@ -6932,6 +6975,24 @@ window.addEventListener(
   },
   true,
 );
+$("curva-optical-ready").addEventListener("change", controls);
+$("curva-optical-channel").addEventListener("change", () => {
+  $("curva-optical-ready").checked = false;
+  controls();
+});
+$("curva-optical-toggle").addEventListener("click", () => {
+  // Diagnostic only: never auto-flush pending threshold/key edits to start it.
+  if (!connected || backend !== "curva" || !connCaps.curvaOpticalLab || busy) return;
+  const epoch = editEpoch, mask = curvaOptical?.selected ? 0 : Number($("curva-optical-channel").value);
+  if (mask && (!$("curva-optical-ready").checked || last?.game)) return;
+  $("curva-optical-ready").checked = false;
+  run(async () => {
+    const state = await api.call("action", "curva-optical", { mask, rested: !!mask });
+    if (epoch !== editEpoch) return;
+    curvaOptical = M.curvaOpticalEvidence(null, state);
+    renderPresence();
+  });
+});
 $("presence-mode").addEventListener("change", () => {
   $("presence-inputs").hidden = $("presence-mode").value !== "manual";
   controls();

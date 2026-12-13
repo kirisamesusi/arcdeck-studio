@@ -466,10 +466,53 @@
     const manual = prefs.presenceMode === "manual";
     return {
       count: "本次按过 " + describe(observed),
-      hint: manual ? "手动显示 " + describe(prefs.manualMask)
+      hint: manual ? "手动显示 " + countBits(prefs.manualMask & 255) + " 主键 / 6 功能键"
         : reported === null ? "未报告支持数量，未按过的键待验证"
         : "支持 " + describe(reported) + "，未按过的键待验证",
     };
+  }
+  // A manually chosen display stays authoritative. An unqualified contact
+  // or stale probe is not proof of removal. Six ordinary switches are always
+  // assignable; the separate snapshot button bits alone light them up.
+  function curvaVisibleKeys(mask, prefs, optics, buttons) {
+    const removed = prefs.presenceMode === "manual" || !optics || optics.paused
+      ? 0 : optics.selected & optics.verified & optics.floating & ~optics.present & ~buttons;
+    return 0x3f00 | (mask & 0xff & ~removed);
+  }
+  // The wire's "verified" bit only qualifies a rest/press/rest gesture.
+  // A capacitive or biased open input may mimic that sequence. Require the
+  // live session to also witness a floating state and recovery before showing
+  // it as present. Never manufacture evidence from a timeout or game pause.
+  function curvaOpticalEvidence(previous, next) {
+    if (!next?.selected) return null;
+    const prior = previous?.selected === next.selected ? previous : null;
+    const eligible = next.selected & next.verified;
+    const opened = next.paused ? 0
+      : eligible & ((prior?.opened ?? 0) | (next.floating & ~next.present));
+    const restored = eligible & ((prior?.restored ?? 0) | (opened & next.present));
+    return { ...next, opened, restored };
+  }
+  function curvaOpticalText(s) {
+    if (!s?.selected) return "仅本次连接有效。只测有源光眼，先试一个主键；不改键位和极性。";
+    if (s.paused) return "检测已暂停。游戏、维护或校准期间不探测光眼。";
+    const list = (bits) => Array.from({ length: 8 }, (_, i) => bits & (1 << i) ? i + 1 : 0)
+      .filter(Boolean).join("、");
+    const parts = [];
+    const present = s.present & s.restored;
+    const provisional = s.present & ~present;
+    if (present) parts.push("已观测到断开和恢复，在位 " + list(present));
+    if (provisional) parts.push("候选 " + list(provisional) + "（只见按放，待验证信号断开和恢复）");
+    const off = s.verified & s.floating & ~s.present;
+    if (off) parts.push("信号已断开 " + list(off));
+    const open = s.floating & ~s.verified;
+    if (open) parts.push("未验证 " + list(open) + "（浮空或开漏，无法判断接线）");
+    const press = s.ready & ~s.down;
+    if (press) parts.push("请按住 " + list(press) + " 约半秒");
+    const release = s.down & ~s.verified;
+    if (release) parts.push("请松开 " + list(release));
+    const wait = s.selected & ~(s.present | s.floating | press | release);
+    if (wait) parts.push("待确认 " + list(wait) + "，请保持松开");
+    return parts.join("；");
   }
   function presence(reported, observed, prefs) {
     if (prefs.presenceMode === "manual") return prefs.manualMask & 0x3fff;
@@ -2380,6 +2423,9 @@
     presence,
     inputSupportMask,
     curvaInputSummary,
+    curvaVisibleKeys,
+    curvaOpticalText,
+    curvaOpticalEvidence,
     countBits,
     triggerMask,
     focusZone,

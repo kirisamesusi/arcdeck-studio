@@ -140,6 +140,7 @@ async function curvaRepair() {
   await until("last && config && !__e2e.disabled('apply-psoc-baud')", "PSoC read-back");
   assert.equal(await js("$('curva-zd-rebuild-choice').hidden"), true);
   assert.equal(await js("activeMask()"), 0x3fff, "known legacy 8+2 misreport");
+  assert.equal(await js("$('curva-optical-lab').hidden && $('curva-optical-toggle').disabled"), true);
   // Exercise the real view, not just model helpers: missing ≠ saturated.
   assert.deepEqual(await js(`(() => {
     const sample = structuredClone(last);
@@ -234,6 +235,54 @@ async function curvaReplacement() {
   assert.equal(await js("document.querySelector('footer > span:first-of-type').textContent"), await js("M.STUDIO_VERSION"));
 }
 
+async function curvaOpticalLab() {
+  await open({ backend: "curva", scenario: "curva-optical" });
+  await connect("MOCK1", "curva");
+  await until("last && !busy && !$('curva-optical-lab').hidden", "optical lab");
+  const original = await js("api.call('action','read')");
+  assert.equal(await js("$('curva-optical-toggle').disabled"), true);
+  await js("$('curva-optical-ready').click(); $('curva-optical-toggle').click()");
+  await until("curvaOptical?.selected === 1 && !busy", "explicit single-key start");
+  await js("api.hint('curva-optical',{floating:1})");
+  await until("curvaOptical?.floating === 1", "unknown open input");
+  assert.match(await js("__e2e.text('curva-optical-state')"), /未验证/);
+  assert.equal(await js("$('button-divider-0').hasAttribute('hidden')"), false);
+  await js("api.hint('curva-optical',{ready:1, down:1, verified:1, present:1, floating:0})");
+  await until("curvaOptical?.present === 1", "candidate optical");
+  assert.match(await js("__e2e.text('curva-optical-state')"), /候选/);
+  assert.match(await js("__e2e.text('presence-hint')"), /光眼在位 0/);
+  await js("api.hint('curva-optical',{present:0,floating:1})");
+  await until("$('button-divider-0').hasAttribute('hidden')", "single removed");
+  assert.equal(await js("activeMask()"), 0x3ffe);
+  assert.equal(await js("getComputedStyle($('button-divider-0')).display"), "none");
+  await js("api.hint('curva-optical',{present:1,floating:0})");
+  await until("curvaOptical?.restored === 1 && activeMask()===0x3fff", "witnessed reconnection");
+  assert.match(await js("__e2e.text('curva-optical-state')"), /断开和恢复，在位 1/);
+  assert.match(await js("__e2e.text('presence-hint')"), /光眼在位 1/);
+  await js("api.hint('curva-optical',{paused:true,present:0})");
+  await until("curvaOptical?.paused && activeMask()===0x3fff", "paused");
+  await js("api.hint('curva-optical',{paused:false,present:1,floating:0})");
+  await until("curvaOptical?.present === 1 && !$('button-divider-0').hasAttribute('hidden')", "reattach");
+  await js("$('curva-optical-toggle').click()");
+  await until("!curvaOptical?.selected && !busy", "stop");
+  await js("prefs={...prefs,presenceMode:'manual', manualMask:0}; showPreferences(); renderPresence(); controls()");
+  assert.equal(await js("activeMask()"), 0x3f00);
+  assert.equal(await js("Array.from({length:6}, (_,i)=>!$('function-'+i).classList.contains('absent') && !$('bind-'+i).disabled).every(Boolean)"), true);
+  for (let i = 0; i < 6; i++) {
+    await js("api.hint('curva-buttons'," + (1 << (i+8)) + ")");
+    await until("$('function-" + i + "').classList.contains('on')", "function press");
+    await js("api.hint('curva-buttons',0)");
+    await until("!document.querySelector('.function-key.on')", "function release");
+  }
+  assert.deepEqual(await js("api.call('action','read')"), original, "the lab does not apply any config");
+  await js("$('curva-optical-ready').click(); $('curva-optical-toggle').click()");
+  await until("curvaOptical?.selected && !busy", "re-arm");
+  await js("$('disconnect').click()");
+  await until("!connected && !busy", "optical disconnect");
+  await connect("MOCK1", "curva");
+  await until("last && !busy", "fresh optical connection");
+  assert.equal(await js("!!curvaOptical?.selected || $('curva-optical-ready').checked"), false);
+}
 async function dualOneP() {
   for (const backend of ["curva", "prime-combo"]) {
     await open({ backend, scenario: "dual-1p" });
@@ -295,9 +344,10 @@ app.whenReady().then(async () => {
     await backends();
     await curvaRepair();
     await curvaReplacement();
+    await curvaOpticalLab();
     await dualOneP();
     await diy();
-    console.log("E2E PASS: four backends (visibility, disabled, focus, statistics), Curva receive + presets, panel rebuild, 8+6 inputs, dual-1P wizard, DIY pairing");
+    console.log("E2E PASS: four backends (visibility, disabled, focus, statistics), Curva receive + presets, panel rebuild, optical lab, 8+6 inputs, dual-1P wizard, DIY pairing");
     app.exit(0);
   } catch (error) {
     console.error(error);

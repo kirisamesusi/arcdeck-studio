@@ -452,6 +452,8 @@
     // mode, trusted baseline / Flash reference and the zones the simulated
     // panel keeps failing a confirmed-empty calibration on.
     const replacement = backend === "curva" && scenario === "curva-rebuild";
+    const opticalLab = backend === "curva" && scenario === "curva-optical";
+    let optical = null;
     const oldPanelOffset = (ito, i) => ito.replaced && (i < 10 || i === 18) ? 5296 : 0;
     function newIto() {
       const base = Array.from({ length: 34 }, (_, i) => 14000 + i * 57);
@@ -782,7 +784,7 @@
       const t = Date.now() - start;
       // Multi-board scenarios: the simulated player keeps tapping MOCK2 only.
       const buttons =
-        replacement ? curvaButtons : count === 1
+        replacement || opticalLab ? curvaButtons : count === 1
           ? 1 << (Math.floor(t / 600) % (backend === "curva" && !oldCurvaFw ? 14 : 10))
           : Date.now() < tapUntil ||
               (current === "MOCK2" && Math.floor(t / 400) % 3 === 0)
@@ -837,6 +839,7 @@
           return rawArr[config.map[i]] - baseArr[config.map[i]] > config.threshold[i];
         }),
         curvaStream,
+        ...(opticalLab ? { curvaOptical: optical && { ...optical } } : {}),
       };
     }
     // snapshot.curvaStream: the firmware's 20 ms windows (6 raw frames at
@@ -896,7 +899,8 @@
         // touch mode (old firmware rewrites it to 65534 in ITO 稳星).
         capabilities:
           backend === "curva" && !touchOnly()
-            ? { curvaZoneDisable: !oldCurvaFw, curvaRebuild: !oldCurvaFw } : {},
+            ? { curvaZoneDisable: !oldCurvaFw, curvaRebuild: !oldCurvaFw,
+                ...(opticalLab ? { curvaOpticalLab: true } : {}) } : {},
         config: touchOnly() ? null : structuredClone(boardState().config),
         prime: hasTouch()
           ? {
@@ -927,6 +931,7 @@
       liveTimer = streamTimer = null;
       curvaCal = false;
       curvaButtons = 0;
+      optical = null;
       pressed = null;
       // A picked PRIME image and a simulated tap belong to this session only.
       chosen = null;
@@ -1158,6 +1163,15 @@
           return true;
         case "curva-ito-status":
           return itoStatus(curvaIto());
+        case "curva-optical": {
+          if (!opticalLab) throw Error("当前设备不支持光眼检测实验");
+          const selected = arg?.mask;
+          if (!inRange(selected, 0, 255) || (selected !== 255 && (selected & (selected - 1))) ||
+              (selected && arg?.rested !== true)) throw Error("请确认已松开");
+          if (selected && curvaButtons) throw Error("手台忙碌，请退出游戏并松开按键");
+          optical = { selected, ready: 0, down: 0, verified: 0, present: 0, floating: 0, paused: false };
+          return { ...optical };
+        }
         case "curva-ito-mode": {
           const ito = curvaIto();
           if (
@@ -1611,7 +1625,8 @@
       hint(kind, data) {
         if (kind === "press") pressed = Number.isInteger(data) ? data : null;
         if (kind === "curva-cal") curvaCal = !!data;
-        if (replacement && kind === "curva-buttons" && inRange(data, 0, 0x3fff))
+        if (opticalLab && optical?.selected && kind === "curva-optical") Object.assign(optical, data);
+        if ((replacement || opticalLab) && kind === "curva-buttons" && inRange(data, 0, 0x3fff))
           curvaButtons = data;
         // Curva ITO fault injection:
         // { badZones?, gap8ms?, gap100ms?, haveBase?, faultCodes? }.

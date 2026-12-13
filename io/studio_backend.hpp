@@ -40,6 +40,7 @@ class StudioBackend {
   CurvaStream curva_stream_;
   Array curva_map_;
   bool extended_stream_{};
+  uint8_t optical_mask_{};
   bool lighting_pending_{};
   std::optional<Board> online_reconnect_;
   std::string studio_update_job_;

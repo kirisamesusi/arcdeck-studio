@@ -185,6 +185,34 @@ uint32_t management_capabilities(const Json &info) {
   return mask.null() ? 0 : mask.integer();
 }
 
+bool curva_optical_supported(std::string_view backend, const Json &info, uint32_t capabilities) {
+  constexpr uint32_t required = curva_extended_telemetry | curva_zone_disable |
+                                curva_touch_rebuild | curva_optical_lab;
+  return backend == "curva" && (capabilities & required) == required &&
+    !info.get("product").null() && info.get("product").string() == "Curva RP2040-Zero" &&
+    !info.get("psocLink").null() && info.get("psocLink").integer() == 1 &&
+    !info.get("inputPresenceMask").null() && info.get("inputPresenceMask").integer() == 0x3fff;
+}
+
+Bytes curva_optical_request(const Json &arg) {
+  const auto mask = arg.get("mask").integer(0, 255);
+  if (mask && (!arg.get("rested").boolean() || (mask != 255 && (mask & (mask - 1)))))
+    throw std::runtime_error("请选择单个主键或全部主键，并确认已松开");
+  return {0xc1, uint8_t(mask)};
+}
+
+Json decode_curva_optical(std::span<const uint8_t> data, uint8_t selected) {
+  // A polarity change or expired management lease can legitimately disarm it.
+  if (data.size() != 8 || data[0] != 1 || (data[1] && data[1] != selected) ||
+      (data[2] & ~data[1]) || (data[3] & ~data[2]) || (data[4] & ~data[3]) ||
+      (data[5] & ~data[4]) || (data[6] & ~data[1]) || (data[6] & data[5]) ||
+      data[7] > 1)
+    throw std::runtime_error("光眼检测状态无效");
+  return Object{{"selected", data[1]}, {"ready", data[2]}, {"down", data[3]},
+                {"verified", data[4]}, {"present", data[5]}, {"floating", data[6]},
+                {"paused", bool(data[7])}};
+}
+
 void CurvaStream::reset() {
   ++generation_;
   last_seq_.reset();
