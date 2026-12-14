@@ -26,6 +26,11 @@ enum {
 enum {
   MGMT_CAP_TOUCH_STREAM = 1u << 0,
   MGMT_CAP_TOUCH_DISABLE = 1u << 1,
+  MGMT_CAP_TOUCH_REBUILD = 1u << 2,
+  MGMT_CAP_OPTICAL_LAB = 1u << 3,
+  MGMT_CAL_REBUILD = 1,
+  MGMT_CAL_WAS_REBUILD = 1u << 4,
+  MGMT_CAL_INTERRUPTED = 1u << 5,
   MGMT_TOUCH_VIEW_CONFIRMED = 1u << 0,
   MGMT_TOUCH_VIEW_FAULTS = 1u << 1,
 };
@@ -58,7 +63,7 @@ typedef struct {
   uint16_t peak[CHANNELS], range16[CHANNELS], samples;
   uint32_t last_ms;
   uint64_t sources, peak_sources;
-  bool seen, broken;
+  bool seen, broken, slow_cadence;
 } TouchWindow;
 typedef struct {
   uint8_t samples[INPUT_DELAY_SLOTS];
@@ -76,8 +81,9 @@ typedef struct {
   uint8_t below[CHANNELS]; // Logical zone order.
   uint8_t mode, cal_n;
   bool have_base, calibrating, cal_retry, cal_succeeded, have_confirmed;
-  bool cal_blocked;
-  bool stream_seen, stream_lost, gap_8ms_seen, gap_100ms_seen;
+  bool cal_blocked, cal_rebuild, cal_interrupted;
+  bool stream_seen, stream_lost, gap_8ms_seen, gap_100ms_seen, gap_broken;
+  uint8_t slow_intervals;
   uint64_t cal_fault_mask;
   uint8_t cal_fault_code[CHANNELS];
   uint64_t disabled_mask, disabled_sources, base_sources, confirmed_sources;
@@ -103,6 +109,9 @@ typedef struct {
 typedef void (*PacketHandler)(uint8_t cmd, uint8_t seq, const uint8_t *data,
                               uint16_t len, void *ctx);
 void config_defaults(Config *c);
+#if !ARCDECK_PRIME_KEYS
+void config_boot_wiring(Config *c, const char *target, bool saved);
+#endif
 void config_encode(const Config *c, uint8_t out[CONFIG_SIZE]);
 bool config_decode(Config *c, const uint8_t *data, size_t len);
 bool touch_config_valid(const Config *c);
@@ -119,6 +128,10 @@ void touch_apply_config(Touch *t, const Config *c, uint32_t now_ms);
 bool touch_reference_for_save(const Touch *t, const Config *c,
                               TouchSettings *next);
 void touch_start_calibration(Touch *t, uint32_t now_ms);
+bool touch_idle(const Touch *t);
+uint8_t touch_calibration_request(Touch *t, uint32_t now_ms, bool busy,
+                                  const uint8_t *request, size_t len, uint8_t *out);
+void touch_interrupt_rebuild(Touch *t);
 void touch_poll(Touch *t, uint32_t now_ms);
 void touch_stream_reset(Touch *t, uint32_t now_ms);
 bool touch_has_base(const Touch *t);

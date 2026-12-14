@@ -317,6 +317,67 @@
       Math.min(999, Math.round(((raw - baseline) * STEPS) / SCALE)),
     );
   }
+  // Logical zone → physical input, inverse of docs/reference/curva-legacy.ini.
+  // Keep this historical wiring unchanged for original INI imports.
+  const CURVA_LEGACY_MAP = Object.freeze([
+    32, 28, 23, 19, 15, 11, 6, 2, 33, 29, 24, 20, 16, 12, 7, 3, 27, 9,
+    0, 30, 25, 21, 17, 13, 8, 4, 1, 31, 26, 22, 18, 14, 10, 5,
+  ]);
+  // Curva Zero v1 current wiring exchanges just C2 (17) and E7 (32).
+  const CURVA_ZERO_MAP = Object.freeze(swapMapping(CURVA_LEGACY_MAP, 17, 10));
+  // The snapshot's global flag can mean that only some channels have a base.
+  function curvaSnapshotDelta(s, ch) {
+    const base = s?.baseline?.[ch], raw = s?.raw?.[ch];
+    return s?.calibrated && Number.isInteger(ch) && Number.isFinite(raw) &&
+      Number.isFinite(base) && base > 0 && base < 65535 ? raw - base : null;
+  }
+  async function readCurvaReceive(action) {
+    const config = await action("read");
+    const link = await action("psoc-link-read");
+    const state = await action("snapshot");
+    if (![0, 1].includes(config?.psocFormat) || !link?.supported ||
+        ![230400, 222222].includes(link.baud) || typeof state?.dirty !== "boolean")
+      throw Error("无法核对设备的格式、速率或主配置状态");
+    return { config, baud: link.baud, state };
+  }
+  // cmd6 saves ALL 121 bytes; never construct this write from UI drafts.
+  // cmd16 is a separate commit. Do not imply an atomic or automatic rollback.
+  async function saveCurvaReceive(action, psocFormat, baud) {
+    if (![0, 1].includes(psocFormat) || ![230400, 222222].includes(baud))
+      throw Error("触摸格式或速率无效");
+    const { config, state } = await readCurvaReceive(action);
+    if (state.game) throw Error("游戏会话中，未写入触摸设置");
+    if (state.dirty) {
+      const restore = config.psocFormat !== psocFormat
+        ? "先将格式选回" + (config.psocFormat ? "新格式" : "旧格式") + "，" : "";
+      throw Error("主配置有未保存的参数。" + restore + "到「参数与映射」核对并保存主配置后再重试。");
+    }
+    const next = { ...config, psocFormat };
+    const matches = (actual) => actual && Object.keys(next).every(
+      (k) => JSON.stringify(actual[k]) === JSON.stringify(next[k]));
+    let stage = "格式未更改，速率保存未确认";
+    try {
+      if (config.psocFormat !== psocFormat) {
+        stage = "格式应用未确认，速率未写入";
+        const applied = await action("apply", next);
+        if (!matches(applied)) throw Error("主配置读回不一致，未保存");
+        stage = "格式已应用但保存未确认，速率未写入";
+        if (await action("save") !== true) throw Error("未收到保存确认");
+        stage = "格式已保存，速率保存未确认";
+      }
+      const result = await action("psoc-link-apply", baud);
+      if (!result?.supported || result.baud !== baud) throw Error("速率读回不一致");
+      stage = "已收到保存确认，最终核对失败";
+      const actual = await readCurvaReceive(action);
+      if (actual.baud !== baud || !matches(actual.config))
+        throw Error("主配置或速率读回不一致");
+      if (actual.state.dirty || actual.state.linkDirty === true)
+        throw Error("设备仍有未保存参数");
+      return actual;
+    } catch (error) {
+      throw Error(stage + "：" + error.message);
+    }
+  }
   function swapMapping(mapping, index, value) {
     if (!Number.isInteger(value) || value < 0 || value > 33)
       throw Error("物理通道应为 0～33 的整数");
@@ -388,6 +449,70 @@
         82: "↑",
       }, usage) ?? "键码 " + usage
     );
+  }
+  // The original Curva Zero firmware scanned all 14 inputs but returned
+  // a hardcoded 8+2 mask. Do not extrapolate to unknown boards or PRIME.
+  function inputSupportMask(backend, info) {
+    const mask = info?.inputPresenceMask;
+    if (!Number.isInteger(mask)) return null;
+    if (backend === "curva" && info.product === "Curva RP2040-Zero" &&
+        info.psocLink === 1 && mask === 1023)
+      return 0x3fff;
+    return mask & 0x3fff;
+  }
+  function curvaInputSummary(reported, observed, prefs) {
+    const describe = (bits) =>
+      `${countBits(bits & 255)} 主键 / ${countBits((bits >>> 8) & 63)} 功能键`;
+    const manual = prefs.presenceMode === "manual";
+    return {
+      count: "本次按过 " + describe(observed),
+      hint: manual ? "手动显示 " + countBits(prefs.manualMask & 255) + " 主键 / 6 功能键"
+        : reported === null ? "未报告支持数量，未按过的键待验证"
+        : "支持 " + describe(reported) + "，未按过的键待验证",
+    };
+  }
+  // A manually chosen display stays authoritative. An unqualified contact
+  // or stale probe is not proof of removal. Six ordinary switches are always
+  // assignable; the separate snapshot button bits alone light them up.
+  function curvaVisibleKeys(mask, prefs, optics, buttons) {
+    const removed = prefs.presenceMode === "manual" || !optics || optics.paused
+      ? 0 : optics.selected & optics.verified & optics.floating & ~optics.present & ~buttons;
+    return 0x3f00 | (mask & 0xff & ~removed);
+  }
+  // The wire's "verified" bit only qualifies a rest/press/rest gesture.
+  // A capacitive or biased open input may mimic that sequence. Require the
+  // live session to also witness a floating state and recovery before showing
+  // it as present. Never manufacture evidence from a timeout or game pause.
+  function curvaOpticalEvidence(previous, next) {
+    if (!next?.selected) return null;
+    const prior = previous?.selected === next.selected ? previous : null;
+    const eligible = next.selected & next.verified;
+    const opened = next.paused ? 0
+      : eligible & ((prior?.opened ?? 0) | (next.floating & ~next.present));
+    const restored = eligible & ((prior?.restored ?? 0) | (opened & next.present));
+    return { ...next, opened, restored };
+  }
+  function curvaOpticalText(s) {
+    if (!s?.selected) return "仅本次连接有效。只测有源光眼，先试一个主键；不改键位和极性。";
+    if (s.paused) return "检测已暂停。游戏、维护或校准期间不探测光眼。";
+    const list = (bits) => Array.from({ length: 8 }, (_, i) => bits & (1 << i) ? i + 1 : 0)
+      .filter(Boolean).join("、");
+    const parts = [];
+    const present = s.present & s.restored;
+    const provisional = s.present & ~present;
+    if (present) parts.push("已观测到断开和恢复，在位 " + list(present));
+    if (provisional) parts.push("候选 " + list(provisional) + "（只见按放，待验证信号断开和恢复）");
+    const off = s.verified & s.floating & ~s.present;
+    if (off) parts.push("信号已断开 " + list(off));
+    const open = s.floating & ~s.verified;
+    if (open) parts.push("未验证 " + list(open) + "（浮空或开漏，无法判断接线）");
+    const press = s.ready & ~s.down;
+    if (press) parts.push("请按住 " + list(press) + " 约半秒");
+    const release = s.down & ~s.verified;
+    if (release) parts.push("请松开 " + list(release));
+    const wait = s.selected & ~(s.present | s.floating | press | release);
+    if (wait) parts.push("待确认 " + list(wait) + "，请保持松开");
+    return parts.join("；");
   }
   function presence(reported, observed, prefs) {
     if (prefs.presenceMode === "manual") return prefs.manualMask & 0x3fff;
@@ -987,6 +1112,12 @@
     };
     let message;
     if (error) message = `零漂复位失败：${options.errorText ?? error?.message ?? String(error)}`;
+    else if (ok && options.rebuild)
+      message = result.savedRef
+        ? "基线已重建并保存至 Flash。请断电重连，复核空载和按下、松开。"
+        : refNotSaved
+          ? "运行基线已重建，但 Flash 保存失败。请检查连接和空载状态后重试。"
+          : "基线已重建，仅本次上电有效。验证触摸正常后，再次空载勾选重建和写入 Flash。";
     else if (ok)
       message = result.savedRef
         ? "新基线已写入，Flash 可信空载参考已保存。"
@@ -1589,7 +1720,7 @@
       );
     if (gap8ms >= CURVA_ITO_GAP8_WARN)
       notes.push(
-        curvaIssue("contact", "yellow", `帧间隔 >8ms 共 ${gap8ms} 次：检查 PSoC 排线是否松动`),
+        curvaIssue("contact", "yellow", `帧间隔 >8ms 共 ${gap8ms} 次：稳定慢帧也会计数，请结合断流和接收异常判断`),
       );
     if (floatingGround)
       notes.push(
@@ -2731,6 +2862,11 @@
     METRONOME_MAX_UI_DELAY_MS,
     thresholdDisplay,
     curvaDeltaDisplay,
+    curvaSnapshotDelta,
+    CURVA_LEGACY_MAP,
+    CURVA_ZERO_MAP,
+    readCurvaReceive,
+    saveCurvaReceive,
     thresholdRaw,
     intensity,
     curvaBaselineWindow,
@@ -2750,6 +2886,11 @@
     keyUsage,
     keyName,
     presence,
+    inputSupportMask,
+    curvaInputSummary,
+    curvaVisibleKeys,
+    curvaOpticalText,
+    curvaOpticalEvidence,
     countBits,
     triggerMask,
     focusZone,

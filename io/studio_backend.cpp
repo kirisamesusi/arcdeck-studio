@@ -238,7 +238,9 @@ Json StudioBackend::connect(const std::string &path) {
     next_snapshot_ = 0;
     Json state = Object{{"connected", true}, {"backend", backend_}, {"path", path}, {"info", info_},
       {"config", config}, {"prime", prime_state},
-      {"capabilities", Object{{"curvaZoneDisable", bool(capabilities_ & curva_zone_disable)}}}};
+      {"capabilities", Object{{"curvaZoneDisable", bool(capabilities_ & curva_zone_disable)},
+                              {"curvaOpticalLab", curva_optical_supported(backend_, info_, capabilities_)},
+                              {"curvaRebuild", backend_ == "curva" && curva_rebuild_supported(capabilities_)}}}};
     event_("connection", state);
     if (channel_.connected()) sync_lighting(load_preferences());
     if (update_.copied && channel_.connected()) {
@@ -267,6 +269,7 @@ void StudioBackend::disconnect(bool notify) {
   channel_.close();
   capabilities_ = 0;
   extended_stream_ = false;
+  optical_mask_ = 0;
   curva_map_.clear();
   curva_stream_.reset();
   path_.clear();
@@ -289,6 +292,17 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
   if (!channel_.connected()) throw std::runtime_error("尚未连接 RP2040 管理接口");
   if (name == "curva-ito-status" || name == "curva-ito-mode" || name == "curva-zero-drift")
     return curva_touch(name, arg);
+  if (name == "curva-optical") {
+    if (!curva_optical_supported(backend_, info_, capabilities_))
+      throw std::runtime_error("当前设备不支持光眼检测实验");
+    const auto request = curva_optical_request(arg);
+    if (request[1] && game()) throw std::runtime_error("请先退出游戏，再验证光眼");
+    auto state = decode_curva_optical(channel_.request(31, request), request[1]);
+    if (state.get("selected").integer() != request[1])
+      throw std::runtime_error("未开启光眼检测，请重新连接");
+    optical_mask_ = request[1];
+    return state;
+  }
   if (name == "read") return decode_config(channel_.request(3));
   if (name == "snapshot") return decode_snapshot(channel_.request(2));
   if (name == "lights") { channel_.request(7, byte_array(arg, 27)); return true; }
@@ -510,9 +524,10 @@ Json StudioBackend::curva_touch(std::string_view name, const Json &arg) {
     return decode_curva_telemetry(channel_.request(telemetry,
         fault_codes ? std::span<const uint8_t>(fault_view) : std::span<const uint8_t>{}), map).status;
 
-  const bool save = optional_flag("saveRef");
-  auto old_base = decode_curva_samples(channel_.request(start_cal, calibration_view), map);
-  // Firmware ends the manual calibration within 200 ms, even without frames.
+  const bool save = optional_flag("saveRef"), rebuild = optional_flag("rebuild");
+  const auto request = curva_calibration_request(capabilities_, rebuild);
+  auto old_base = decode_curva_samples(channel_.request(start_cal, request), map);
+  // Firmware allows 200 ms for fast senders or 300 ms for stable slow ITO.
   const auto deadline = GetTickCount64() + 500;
   CurvaTouchTelemetry result;
   for (;;) {
@@ -523,18 +538,19 @@ Json StudioBackend::curva_touch(std::string_view name, const Json &arg) {
     if (!result.status.get("calibrating").boolean()) break;
     Sleep(15);
   }
+  const bool confirmed = curva_calibration_confirmed(result, rebuild);
   bool saved_ref = false;
-  if (result.confirmed && save) {
+  if (confirmed && save) {
     try {
       const Maintenance maintenance(channel_);
       channel_.request(save_ref, {}, 2000);
       saved_ref = true;
     } catch (const DeviceStatus &e) {
       // The calibration succeeded even if persistence was refused.
-      if (e.status != 3 && e.status != 5) throw;
+      if (e.status != 3 && e.status != 5 && !(rebuild && e.status == 4)) throw;
     }
   }
-  return Object{{"ok", result.confirmed}, {"faultZones", result.status.get("faultZones")},
+  return Object{{"ok", confirmed}, {"faultZones", result.status.get("faultZones")},
     {"faultCodes", result.status.get("faultCodes")},
     {"oldBase", std::move(old_base)}, {"newBase", result.status.get("base")}, {"savedRef", saved_ref}};
 }
@@ -1034,6 +1050,9 @@ Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::f
   static_cast<void>(args.array());
   if (op == "hello") return Object{{"v", 1}, {"host", "webview2"},
     {"capabilities", Object{{"desktop", true}, {"prime", true}, {"roleRestart", true},
+#if defined(ARCDECK_TEST_BUILD) && ARCDECK_TEST_BUILD
+                            {"testBuild", true},
+#endif
                             {"rolePreflight", true}, {"bootselVerify", true}, {"onlineUpdate", true}}}};
   if (op == "update-job-status") return online_update_.status(args.at(0).string());
   if (online_update_.running()) throw UpdateFailure("busy", "在线更新任务正在运行");
@@ -1177,6 +1196,19 @@ void StudioBackend::tick() {
     catch (const std::exception &e) { event_("fault", e.what()); }
     if (lighting_pending_ && now >= next_lighting_ && !snapshot.get("game").boolean() &&
         !snapshot.get("buttons").integer()) sync_lighting(load_preferences());
+    if (optical_mask_) {
+      try {
+        constexpr std::array<uint8_t, 1> poll{0xc1};
+        auto state = decode_curva_optical(channel_.request(31, poll, 150), optical_mask_);
+        if (!state.get("selected").integer()) optical_mask_ = 0;
+        snapshot["curvaOptical"] = std::move(state);
+      } catch (const std::exception &e) {
+        // This optional diagnostic must not drop the normal device connection.
+        optical_mask_ = 0;
+        snapshot["curvaOptical"] = nullptr;
+        event_("fault", std::string("已停止光眼检测：") + e.what());
+      }
+    }
     event_("snapshot", std::move(snapshot));
   } catch (const std::exception &e) {
     event_("fault", e.what());

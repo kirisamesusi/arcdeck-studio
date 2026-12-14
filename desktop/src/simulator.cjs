@@ -24,12 +24,12 @@ class Simulator {
     // Same policy cmd 11 reports before any cmd 12: cmd 13 may run first.
     this.lightPolicy = Buffer.from([1, 1, 0, 50, 3, 0x57, 0x9b, 0xff]);
     this.lightDirty = false;
-    this.config = defaults();
+    this.config = defaults("arcdeck-curva-zero-v1");
     this.start = Date.now();
     this.maintenance = false;
     this.live = false;
     this.dirty = false;
-    this.saved = defaults();
+    this.saved = structuredClone(this.config);
     this.nfc = {
       module: "ready",
       mode: "aime",
@@ -70,11 +70,12 @@ class Simulator {
     b.writeUInt32LE(t, 0);
     b.writeUInt32LE(Math.floor(t / 5), 4);
     b.writeUInt32LE(3, 16);
-    b.writeUInt16LE(1 << (Math.floor(t / 600) % 10), 20);
-    b[22] = 1 | (this.maintenance ? 2 : 0) | (this.dirty ? 4 : 0);
+    b.writeUInt16LE(1 << (Math.floor(t / 600) % 14), 20);
+    b[22] = 1 | (this.maintenance ? 2 : 0) | (this.dirty ? 4 : 0) |
+      32 | (this.linkDirty ? 16 : 0);
     for (let i = 0; i < 34; i++) {
       const base = 14000 + i * 57,
-        pressed = Math.floor(t / 600) % 34 === i;
+        pressed = this.config.map[Math.floor(t / 600) % 34] === i;
       const raw = Math.round(
         base + Math.max(0, Math.sin(t / 150 + i) * 36) + (pressed ? 3400 : 0),
       );
@@ -106,7 +107,7 @@ class Simulator {
               schema: 1,
               flash: 2097152,
               bootRole: 1,
-              inputPresenceMask: 1023,
+              inputPresenceMask: 0x3fff,
               lightingPolicy: 1,
               touchModel: 161,
               ioHid: 1,
@@ -183,11 +184,18 @@ class Simulator {
             ![230400, 222222].includes(data.readUInt32LE())
           )
             status = 2;
-          else this.psocBaud = data.readUInt32LE();
+          else {
+            const baud = data.readUInt32LE();
+            if (baud !== (this.psocBaud || 230400)) this.linkDirty = true;
+            this.psocBaud = baud;
+          }
           break;
         case 16:
           if (!this.maintenance) status = 3;
-          else this.savedPsocBaud = this.psocBaud;
+          else {
+            this.savedPsocBaud = this.psocBaud;
+            this.linkDirty = false;
+          }
           break;
         case 18:
           if (data.length) status = 2;

@@ -220,12 +220,73 @@ void test_curva_telemetry() {
   codes[33] = 4;
   expected["faultCodes"] = codes;
   assert(decoded_ext.confirmed && decoded_ext.status.dump() == expected.dump());
+
+  // No legacy/reduced-capability command probes and no fallback to an
+  // ordinary zero drift (which would mis-handle a latched touch).
+  for (const auto caps : {0u, 1u, 2u, 3u, 4u, 6u}) {
+    assert(curva_calibration_request(caps, false) == Bytes{1});
+    assert(rejected([&] { curva_calibration_request(caps, true); }));
+  }
+  assert(curva_calibration_request(7, true) == (Bytes{1, 1}));
+  assert(!decoded.rebuild && !decoded_ext.interrupted);
+  assert(curva_calibration_confirmed(decoded, false));
+  assert(rejected([&] { curva_calibration_confirmed(decoded_ext, true); }));
+  auto rebuild = Bytes(extended.size());
+  rebuild[0] = 2;
+  rebuild[1] = 1;
+  rebuild[3] = 16;
+  const auto check = [&] {
+    return curva_calibration_confirmed(decode_curva_telemetry(rebuild, map), true);
+  };
+  assert(!check());
+  rebuild[3] = 16 | 8;
+  assert(check());
+  rebuild.back() = 1;
+  assert(rejected(check));
+  rebuild.back() = 0;
+  rebuild[4] = 1;
+  assert(rejected(check));
+  rebuild[4] = 0;
+  rebuild[3] = 16 | 32;
+  assert(rejected(check));
+  rebuild[3] = 16 | 8;
+  rebuild[2] = 1;
+  assert(rejected(check));
+  rebuild[2] = 0;
+  rebuild[0] = 0;
+  assert(rejected(check));
   assert(rejected([&] { decode_curva_telemetry(std::span(extended).first(extended.size() - 1), map); }));
   extended.back() = 0x51;
   assert(rejected([&] { decode_curva_telemetry(extended, map); }));
   assert(rejected([&] { decode_curva_telemetry(std::span(telemetry).first(telemetry.size() - 1), map); }));
   telemetry[8] |= 4;
   assert(rejected([&] { decode_curva_telemetry(telemetry, map); }));
+}
+
+void test_curva_optical() {
+  Json info = Object{{"product", "Curva RP2040-Zero"}, {"psocLink", 1}, {"inputPresenceMask", 16383}};
+  assert(curva_optical_supported("curva", info, 15));
+  assert(!curva_optical_supported("curva", info, 7));
+  assert(!curva_optical_supported("curva", info, 8));
+  assert(!curva_optical_supported("prime-combo", info, 15));
+  assert(!curva_optical_supported("curva", Object{}, 15));
+  info["inputPresenceMask"] = 1023;
+  assert(!curva_optical_supported("curva", info, 15));
+  assert(curva_optical_request(Object{{"mask", 0}}) == (Bytes{0xc1, 0}));
+  for (unsigned mask : {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u, 255u}) {
+    assert(curva_optical_request(Object{{"mask", mask}, {"rested", true}}) == (Bytes{0xc1, uint8_t(mask)}));
+    assert(rejected([&] { curva_optical_request(Object{{"mask", mask}}); }));
+    assert(rejected([&] { curva_optical_request(Object{{"mask", mask}, {"rested", false}}); }));
+  }
+  for (unsigned mask : {3u, 127u, 256u, 0x3fffu})
+    assert(rejected([&] { curva_optical_request(Object{{"mask", mask}, {"rested", true}}); }));
+  const auto good = decode_curva_optical(Bytes{1, 255, 7, 3, 3, 1, 2, 0}, 255);
+  assert(good.get("present").integer() == 1 && good.get("verified").integer() == 3);
+  assert(!good.get("paused").boolean() && good.get("floating").integer() == 2);
+  for (const auto &bad : {Bytes{}, Bytes{2, 1, 0, 0, 0, 0, 0, 0}, Bytes{1, 2, 0, 0, 0, 0, 0, 0},
+                          Bytes{1, 1, 1, 1, 1, 1, 1, 0}, Bytes{1, 1, 0, 0, 0, 1, 0, 0},
+                          Bytes{1, 1, 0, 0, 0, 0, 0, 2}})
+    assert(rejected([&] { decode_curva_optical(bad, 1); }));
 }
 
 void test_curva_stream() {
@@ -262,6 +323,13 @@ void test_curva_stream() {
   assert(!batch.gap && batch.received_at == 11);
 
   assert(decode_snapshot(std::span(snapshot).first(prefix)).get("frames").integer() == 1200);
+  Bytes flags(prefix);
+  flags[22] = 16;
+  assert(decode_snapshot(flags).get("linkDirty").null()); // No support bit.
+  flags[22] = 32 | 4;
+  assert(!decode_snapshot(flags).get("linkDirty").boolean() && decode_snapshot(flags).get("dirty").boolean());
+  flags[22] = 32 | 16;
+  assert(decode_snapshot(flags).get("linkDirty").boolean() && !decode_snapshot(flags).get("dirty").boolean());
   const auto map = curva_reverse_endpoints();
   CurvaStream stream;
   const auto decoded = stream.ingest(batch, map);
@@ -668,6 +736,7 @@ int main() {
   test_update_zip_paths();
   test_curva_telemetry();
   test_curva_stream();
+  test_curva_optical();
   test_mai2_button_latch();
   const auto unicode = Json::parse(R"({"a":"测试\u0020\uD83D\uDE00","b":[true,null,1.25]})");
   assert(Json::parse(unicode.dump()).dump() == unicode.dump());

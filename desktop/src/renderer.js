@@ -142,7 +142,7 @@ const onlineUpdate = {
   studio: null,
 };
 let comEpoch = 0;
-let psocLinkReady = false;
+let psocLinkReady = false, psocActiveBaud = null, psocLinkNote = "";
 let inventory = { boards: [], primes: [] },
   connectPath = "",
   lastBoard = null,
@@ -290,6 +290,7 @@ const reader = {
 let prefs = M.preferences(),
   reportedPresence = null,
   observedPresence = 0,
+  curvaOptical = null,
   listening = null,
   inlineTimer,
   editEpoch = 0,
@@ -368,7 +369,18 @@ function updateControls() {
     .forEach((el) => (el.disabled ||= !primeAdvanced || !primeBodyOpen));
   document
     .querySelectorAll("#presence-inputs input")
-    .forEach((el) => (el.disabled = $("presence-inputs").hidden));
+    .forEach((el, i) => {
+      el.parentElement.hidden = curva && i >= 8;
+      el.disabled = $("presence-inputs").hidden || el.parentElement.hidden;
+    });
+  const lab = rp && curva && connCaps.curvaOpticalLab === true;
+  const armed = !!curvaOptical?.selected;
+  $("curva-optical-lab").hidden = !lab;
+  $("curva-optical-channel").disabled = $("curva-optical-ready").disabled =
+    !lab || armed || busy || !!last?.game;
+  $("curva-optical-toggle").disabled = !lab || busy ||
+    (!armed && (!$("curva-optical-ready").checked || !!last?.game));
+  text("curva-optical-toggle", armed ? "停止验证" : "开始验证");
   document
     .querySelectorAll("#prime-zfilter .prime-edit, #prime-zfilter-apply")
     .forEach((el) => (el.disabled ||= !features.zoneFilter));
@@ -404,7 +416,8 @@ function updateControls() {
     !(caps.has("serial-curva") || primeComReady);
   $("com-prime-role").disabled = !connected || busy;
   $("psoc-baud").disabled = $("apply-psoc-baud").disabled =
-    !connected || busy || !psocLinkReady;
+    !rp || !curva || busy || !psocLinkReady || !!last?.game;
+  $("curva-preset-map").disabled = !rp || !curva || busy || !!last?.game;
   $("batch-selected").disabled = !rp || busy || !selected.size || !curva;
   $("prime-batch-selected").disabled = !primeReady || busy || !selected.size;
   const board = selectedBoard();
@@ -430,6 +443,9 @@ function updateControls() {
   $("curva-zd-start").disabled =
     !itoReady || busy || zdRunning || !!last?.game;
   $("curva-zd-save-ref").disabled = !itoReady || busy || zdRunning;
+  const allowRebuild = itoReady && connCaps.curvaRebuild === true && curvaItoStatus.mode === 2;
+  $("curva-zd-rebuild-choice").hidden = !allowRebuild;
+  $("curva-zd-rebuild").disabled = !allowRebuild || busy || zdRunning || !!last?.game;
   $("curva-cal-track").hidden = optimiser?.mode !== "curva";
   document.querySelectorAll('input[name="curva-cal-track"]').forEach(
     (radio) =>
@@ -536,12 +552,22 @@ function updateControls() {
   renderReader();
   renderOnlineUpdate();
 }
+function liveOptics() {
+  return connected && curvaOptical?.selected && received && Date.now() - received < 500 &&
+    !last?.game && !last?.maintenance ? curvaOptical : null;
+}
 function activeMask() {
-  return M.presence(reportedPresence, observedPresence, prefs);
+  const mask = M.presence(reportedPresence, observedPresence, prefs);
+  return connected && backend === "curva"
+    ? M.curvaVisibleKeys(mask, prefs, liveOptics(), last?.buttons ?? 0) : mask;
 }
 // Clears stale RP2040 live state. PRIME touch display has its own source
 // (prime-levels) and is redrawn by renderPrimeLevels().
 function clearLive() {
+  if (curvaOptical?.selected) {
+    curvaOptical.opened = 0;
+    renderPresence();
+  }
   document
     .querySelectorAll("#topology .sensor")
     .forEach((el) => el.classList.remove("button-on"));
@@ -1751,10 +1777,21 @@ function renderFunctionKeys() {
   renderKeys();
 }
 function renderPresence() {
-  const mask = activeMask();
+  const mask = activeMask(),
+    curva = connected && backend === "curva" ? M.curvaInputSummary(reportedPresence, observedPresence, prefs) : null;
+  const optical = liveOptics();
+  if (curva && connCaps.curvaOpticalLab)
+    text("curva-optical-state", M.curvaOpticalText(curvaOptical?.selected && !optical
+      ? { selected: curvaOptical.selected, paused: true } : optical));
+  if (curva && optical && !optical.paused && prefs.presenceMode === "auto") {
+    const off = M.countBits(optical.verified & optical.floating & ~optical.present);
+    const present = M.countBits(optical.present & optical.restored);
+    curva.hint = "光眼在位 " + present + "，断开 " + off +
+      "，待验证 " + (M.countBits(optical.selected) - off - present);
+  }
   text(
     "stat-inputs",
-    connected
+    curva ? curva.count : connected
       ? M.countBits(mask & 255) +
           " 个按键 / " +
           M.countBits(mask >> 8) +
@@ -1763,7 +1800,7 @@ function renderPresence() {
   );
   text(
     "presence-hint",
-    !connected
+    curva ? curva.hint : !connected
       ? "连接后识别"
       : prefs.presenceMode === "manual"
         ? "手动指定"
@@ -1832,6 +1869,8 @@ function fill(c) {
   $("role").value = c.role;
   renderComTargets();
   $("psoc-format").value = c.psocFormat;
+  psocLinkNote = "";
+  renderPsocLinkStatus();
   renderMapping();
   if (backend === "curva") renderThresholds();
   renderFunctionKeys();
@@ -2513,10 +2552,7 @@ function curvaTestZone(z, s) {
   const T = config?.threshold?.[z],
     ch = config?.map?.[z],
     enabled = Number.isInteger(T) && T > 0 && T < 65535,
-    d =
-      s && Number.isInteger(ch) && Number.isFinite(s.raw?.[ch]) && Number.isFinite(s.baseline?.[ch])
-        ? Math.round(s.raw[ch] - s.baseline[ch])
-        : null,
+    d = M.curvaSnapshotDelta(s, ch),
     // T_on sits at mid-scale so every bar reads the same way.
     scale = enabled ? T * 2 : 1000;
   return {
@@ -2562,8 +2598,8 @@ function renderCurvaTestLevels() {
   text("prime-test-raw", M.curvaThresholdView(config?.threshold?.[i]).text);
   text("prime-test-trigger", frame ? (current.on ? "已触发" : "未触发") : "—");
   const link = $("prime-test-link");
-  link.textContent = frame ? "实时流" : "等待实时流";
-  link.dataset.tone = frame ? "on" : "off";
+  link.textContent = !frame ? "等待实时流" : current.d === null ? "本区无基线" : "实时流";
+  link.dataset.tone = current.d === null ? "off" : "on";
   const meter = $("prime-test-meter");
   meter.style.setProperty("--t", String(current.tScale));
   meter.querySelector(".pt-meter-fill").style.width = current.dScale * 100 + "%";
@@ -2746,7 +2782,7 @@ function renderTouchStats() {
   const f = touchFrame,
     zone = M.focusZone(touchSelection, f?.level);
   text("stats-zone", zone === null ? "点选分区" : names[zone]);
-  const at = (list) => (f && zone !== null && list ? String(list[zone]) : "—");
+  const at = (list) => (f && zone !== null && list?.[zone] != null ? String(list[zone]) : "—");
   text("stats-raw", at(f?.raw));
   text("stats-baseline", at(f?.baseline));
   text("stats-level", at(f?.level));
@@ -4783,6 +4819,9 @@ function onConnection(s) {
       ? { ...s.capabilities }
       : {};
   curvaStreamState = null;
+  curvaOptical = null;
+  $("curva-optical-ready").checked = false;
+  $("curva-optical-channel").value = "1";
   currentCom = null;
   recomputeCaps();
   resetReader();
@@ -4790,6 +4829,8 @@ function onConnection(s) {
   text("backend-badge", connected ? Caps.LABELS[backend] : "未连接");
   comEpoch++;
   psocLinkReady = false;
+  psocActiveBaud = null;
+  psocLinkNote = "";
   // Drop every piece of state that belongs to the other hardware family.
   config = draft = null;
   document
@@ -4833,27 +4874,23 @@ function onConnection(s) {
       (s.info.touchModel === 161 ? "触摸：v1.6.1 判定" : "触摸：当前固件") +
         (s.info.ioHid === 1 ? " · 游戏 IO：HID 接口" : ""),
     );
-    const epoch = comEpoch;
-    api
-      .call("action", "psoc-link-read")
-      .then((value) => {
-        if (connected && epoch === comEpoch && value.supported) {
-          $("psoc-baud").value = value.baud;
-          psocLinkReady = true;
-          controls();
-        }
-      })
-      .catch((error) => {
-        if (connected && epoch === comEpoch) toast(error.message, true);
-      });
+    loadPsocBaud().catch((error) => toast(error.message, true));
   }
   lightingStatus =
     connected && s.info ? { supported: s.info.lightingPolicy === 1 } : null;
   sim = !!s.sim;
-  reportedPresence =
-    connected && Number.isInteger(s.info?.inputPresenceMask)
-      ? s.info.inputPresenceMask
-      : null;
+  reportedPresence = connected ? M.inputSupportMask(backend, s.info) : null;
+  text("input-legend", backend === "curva"
+    ? "虚线：显示的主键位 · 区域下方：灵敏度 · 上方：实时强度"
+    : "虚线：已识别按键 · 区域下方：灵敏度 · 上方：实时强度");
+  $("presence-mode").querySelector('option[value="manual"]').textContent =
+    backend === "curva" ? "手动指定显示的主键" : "手动指定已连接输入";
+  text("presence-detail", backend === "curva"
+    ? (connCaps.curvaOpticalLab
+      ? "光眼需本次先验证。自动模式只隐藏已验证后信号断开的主键。"
+      : "当前组合不检测光眼接线，自动模式显示支持的主键。") +
+      "手动模式固定主键虚线。6 个功能键始终可改，按下时才亮。"
+    : "优先使用设备报告的连接信息；没有报告时，首次按下后识别。");
   observedPresence = 0;
   received = 0;
   last = null;
@@ -5218,8 +5255,7 @@ function render(s) {
   const curva = caps.has("touch-curva");
   const fresh =
     connected && curva && Date.now() - received < 500 && s.psocOnline;
-  observedPresence |= s.buttons;
-  if (curva) text("stat-link", fresh ? "已连接" : "已断开");
+  if (curva) text("stat-link", !fresh ? "已断开" : s.calibrated ? "已连接" : "已连接 · 待校准");
   text("stat-frames", s.frames);
   text("stat-errors", s.errors + " / " + s.overflow);
   text(
@@ -5229,6 +5265,8 @@ function render(s) {
       : "按键参数已保存或正在使用默认值。",
   );
   const mask = activeMask();
+  const levels = fresh ? config.map.map((ch) => M.curvaSnapshotDelta(s, ch) === null
+    ? null : M.intensity(s.raw[ch], s.baseline[ch])) : [];
   document.querySelectorAll("#topology .sensor").forEach((el, i) => {
     if (curva) el.classList.toggle("touch-on", fresh && s.active[i]);
     el.classList.toggle(
@@ -5240,11 +5278,9 @@ function render(s) {
         !!(s.buttons & (1 << i)),
     );
     if (!curva) return;
-    const source = config.map[i],
-      value = M.intensity(s.raw[source], s.baseline[source]);
-    text("sensor-intensity-" + i, fresh ? value : "—");
-    text("delta-" + i, fresh ? value : "—");
-    $("strength-" + i).value = fresh ? value : 0;
+    text("sensor-intensity-" + i, levels[i] ?? "—");
+    text("delta-" + i, levels[i] ?? "—");
+    $("strength-" + i).value = levels[i] ?? 0;
   });
   renderPresence();
   if (!curva) return;
@@ -5252,8 +5288,8 @@ function render(s) {
   touchFrame = fresh
     ? {
         raw: config.map.map((c) => s.raw[c]),
-        baseline: config.map.map((c) => s.baseline[c]),
-        level: config.map.map((c) => M.intensity(s.raw[c], s.baseline[c])),
+        baseline: config.map.map((c, i) => levels[i] === null ? null : s.baseline[c]),
+        level: levels,
         active: Array.from({ length: 34 }, (_, i) => !!s.active[i]),
       }
     : null;
@@ -5275,13 +5311,16 @@ function render(s) {
       "\n游戏会话      " +
       (s.game ? "活动中" : "无活动会话") +
       "\n持久化状态    " +
-      (s.dirty ? "RAM 参数未保存" : "已保存 / 默认值"),
+      (s.dirty ? "主配置未保存" : "主配置已保存 / 默认值") +
+      (caps.has("psoc-link") ? " · " + psocDirtyLabel(s) : ""),
   );
+  renderPsocLinkStatus();
   text(
     "config-status",
-    s.dirty
-      ? "设备中有未保存参数，保存后断电保留。"
-      : "参数已保存或正在使用默认值。",
+    draft?.map.some((ch, i) => ch !== config.map[i])
+      ? "映射草稿尚未应用。请核对全部参数，先应用再保存。"
+      : s.dirty ? "主配置中有未保存参数，保存后断电保留。"
+        : "主配置已保存或正在使用默认值。",
   );
 }
 // snapshot.curvaStream (P1-03): dedupe by seq; while a capture sink is open,
@@ -5331,6 +5370,14 @@ function snapshot(s) {
   const gameChanged = !!s.game !== !!last?.game;
   received = Date.now();
   last = s;
+  if (backend === "curva" && connCaps.curvaOpticalLab && Object.hasOwn(s, "curvaOptical")) {
+    const wasArmed = !!curvaOptical?.selected;
+    curvaOptical = M.curvaOpticalEvidence(curvaOptical, s.curvaOptical);
+    if (wasArmed !== !!curvaOptical?.selected) controls();
+  }
+  // Count distinct physical input bits only on incoming snapshots, never
+  // on a UI repaint, touch hit or keyboard binding. Reset on every connection.
+  if (Number.isInteger(s.buttons)) observedPresence |= s.buttons & 0x3fff;
   render(s);
   const curvaStreamBatch = backend === "curva" ? ingestCurvaStream(s.curvaStream) : null;
   if (primeTest?.curva) renderCurvaTestLevels();
@@ -6160,9 +6207,24 @@ function stopCurvaZeroDrift() {
   $("curva-zero-drift-countdown").hidden = true;
   controls();
 }
+function resetCurvaZdOptions() {
+  $("curva-zd-rebuild").checked = $("curva-zd-save-ref").checked = false;
+  updateCurvaZdHint();
+}
+function updateCurvaZdHint() {
+  text("curva-zd-hint", $("curva-zd-rebuild").checked
+    ? "将忽略旧基线产生的触发，重新采集 16 帧。持续按住也可能被学成空载，请移开双手和物品。"
+    : "3 秒后采集 16 帧。请移开手和物品，所有启用分区的读数都必须有效、稳定。");
+}
+$("curva-zd-rebuild").addEventListener("change", () => {
+  // Never carry a Flash opt-in from one calibration path to the other.
+  $("curva-zd-save-ref").checked = false;
+  updateCurvaZdHint();
+});
 function openCurvaZeroDrift() {
   if (!curvaItoStatus) return;
   stopCurvaZeroDrift();
+  resetCurvaZdOptions();
   setCurvaZdPhase("idle", "准备", "请双手离开面板");
   renderCurvaZdCount(3);
   $("curva-zd-result").hidden = true;
@@ -6175,7 +6237,9 @@ function openCurvaZeroDrift() {
 function startCurvaZeroDrift() {
   const dialog = $("curva-zero-drift-dialog");
   if (!dialog.open || curvaZd || busy || !curvaItoStatus || last?.game) return;
-  const session = { timer: null, remaining: 3 },
+  const rebuild = $("curva-zd-rebuild").checked;
+  if (rebuild && (connCaps.curvaRebuild !== true || curvaItoStatus.mode !== 2)) return;
+  const session = { timer: null, remaining: 3, rebuild, saveRef: $("curva-zd-save-ref").checked },
     epoch = editEpoch;
   curvaZd = session;
   $("curva-zd-result").hidden = true;
@@ -6197,16 +6261,18 @@ function startCurvaZeroDrift() {
 async function runCurvaZeroDrift(session, epoch) {
   setCurvaZdPhase("sampling", "采样中", "正在确认 16 帧空载…");
   controls();
-  const saveRef = $("curva-zd-save-ref").checked;
+  const { saveRef, rebuild } = session;
   let result = null,
     error = null;
   try {
-    result = await api.call("action", "curva-zero-drift", { saveRef });
+    result = await api.call("action", "curva-zero-drift",
+      rebuild ? { saveRef, rebuild: true } : { saveRef });
   } catch (e) {
     error = e;
   }
   if (curvaZd !== session || epoch !== editEpoch) return;
   stopCurvaZeroDrift();
+  resetCurvaZdOptions();
   // P2-02: per-zone faultCodes (timeout / bad channel / range / drift) and
   // the real fallback (Flash reference vs running baseline vs none) come
   // from the reply; nothing is inferred beyond what the firmware reported.
@@ -6214,11 +6280,16 @@ async function runCurvaZeroDrift(session, epoch) {
     error,
     errorText: error ? curvaErrorText(error) : undefined,
     saveRef,
+    rebuild,
     status: curvaItoStatus,
     thresholds: config?.threshold ?? null,
   });
   setCurvaZdPhase(ok ? "ok" : "fail", ok ? "完成" : "失败", ok ? "零漂复位完成" : "零漂复位未通过");
-  text("curva-zd-result-text", message);
+  const canRetry = !rebuild && !$("curva-zd-rebuild-choice").hidden &&
+    error && /手台忙碌/.test(curvaErrorText(error));
+  text("curva-zd-result-text", canRetry
+    ? message + "。若换膜或换主控后空载仍亮，请确认无人触碰，再勾选重建基线。"
+    : message);
   $("curva-zd-faults").replaceChildren(
     ...faults.map((f) => {
       const li = document.createElement("li");
@@ -7171,14 +7242,91 @@ $("com-confirm-cancel").addEventListener("click", () =>
 $("com-confirm-apply").addEventListener("click", () =>
   $("com-confirm").close("apply"),
 );
+async function loadPsocBaud() {
+  const epoch = comEpoch;
+  try {
+    const value = await api.call("action", "psoc-link-read");
+    if (!connected || epoch !== comEpoch) return;
+    if (!value?.supported || ![230400, 222222].includes(value.baud))
+      throw Error("设备未返回有效的接收速率");
+    $("psoc-baud").value = value.baud;
+    psocActiveBaud = value.baud;
+    psocLinkReady = true;
+  } catch (error) {
+    if (!connected || epoch !== comEpoch) return;
+    psocActiveBaud = null;
+    psocLinkReady = false;
+    psocLinkNote = "速率读取失败，请重新读取设备。";
+    throw error;
+  } finally {
+    if (connected && epoch === comEpoch) {
+      renderPsocLinkStatus();
+      controls();
+    }
+  }
+}
+function psocDirtyLabel(s) {
+  return s?.linkDirty == null ? "速率保存状态未知" :
+    s.linkDirty ? "速率未保存" : "速率无待保存更改";
+}
+function renderPsocLinkStatus() {
+  if (!caps.has("psoc-link")) return;
+  const running = psocActiveBaud && config
+    ? "设备读回：" + (config.psocFormat ? "新格式" : "旧格式") + " · " + psocActiveBaud + "。"
+    : "设备格式和速率待核对。";
+  const pending = psocActiveBaud && config &&
+    (Number($("psoc-format").value) !== config.psocFormat || Number($("psoc-baud").value) !== psocActiveBaud);
+  const note = psocLinkNote || (last?.dirty ? "主配置未保存。" : "") + psocDirtyLabel(last) + "。";
+  const label = running + (pending ? "选择尚未应用。" : "") + note;
+  if ($("psoc-link-status").textContent !== label) text("psoc-link-status", label);
+}
+for (const id of ["psoc-format", "psoc-baud"]) {
+  $(id).addEventListener("change", () => {
+    psocLinkNote = "";
+    renderPsocLinkStatus();
+  });
+}
 bind("apply-psoc-baud", async () => {
-  const value = await api.call(
-    "action",
-    "psoc-link-apply",
-    Number($("psoc-baud").value),
-  );
-  $("psoc-baud").value = value.baud;
-  toast("触摸接收速率已应用并保存，请检查采集状态。");
+  if (!psocLinkReady || !connected || !caps.has("psoc-link") || !draft) return;
+  const epoch = editEpoch;
+  const current = () => epoch === editEpoch && connected && caps.has("psoc-link");
+  const action = async (name, arg) => {
+    if (!current()) throw Error("设备连接已变化");
+    const result = await api.call("action", name, arg);
+    if (!current()) throw Error("设备连接已变化");
+    return result;
+  };
+  try {
+    const result = await M.saveCurvaReceive(action,
+      Number($("psoc-format").value), Number($("psoc-baud").value));
+    if (!current()) return;
+    // Do not fill(): it would discard unsent map/key/threshold drafts.
+    config.psocFormat = draft.psocFormat = result.config.psocFormat;
+    psocActiveBaud = result.baud;
+    psocLinkNote = "保存已确认，参数核对通过。请另查有效帧和接收异常。";
+    toast(psocLinkNote);
+  } catch (error) {
+    if (!current()) return;
+    psocActiveBaud = null;
+    psocLinkNote = error.message;
+    // ACK loss may leave either setting active. Refresh RAM, not the selectors.
+    try {
+      const result = await M.readCurvaReceive(action);
+      if (!current()) return;
+      config.psocFormat = result.config.psocFormat;
+      psocActiveBaud = result.baud;
+      if (result.state.dirty) otherRamDirty = true;
+    } catch { /* Keep the uncertain state and the original error. */ }
+    if (current()) throw error;
+  } finally {
+    if (current()) renderPsocLinkStatus();
+  }
+});
+bind("curva-preset-map", () => {
+  if (!connected || !caps.has("touch-curva") || !draft || last?.game) return;
+  draft.map = [...M.CURVA_ZERO_MAP];
+  renderMapping();
+  toast("已载入 Curva Zero 草稿：C2→CH10、E7→CH9。未改灵敏度，请核对后再应用。");
 });
 $("table-clear").addEventListener("click", () => {
   selected.clear();
@@ -7205,7 +7353,12 @@ bind("read-config", async () => {
     toast("PRIME 参数已读取");
     return;
   }
-  fill(await api.call("action", "read"));
+  const epoch = editEpoch;
+  const actual = await api.call("action", "read");
+  if (epoch !== editEpoch || !connected) return;
+  fill(actual);
+  if (caps.has("psoc-link")) await loadPsocBaud();
+  if (epoch !== editEpoch || !connected) return;
   await refreshCurvaIto();
   toast("参数已读取");
 });
@@ -7229,7 +7382,8 @@ async function saveRp2040() {
   await api.call("action", "save");
   otherRamDirty = false;
   inlineSavePending = false;
-  toast("设备参数已保存");
+  psocLinkNote = "";
+  toast(caps.has("psoc-link") ? "主配置已保存，接收速率在高级设置中单独保存。" : "设备参数已保存");
 }
 bind("apply-config", async () => {
   if (!caps.has("touch-prime")) return applyRp2040();
@@ -7371,6 +7525,24 @@ window.addEventListener(
   },
   true,
 );
+$("curva-optical-ready").addEventListener("change", controls);
+$("curva-optical-channel").addEventListener("change", () => {
+  $("curva-optical-ready").checked = false;
+  controls();
+});
+$("curva-optical-toggle").addEventListener("click", () => {
+  // Diagnostic only: never auto-flush pending threshold/key edits to start it.
+  if (!connected || backend !== "curva" || !connCaps.curvaOpticalLab || busy) return;
+  const epoch = editEpoch, mask = curvaOptical?.selected ? 0 : Number($("curva-optical-channel").value);
+  if (mask && (!$("curva-optical-ready").checked || last?.game)) return;
+  $("curva-optical-ready").checked = false;
+  run(async () => {
+    const state = await api.call("action", "curva-optical", { mask, rested: !!mask });
+    if (epoch !== editEpoch) return;
+    curvaOptical = M.curvaOpticalEvidence(null, state);
+    renderPresence();
+  });
+});
 $("presence-mode").addEventListener("change", () => {
   $("presence-inputs").hidden = $("presence-mode").value !== "manual";
   controls();
@@ -9239,6 +9411,8 @@ run(async () => {
   // Host capabilities (desktop vs. future Web tuning page) decide which
   // desktop-only cards exist even before a device is connected.
   await api.ready;
+  if (api.capabilities?.testBuild === true)
+    document.querySelector("footer > span:first-of-type").textContent = M.STUDIO_VERSION + " +test";
   recomputeCaps();
   controls();
   comAvailable = !!(await api.call("com-capabilities"))?.available;

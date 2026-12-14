@@ -7,6 +7,7 @@ project(curva_rp2040 C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 pico_sdk_init()
 option(ARCDECK_PRIME_KEYS "Build the Prime Zero Keys firmware" OFF)
+option(ARCDECK_OPTICAL_LAB "Allow session-only Curva main-key weak-pull checks" OFF)
 set(FW_VERSION "0.2.1")
 # Capability bits: TOUCH_PSOC, KEYS_14, LED_WS2812, IO_HID (low to high).
 if(ARCDECK_PRIME_KEYS)
@@ -39,6 +40,9 @@ add_executable(curva_rp2040 src/main.c src/core.c src/io_compat.c src/lighting.c
   src/status_led.c src/usb_descriptors.c src/nfc_light.c src/nfc_uart.c
   src/nfc_pn532.c src/nfc_reader.c "${CMAKE_CURRENT_BINARY_DIR}/fw_meta.c")
 target_compile_definitions(curva_rp2040 PRIVATE ARCDECK_PRIME_KEYS=$<BOOL:${ARCDECK_PRIME_KEYS}>)
+if(ARCDECK_OPTICAL_LAB AND NOT ARCDECK_PRIME_KEYS)
+  target_compile_definitions(curva_rp2040 PRIVATE ARCDECK_OPTICAL_LAB=1)
+endif()
 target_include_directories(curva_rp2040 PRIVATE src)
 target_compile_options(curva_rp2040 PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(curva_rp2040 pico_stdlib pico_unique_id hardware_uart hardware_pio hardware_dma hardware_flash hardware_sync hardware_watchdog tinyusb_device tinyusb_board)

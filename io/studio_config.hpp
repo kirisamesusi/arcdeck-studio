@@ -9,8 +9,12 @@ Bytes encode_config(const Json &config);
 Json decode_snapshot(std::span<const uint8_t> bytes);
 enum ManagementCapability : uint32_t {
   curva_extended_telemetry = 1u << 0, curva_zone_disable = 1u << 1,
+  curva_touch_rebuild = 1u << 2, curva_optical_lab = 1u << 3,
 };
 uint32_t management_capabilities(const Json &info);
+bool curva_optical_supported(std::string_view backend, const Json &info, uint32_t capabilities);
+Bytes curva_optical_request(const Json &arg);
+Json decode_curva_optical(std::span<const uint8_t> data, uint8_t selected);
 class CurvaStream {
   unsigned generation_{};
   std::optional<uint32_t> last_seq_;
@@ -20,8 +24,11 @@ public:
 };
 struct CurvaTouchTelemetry {
   Json status;
-  bool confirmed{};
+  bool confirmed{}, rebuild{}, interrupted{};
 };
+bool curva_rebuild_supported(uint32_t capabilities);
+Bytes curva_calibration_request(uint32_t capabilities, bool rebuild);
+bool curva_calibration_confirmed(const CurvaTouchTelemetry &result, bool rebuild);
 Array decode_curva_samples(std::span<const uint8_t> bytes, const Array &map);
 CurvaTouchTelemetry decode_curva_telemetry(std::span<const uint8_t> bytes, const Array &map);
 Json preferences(const Json &value = {});

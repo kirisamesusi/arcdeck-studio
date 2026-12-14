@@ -52,7 +52,8 @@ test("Curva legacy INI round-trips display thresholds and takes other fields fro
   const { call, base } = await connect(t);
   const draft = structuredClone(base);
   draft.threshold.splice(0, 3, 1, 2345, 65534);
-  draft.map.reverse();
+  // Deliberately use a reverse identity, independent of the factory wiring.
+  draft.map = Array.from({ length: 34 }, (_, i) => 33 - i);
   const exported = await call("export-config", draft, metadata, "legacy-ini");
   assert.equal(exported.filename, "arcdeck-config.ini");
   assert.match(exported.text, /Version=v0\.8b\r\n/);
@@ -142,7 +143,9 @@ test("cancelled, invalid and cross-device imports leave the running state intact
   assert.equal(await call("import-config", base), null);
   assert.equal(await call("import-config", base, null), null);
   assert.equal(await call("import-config", base, async () => null), null);
-  await assert.rejects(call("import-config", base, text.replace("Channel1=A2", "Channel1=A1")), /配置无效/);
+  const duplicate = text.replace(/Channel0=(\w+)\r\nChannel1=\w+/, "Channel0=$1\r\nChannel1=$1");
+  assert.notEqual(duplicate, text);
+  await assert.rejects(call("import-config", base, duplicate), /配置无效/);
   await assert.rejects(call("import-config", base, text.replace("A1=2000", "A1=3000")), /原始阈值与显示值不一致/);
   await assert.rejects(call("import-config", base, "é".repeat(16385)), /文件过大/);
   const prime = serializeConfigFile(FACTORY, null, "prime-json", "prime-combo");

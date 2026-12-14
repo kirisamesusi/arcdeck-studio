@@ -12,6 +12,8 @@
 //   &scenario=prime-advanced-unsupported  optional PRIME reads are rejected
 //   &scenario=curva-fault  Curva ITO zero-drift fails on A4 + B5 (fault mask)
 //   &scenario=curva-nobase Curva ITO boots without a trusted Flash reference
+//   &scenario=curva-rebuild 11 latched zones on a replaced panel; no auto taps.
+//                           hint("curva-buttons", mask) drives physical key bits.
 //   &scenario=curva-old-fw Curva firmware without the P1/P2 extensions:
 //                        capabilities.curvaZoneDisable false, snapshot
 //                        curvaStream: null, curva-ito-status / zero-drift
@@ -217,9 +219,9 @@
       format: "json", note: "完整配置已载入",
     };
   }
-  const defaults = () => ({
+  const defaults = (curvaZero) => ({
     threshold: Array(34).fill(2000),
-    map: Array.from({ length: 34 }, (_, i) => i),
+    map: curvaZero ? [...UI().CURVA_ZERO_MAP] : Array.from({ length: 34 }, (_, i) => i),
     key: [26, 8, 7, 6, 27, 29, 4, 20, 58, 59, 60, 61, 62, 63],
     role: 1,
     activeHigh: 0,
@@ -387,6 +389,7 @@
     let current = null,
       pressed = null,
       curvaCal = false,
+      curvaButtons = 0,
       tapUntil = 0,
       liveTimer = null,
       streamTimer = null;
@@ -448,9 +451,15 @@
     // Curva ITO 稳星 state (docs/CURVA_ITO_ULTIMATE_SPEC.md §2): persisted
     // mode, trusted baseline / Flash reference and the zones the simulated
     // panel keeps failing a confirmed-empty calibration on.
+    const replacement = backend === "curva" && scenario === "curva-rebuild";
+    const opticalLab = backend === "curva" && scenario === "curva-optical";
+    let optical = null;
+    const oldPanelOffset = (ito, i) => ito.replaced && (i < 10 || i === 18) ? 5296 : 0;
     function newIto() {
       const base = Array.from({ length: 34 }, (_, i) => 14000 + i * 57);
+      if (replacement) base[18] = 41544;
       return {
+        replaced: replacement,
         mode: 2,
         savedMode: 2,
         haveBase: scenario !== "curva-nobase",
@@ -496,7 +505,7 @@
         base: [...ito.base],
         d: Array.from({ length: 34 }, (_, i) =>
           Math.round(
-            (ito.badZones.includes(i) ? 160 : 6) * Math.sin(t / 170 + i) +
+            oldPanelOffset(ito, i) + (ito.badZones.includes(i) ? 160 : 6) * Math.sin(t / 170 + i) +
               (pressed === i ? 3200 : 0),
           ),
         ),
@@ -510,7 +519,7 @@
     function boardState() {
       const key = deviceKey();
       if (!boardStates.has(key)) {
-        const initial = { ...defaults(), role: board()?.role || 1 };
+        const initial = { ...defaults(backend === "curva" && !oldCurvaFw), role: board()?.role || 1 };
         boardStates.set(key, {
           config: structuredClone(initial),
           savedConfig: structuredClone(initial),
@@ -756,7 +765,7 @@
       schema: 1,
       flash: 2097152,
       bootRole: board()?.role || 1,
-      inputPresenceMask: 1023,
+      inputPresenceMask: backend === "curva" && !oldCurvaFw ? 0x3fff : 1023,
       lightingPolicy: 1,
       ioHid: 1,
       nfc: 1,
@@ -775,18 +784,17 @@
       const t = Date.now() - start;
       // Multi-board scenarios: the simulated player keeps tapping MOCK2 only.
       const buttons =
-        count === 1
-          ? 1 << (Math.floor(t / 600) % 10)
+        replacement || opticalLab ? curvaButtons : count === 1
+          ? 1 << (Math.floor(t / 600) % (backend === "curva" && !oldCurvaFw ? 14 : 10))
           : Date.now() < tapUntil ||
               (current === "MOCK2" && Math.floor(t / 400) % 3 === 0)
             ? 1
             : 0;
       const curva = backend === "curva";
-      const config = curvaCal ? boardState().config : null;
-      const pressPhys =
-        curva && curvaCal && Number.isInteger(pressed) && pressed >= 0 && pressed < 34
-          ? config.map[pressed]
-          : null;
+      const config = curva ? boardState().config : null;
+      // Hint and demo presses address logical zones; snapshot RAW is physical.
+      const zone = curvaCal ? pressed : Math.floor(t / 600) % 34;
+      const pressPhys = curva && Number.isInteger(zone) ? config.map[zone] : null;
       const rawArr = Array.from({ length: 34 }, (_, i) => {
         if (!curva) return 0;
         const base = 14000 + i * 57;
@@ -796,11 +804,18 @@
             pressPhys === i ? Math.round(3200 + 180 * Math.sin(t / 90)) : 0;
           return base + noise + touch;
         }
-        return Math.round(base + (Math.floor(t / 600) % 34 === i ? 3400 : 0));
+        return Math.round(base + (pressPhys === i ? 3400 : 0));
       });
       const baseArr = Array.from({ length: 34 }, (_, i) =>
         curva ? 14000 + i * 57 : 0,
       );
+      if (replacement) {
+        const { ito } = boardState();
+        config.map.forEach((ch, i) => {
+          baseArr[ch] = ito.base[i];
+          rawArr[ch] = ito.base[i] + oldPanelOffset(ito, i) + (pressed === i ? 3200 : 0);
+        });
+      }
       // Like the real host: the key is always present, null on old firmware
       // (and on boards without the Curva stream).
       const curvaStream = curva && !oldCurvaFw ? streamWindows(t) : null;
@@ -813,18 +828,18 @@
         buttons,
         calibrated: curva,
         maintenance: false,
-        dirty: false,
+        dirty: curva && !!boardState().dirty,
+        linkDirty: curva && !oldCurvaFw ? false : null,
         game: false,
         psocOnline: curva,
         raw: rawArr,
         baseline: baseArr,
         active: Array.from({ length: 34 }, (_, i) => {
           if (!curva) return false;
-          if (curvaCal)
-            return rawArr[config.map[i]] - baseArr[config.map[i]] > config.threshold[i];
-          return Math.floor(t / 600) % 34 === i;
+          return rawArr[config.map[i]] - baseArr[config.map[i]] > config.threshold[i];
         }),
         curvaStream,
+        ...(opticalLab ? { curvaOptical: optical && { ...optical } } : {}),
       };
     }
     // snapshot.curvaStream: the firmware's 20 ms windows (6 raw frames at
@@ -883,7 +898,9 @@
         // P2-02: firmware accepts threshold 65535 as "zone disabled" in every
         // touch mode (old firmware rewrites it to 65534 in ITO 稳星).
         capabilities:
-          backend === "curva" && !touchOnly() ? { curvaZoneDisable: !oldCurvaFw } : {},
+          backend === "curva" && !touchOnly()
+            ? { curvaZoneDisable: !oldCurvaFw, curvaRebuild: !oldCurvaFw,
+                ...(opticalLab ? { curvaOpticalLab: true } : {}) } : {},
         config: touchOnly() ? null : structuredClone(boardState().config),
         prime: hasTouch()
           ? {
@@ -913,6 +930,8 @@
       cancelConfigPick?.();
       liveTimer = streamTimer = null;
       curvaCal = false;
+      curvaButtons = 0;
+      optical = null;
       pressed = null;
       // A picked PRIME image and a simulated tap belong to this session only.
       chosen = null;
@@ -1066,6 +1085,8 @@
     function action(name, arg) {
       const st = boardState();
       switch (name) {
+        case "snapshot":
+          return snapshot();
         case "read":
           return structuredClone(st.config);
         case "apply":
@@ -1075,6 +1096,7 @@
               throw Error("Prime Keys 不支持修改触摸阈值、映射或数据格式");
           }
           st.config = structuredClone(arg);
+          if (backend === "curva") st.dirty = true;
           // Old firmware in ITO 稳星 turns the disable sentinel into an
           // always-on noise floor (the UI must notice the read-back mismatch).
           if (backend === "curva" && oldCurvaFw && st.ito.mode === 2)
@@ -1083,6 +1105,7 @@
         case "save": {
           const b = board();
           st.savedConfig = structuredClone(st.config);
+          st.dirty = false;
           // Capture now: by the time the simulated reboot fires the page may
           // be connected to (and editing) a different board.
           const nextRole = st.config.role;
@@ -1140,6 +1163,15 @@
           return true;
         case "curva-ito-status":
           return itoStatus(curvaIto());
+        case "curva-optical": {
+          if (!opticalLab) throw Error("当前设备不支持光眼检测实验");
+          const selected = arg?.mask;
+          if (!inRange(selected, 0, 255) || (selected !== 255 && (selected & (selected - 1))) ||
+              (selected && arg?.rested !== true)) throw Error("请确认已松开");
+          if (selected && curvaButtons) throw Error("手台忙碌，请退出游戏并松开按键");
+          optical = { selected, ready: 0, down: 0, verified: 0, present: 0, floating: 0, paused: false };
+          return { ...optical };
+        }
         case "curva-ito-mode": {
           const ito = curvaIto();
           if (
@@ -1157,8 +1189,14 @@
             throw Error("零漂复位参数无效");
           if (arg?.saveRef !== undefined && typeof arg.saveRef !== "boolean")
             throw Error("零漂复位参数无效");
-          // A hand left on the panel fails that zone just like real firmware:
-          // every out-of-range zone is reported, none is written into base.
+          if (arg?.rebuild !== undefined && typeof arg.rebuild !== "boolean")
+            throw Error("重建基线参数无效");
+          if (arg?.rebuild && (oldCurvaFw || ito.mode !== 2))
+            throw Error("当前固件或触摸模式不支持重建基线");
+          if (curvaButtons || (ito.replaced && !arg?.rebuild))
+            throw Error("手台忙碌，请退出游戏并松开按键");
+          // Inject a changing touch as a range error. A truly steady press
+          // is NOT distinguishable from a new baseline on physical hardware.
           // A disabled zone (threshold 65535) is skipped by the firmware, so
           // it can never fail the calibration (and always reports code 0).
           const threshold = st.config.threshold;
@@ -1189,8 +1227,10 @@
             };
           ito.drift++;
           ito.base = oldBase.map((v, i) =>
-            threshold[i] === 65535 ? v : v + ((i + ito.drift) % 5) - 2,
+            threshold[i] === 65535 ? v
+              : replacement ? v + oldPanelOffset(ito, i) : v + ((i + ito.drift) % 5) - 2,
           );
+          ito.replaced = false;
           ito.haveBase = true;
           const savedRef = arg?.saveRef === true;
           if (savedRef) ito.refBase = [...ito.base];
@@ -1585,6 +1625,9 @@
       hint(kind, data) {
         if (kind === "press") pressed = Number.isInteger(data) ? data : null;
         if (kind === "curva-cal") curvaCal = !!data;
+        if (opticalLab && optical?.selected && kind === "curva-optical") Object.assign(optical, data);
+        if ((replacement || opticalLab) && kind === "curva-buttons" && inRange(data, 0, 0x3fff))
+          curvaButtons = data;
         // Curva ITO fault injection:
         // { badZones?, gap8ms?, gap100ms?, haveBase?, faultCodes? }.
         if (kind === "curva-ito" && backend === "curva" && data && typeof data === "object") {

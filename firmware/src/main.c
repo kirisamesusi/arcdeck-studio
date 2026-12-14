@@ -42,6 +42,13 @@ static const uint8_t pins[] = {BOARD_BUTTON_PINS(PIN_ENTRY)};
 #undef PIN_ENTRY
 _Static_assert(sizeof pins == sizeof config.key, "Button pins must match Config");
 static uint32_t changed[sizeof pins];
+#if ARCDECK_OPTICAL_LAB && !ARCDECK_PRIME_KEYS
+#include "optical_lab.h"
+#define OPTICAL_CAP MGMT_CAP_OPTICAL_LAB
+static OpticalLab optical;
+#else
+#define OPTICAL_CAP 0
+#endif
 static uint32_t mgmt_ms, sequence;
 static uint32_t io_last_ms, psoc_baud = 230400;
 static bool io_seen, legacy_hid;
@@ -183,6 +190,9 @@ static void load_config(void) {
     sequence = sb;
     loaded_slot = 1;
   }
+#if !ARCDECK_PRIME_KEYS
+  config_boot_wiring(&config, arcdeck_fw_meta.target_id, va || vb);
+#endif
   persisted_config = config;
   lighting_defaults(&light_policy);
   nfc_light_load_defaults();
@@ -339,6 +349,8 @@ static void snapshot(uint8_t out[TOUCH_SNAPSHOT_SIZE], uint32_t now) {
   wr32(out + 12, uart_dropped);
   wr32(out + 16, touch.frames ? now - touch.last_frame_ms : 0xffffffff);
   out[22] |= touch_has_base(&touch) ? 1 : 0;
+  // Bit 5 advertises bit 4. A legacy snapshot does NOT certify a clean link.
+  out[22] |= 0x20 | (link_dirty ? 0x10 : 0);
   for (int i = 0; i < 34; i++) {
     uint16_t base = touch_baseline_raw(&touch, i);
     out[23 + 2 * i] = touch.raw[i];
@@ -383,6 +395,10 @@ static void stream_flush(void) {
     stream_tx_len = 0;
 }
 static void stream_set(uint8_t mode, uint32_t now) {
+#if ARCDECK_OPTICAL_LAB && !ARCDECK_PRIME_KEYS
+  if (mode == STREAM_OFF)
+    optical = (OpticalLab){0};
+#endif
   if (mode == live)
     return;
   live = mode;
@@ -431,11 +447,19 @@ static uint8_t delayed_touch_a(void) {
 static void touch_pack5_delayed(const Touch *t, uint8_t out[7]) {
   touch_pack5_with_a(t, delayed_touch_a(), out);
 }
-static bool touches_idle(void) {
-  for (unsigned i = 0; i < CHANNELS; i++)
-    if (touch.active[i])
-      return false;
-  return true;
+static bool rebuilding(void) {
+  return touch.calibrating && touch.cal_rebuild;
+}
+static bool rebuild_busy(uint32_t now) {
+  // Sampling happens before the ordinary 1 ms key debounce and HID task.
+  // Include raw key levels and queued game traffic even on the final frame.
+  if (flash_busy(now) || buttons || candidate ||
+      io_command_head != io_command_tail || tud_cdc_n_available(0))
+    return true;
+  for (size_t i = 0; i < sizeof pins; i++)
+    if (gpio_get(pins[i]) == !!(config.active_high & (1 << i)))
+      return true;
+  return false;
 }
 static void start_touch_calibration(uint32_t now) {
   touch_start_calibration(&touch, now);
@@ -445,7 +469,7 @@ static void touch_chord_tick(uint32_t now) {
   if ((buttons & CAL_CHORD) != CAL_CHORD)
     cal_chord_fired = false;
   if (buttons != CAL_CHORD || candidate != CAL_CHORD || game_busy(now) ||
-      touch.calibrating || !touches_idle() || cal_chord_fired) {
+      touch.calibrating || !touch_idle(&touch) || cal_chord_fired) {
     cal_chord_held = false;
     return;
   }
@@ -472,6 +496,65 @@ static void inputs_configure(void) {
   memset(changed, 0, sizeof changed);
   delay_rings_reset();
 }
+#if ARCDECK_OPTICAL_LAB && !ARCDECK_PRIME_KEYS
+static uint8_t optical_levels(uint8_t mask) {
+  uint8_t levels = 0;
+  for (unsigned i = 0; i < 8; i++)
+    if ((mask & (1u << i)) && gpio_get(pins[i]) == !!(config.active_high & (1u << i)))
+      levels |= 1u << i;
+  return levels;
+}
+static void optical_pull(uint8_t mask, bool opposite) {
+  for (unsigned i = 0; i < 8; i++)
+    if (mask & (1u << i)) {
+      if (!!(config.active_high & (1u << i)) != opposite)
+        gpio_pull_down(pins[i]);
+      else
+        gpio_pull_up(pins[i]);
+    }
+}
+static uint8_t optical_command(uint32_t now, const uint8_t *p, uint16_t n, uint8_t *out) {
+  if ((n != 1 && n != 2) || p[0] != OPTICAL_TOKEN ||
+      (n == 2 && !optical_valid_mask(p[1])))
+    return 2;
+  bool paused = !live || maintenance || touch.calibrating || flash_busy(now) ||
+                io_command_head != io_command_tail || tud_cdc_n_available(0);
+  if (n == 2) {
+    // Explicit start only, never infer polarity from a key held at boot.
+    if (p[1] && (paused || buttons || candidate || optical_levels(p[1])))
+      return 3;
+    optical = (OpticalLab){.selected = p[1]};
+  } else if (paused) {
+    optical_break(&optical);
+  } else if (optical.selected &&
+             (!optical.sampled || now - optical.sampled_ms >= OPTICAL_MIN_MS)) {
+    // Only when Studio explicitly polls an armed, idle lab session. Stay in
+    // GPIO_IN; UART IRQs remain enabled. No debounce/game/rebuild GPIO read
+    // runs inside this transaction, even if a key changes during the test.
+    uint8_t mask = optical.selected;
+    uint8_t before = optical_levels(mask);
+    optical_pull(mask, true);
+    busy_wait_us_32(80);
+    uint8_t opposite = optical_levels(mask);
+    optical_pull(mask, false);
+    busy_wait_us_32(120);
+    uint8_t after = optical_levels(mask);
+    uint8_t removed = optical_observe(&optical, now, before, opposite, after,
+                                       candidate, buttons, changed,
+                                       button_delay_ms + config.debounce_ms);
+    if (removed) {
+      // Confirmed at rest for longer than the configured delay. No other
+      // key, ring position, function switch or touch path is reset.
+      buttons &= ~removed;
+      candidate &= ~removed;
+      for (size_t j = 0; j < INPUT_DELAY_SLOTS; j++)
+        btn_delay_ring[j] &= ~removed;
+    }
+  }
+  optical_view(&optical, paused && optical.selected, out);
+  return 0;
+}
+#endif
 static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
                    void *ctx) {
   uint32_t now = *(const uint32_t *)ctx;
@@ -495,7 +578,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
         (char *)out, MGMT_MAX,
                    "{\"product\":\"%s\",\"version\":\"%s\",\"serial\":\"%s\","
                    "\"protocol\":1,\"schema\":1,\"flash\":%u,\"bootRole\":%u,"
-                   "\"inputPresenceMask\":1023,\"lightingPolicy\":1,\"ioHid\":1,"
+                   "\"inputPresenceMask\":%u,\"lightingPolicy\":1,\"ioHid\":1,"
 #if ARCDECK_PRIME_KEYS
                    "\"psocLink\":0,\"touchSupported\":0,\"hwRole\":\"prime-keys\""
 #else
@@ -504,10 +587,12 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
 #endif
                    ",\"nfc\":1}",
         arcdeck_fw_product, arcdeck_fw_meta.version, id, PICO_FLASH_SIZE_BYTES,
-        boot_role
+        // Advertise scanned inputs, not an electrical wiring detector.
+        boot_role, ARCDECK_PRIME_KEYS ? 1023u : (1u << sizeof pins) - 1u
 #if !ARCDECK_PRIME_KEYS
         , touch.mode == TOUCH_CLASSIC ? 161u : touch.mode == TOUCH_ENHANCED ? 180u : 200u,
-        (unsigned)(MGMT_CAP_TOUCH_STREAM | MGMT_CAP_TOUCH_DISABLE)
+        (unsigned)(MGMT_CAP_TOUCH_STREAM | MGMT_CAP_TOUCH_DISABLE |
+                   MGMT_CAP_TOUCH_REBUILD | OPTICAL_CAP)
 #endif
     );
     if (written < 0 || (size_t)written >= MGMT_MAX)
@@ -538,6 +623,10 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     )
       status = 2;
     else {
+#if ARCDECK_OPTICAL_LAB && !ARCDECK_PRIME_KEYS
+      if ((config.active_high ^ next.active_high) & 0xff)
+        optical = (OpticalLab){0};
+#endif
       config = next;
       dirty = true;
 #if !ARCDECK_PRIME_KEYS
@@ -560,7 +649,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     else if (!touch.frames || now - touch.last_frame_ms > 100)
       status = 4;
     else if (touch.mode == TOUCH_ITO) {
-      if (game_busy(now) || buttons || candidate || !touches_idle())
+      if (game_busy(now) || buttons || candidate || !touch_idle(&touch))
         status = 3;
       else
         start_touch_calibration(now);
@@ -608,6 +697,10 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   case 10:
     if (n != 1 || p[0] > 1)
       status = 2;
+#if !ARCDECK_PRIME_KEYS
+    else if (p[0] && rebuilding())
+      status = 3;
+#endif
     else if (p[0] && (flash_busy(now) || buttons))
       status = 3;
     else {
@@ -762,6 +855,13 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 5;
     break;
 #if !ARCDECK_PRIME_KEYS
+#if ARCDECK_OPTICAL_LAB
+  case OPTICAL_CMD:
+    status = optical_command(now, p, n, out);
+    if (!status)
+      len = OPTICAL_VIEW;
+    break;
+#endif
   case MGMT_TOUCH_MODE_READ:
     if (n)
       status = 2;
@@ -799,7 +899,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   case MGMT_TOUCH_REF_SAVE: {
     if (n)
       status = 2;
-    else if (!maintenance || flash_busy(now))
+    else if (!maintenance || (touch.cal_rebuild ? rebuild_busy(now) : flash_busy(now)))
       status = 3;
     else {
       TouchSettings next = persisted_touch;
@@ -814,18 +914,14 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     break;
   }
   case MGMT_TOUCH_CAL_START:
-    // Request {1} includes the baseline at the instant calibration starts.
-    if (n && (n != 1 || p[0] != 1))
-      status = 2;
-    else if (game_busy(now) || buttons || candidate || !touches_idle() ||
-             (touch.calibrating && !touch.cal_retry))
-      status = 3;
-    else {
-      if (n) {
-        touch_encode_base(&touch, out);
-        len = 4 * CHANNELS;
-      }
-      start_touch_calibration(now);
+    status = touch_calibration_request(&touch, now,
+        n == 2 ? maintenance || rebuild_busy(now) : game_busy(now) || buttons || candidate,
+        p, n, out);
+    if (!status) {
+      len = n ? 4 * CHANNELS : 0;
+      touch_path_invalidate();
+      if (rebuilding())
+        stream_tx_len = 0;
     }
     break;
   case MGMT_TOUCH_TELEMETRY:
@@ -912,7 +1008,7 @@ static void game_command(const uint8_t *b, uint32_t now) {
     break;
   }
   case 6:
-    if (n == 3 && b[3] < 34 && !game_busy(now)) {
+    if (n == 3 && b[3] < 34 && !game_busy(now) && !rebuilding()) {
       uint16_t threshold = b[4] | b[5] << 8;
       if (touch.mode == TOUCH_ITO && !threshold)
         break;
@@ -931,7 +1027,7 @@ static void game_command(const uint8_t *b, uint32_t now) {
       legacy_reply(cmd, config.map, 34);
     break;
   case 8:
-    if (n == 34 && !game_busy(now)) {
+    if (n == 34 && !game_busy(now) && !rebuilding()) {
       uint8_t tmp[CONFIG_SIZE];
       config_encode(&config, tmp);
       memcpy(tmp + 68, b + 3, 34);
@@ -1386,6 +1482,9 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
     gn = 0;
 #endif
   } else if (itf == 1) {
+#if !ARCDECK_PRIME_KEYS
+    touch_interrupt_rebuild(&touch);
+#endif
     nfc_reader_stop_studio();
     stream_set(STREAM_OFF, now);
     management.used = 0;
@@ -1409,6 +1508,7 @@ void tud_umount_cb(void) {
   stream_set(STREAM_OFF, to_ms_since_boot(get_absolute_time()));
   maintenance_set(false);
 #if !ARCDECK_PRIME_KEYS
+  touch_interrupt_rebuild(&touch);
   scan = heartbeat_seen = false;
   gn = 0;
 #endif
@@ -1562,6 +1662,8 @@ int main(void) {
                     config.psoc_format)) {
         if (live == STREAM_EXTENDED)
           touch_window_sample(&touch_window, &touch, &config, frame_ms);
+        if (rebuilding() && rebuild_busy(now))
+          touch_interrupt_rebuild(&touch);
         touch.last_frame_ms = frame_ms;
         uint32_t gaps = touch.gap_100ms_count;
         touch_tick(&touch, &config, frame_ms);
@@ -1606,6 +1708,10 @@ int main(void) {
       light_tx_tail = (light_tx_tail + 1) & 511;
     }
     io_tick(now);
+#if !ARCDECK_PRIME_KEYS
+    if (rebuilding() && rebuild_busy(now))
+      touch_interrupt_rebuild(&touch);
+#endif
     if (now != tick) {
       uint32_t elapsed = now - tick;
       tick = now;
