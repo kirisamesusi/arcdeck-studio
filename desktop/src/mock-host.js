@@ -18,6 +18,22 @@
 //                        capabilities.curvaZoneDisable false, snapshot
 //                        curvaStream: null, curva-ito-status / zero-drift
 //                        faultCodes: null (legacy faultZones only)
+//   Two-stage boot calibration + physical isolation (cmd30 0x04 extension):
+//   every Curva except curva-old-fw reports curva-ito-status.stage (0..6),
+//   isolatedPhysMask (decimal string, 34-bit) and isolatedZones (logical,
+//   mapped through the running map); curva-old-fw reports all three as null.
+//   &scenario=curva-bootcal  boot calibration walks 1 等待空载 → 2 前段估基 →
+//                        3 后段复验 → 4 全部通过 over ~4 s after start
+//   &scenario=curva-isolate  boot ends in stage 5: physical channels 0 and 33
+//                        isolated (D1 + B1 on the Curva Zero map; exercises
+//                        the >32-bit BigInt path); a full two-stage retry
+//                        keeps them isolated until hint("curva-bootcal",
+//                        { isolatedPhys: [] }) "repairs" the panel
+//   &scenario=curva-pause    boot ends in stage 6 (10 s global pause); one
+//                        full two-stage retry recovers to stage 4
+//   hint("curva-bootcal", { stage?, isolatedPhys? }) switches these live.
+//   &scenario=update-conflict  manifest lists the running firmware 0.2.0
+//                        twice with different SHA-256 (发布异常, never flashable)
 // Curva also reports capabilities.curvaZoneDisable, snapshot.curvaStream
 // (firmware 20 ms / 300 Hz windows) and curva-ito-status.faultCodes (34 × 0..4).
 // Online update drill (docs/ONLINE_UPDATE_ARCHITECTURE.md §四.2 / §五.2):
@@ -232,7 +248,7 @@
   // Manifest-shaped entries with host offerIds; nothing is downloaded and no
   // device is written. A drill flash only changes the simulated fwVersion.
   const MOCK_FIRMWARE_VERSION = "0.2.0",
-    DRILL_STUDIO_NEXT = "0.1.0-alpha.15",
+    DRILL_STUDIO_NEXT = "0.1.0-alpha.16",
     DRILL_FIRMWARE_NEXT = "0.2.1",
     DRILL_FIRMWARE_FLOOR = "0.1.9",
     DRILL_TICK_MS = 120,
@@ -474,9 +490,40 @@
         base,
         refBase: scenario === "curva-nobase" ? Array(34).fill(0) : [...base],
         drift: 0,
+        // Two-stage boot calibration (firmware Phase 1). Physical channels,
+        // never logical zones: a remap moves the isolated zone with them.
+        bootStart: Date.now(),
+        bootTimeline: scenario === "curva-bootcal",
+        isolatedPhys: scenario === "curva-isolate" ? [0, 33] : [],
+        paused: scenario === "curva-pause",
+        stageOverride: null,
       };
     }
-    const oldCurvaFw = scenario === "curva-old-fw";
+    const oldCurvaFw = scenario === "curva-old-fw",
+      bootScenario = backend === "curva" &&
+        ["curva-bootcal", "curva-isolate", "curva-pause"].includes(scenario);
+    // Boot-calibration view of one board: { stage, phys, zones } or null on
+    // old firmware. Transient stages have not decided any isolation yet.
+    const BOOT_TIMELINE = [[1000, 1], [2500, 2], [4000, 3]];
+    function bootView(ito) {
+      if (oldCurvaFw) return null;
+      let stage = ito.stageOverride;
+      if (stage === null && ito.bootTimeline) {
+        const elapsed = Date.now() - ito.bootStart;
+        stage = BOOT_TIMELINE.find(([until]) => elapsed < until)?.[1] ?? null;
+      }
+      if (stage === null) stage = ito.paused ? 6 : ito.isolatedPhys.length ? 5 : 4;
+      const phys = stage === 5 ? ito.isolatedPhys : [];
+      const map = boardState().config.map;
+      return { stage, phys, zones: map.flatMap((p, i) => (phys.includes(p) ? [i] : [])) };
+    }
+    function bootFields(ito) {
+      const view = bootView(ito);
+      if (!view) return { stage: null, isolatedPhysMask: null, isolatedZones: null };
+      // 34-bit mask as the host sends it: a decimal string (BigInt-safe).
+      const mask = view.phys.reduce((m, p) => m | (1n << BigInt(p)), 0n);
+      return { stage: view.stage, isolatedPhysMask: mask.toString(), isolatedZones: view.zones };
+    }
     // cmd30 fault codes: 0 OK, 1 timeout / PSoC lost, 2 bad channel,
     // 3 16-frame range over limit, 4 drift over limit. A disabled zone
     // (threshold 65535) always reports 0, like the firmware.
@@ -484,21 +531,25 @@
     // present and null (never omitted).
     function itoFaultCodes(ito) {
       if (oldCurvaFw) return null;
-      const threshold = boardState().config.threshold;
+      const threshold = boardState().config.threshold,
+        isolated = bootView(ito)?.zones ?? [];
       return Array.from({ length: 34 }, (_, i) => {
         if (threshold[i] === 65535) return 0;
-        return ito.faultCodes?.[i] || (ito.faultZones.includes(i) ? 3 : 0);
+        // An isolated physical channel failed the raw re-check: bad channel.
+        return ito.faultCodes?.[i] || (isolated.includes(i) ? 2 : ito.faultZones.includes(i) ? 3 : 0);
       });
     }
     function itoStatus(ito) {
-      const t = Date.now() - start;
+      const t = Date.now() - start,
+        boot = bootFields(ito);
       return {
         mode: ito.mode,
         haveBase: ito.haveBase,
-        calibrating: ito.calibrating,
-        faultZones: ito.faultZones.filter(
-          (i) => boardState().config.threshold[i] !== 65535,
-        ),
+        calibrating: ito.calibrating || (boot.stage >= 1 && boot.stage <= 3),
+        faultZones: [...new Set([...ito.faultZones, ...(boot.isolatedZones ?? [])])]
+          .filter((i) => boardState().config.threshold[i] !== 65535)
+          .sort((a, b) => a - b),
+        ...boot,
         faultCodes: itoFaultCodes(ito),
         gap8ms: ito.gap8ms,
         gap100ms: ito.gap100ms,
@@ -594,13 +645,20 @@
       if (updateDrill.mode !== "latest")
         list.push(DRILL_FIRMWARE_LATEST[target] || DRILL_FIRMWARE_LATEST["curva-zero"]);
       const newest = list[list.length - 1].version;
-      return list.map((r) =>
-        drillOffer("firmware", target, r, {
-          recommended: r.version === newest,
-          minDowngradeVersion: DRILL_FIRMWARE_FLOOR,
-          minStudioVersion: "0.1.0-alpha.14",
-        }),
-      );
+      const extra = (r) => ({
+        recommended: r.version === newest,
+        minDowngradeVersion: DRILL_FIRMWARE_FLOOR,
+        minStudioVersion: "0.1.0-alpha.15",
+      });
+      const offers = list.map((r) => drillOffer("firmware", target, r, extra(r)));
+      // 发布异常 drill: the running version re-published with another hash.
+      if (scenario === "update-conflict") {
+        const running = list.find((r) => r.version === MOCK_FIRMWARE_VERSION);
+        const offerId = `drill-${target}-${running.version}-republished`;
+        updateDrill.offers.set(offerId, { kind: "firmware", target, version: running.version });
+        offers.push({ ...drillOffer("firmware", target, running, extra(running)), offerId, sha256: "e2".repeat(32) });
+      }
+      return offers;
     }
     async function updateCheck() {
       const { mode } = updateDrill;
@@ -1195,6 +1253,16 @@
             throw Error("当前固件或触摸模式不支持重建基线");
           if (curvaButtons || (ito.replaced && !arg?.rebuild))
             throw Error("手台忙碌，请退出游戏并松开按键");
+          // New firmware: zero-drift IS the full two-stage empty-panel
+          // re-calibration. It lifts a global pause, but an isolated
+          // physical channel stays isolated until it really passes
+          // (hint "curva-bootcal" { isolatedPhys: [] } = panel repaired).
+          if (!oldCurvaFw) {
+            ito.stageOverride = null;
+            ito.bootTimeline = false;
+            ito.paused = false;
+          }
+          const isolatedNow = bootView(ito)?.zones ?? [];
           // Inject a changing touch as a range error. A truly steady press
           // is NOT distinguishable from a new baseline on physical hardware.
           // A disabled zone (threshold 65535) is skipped by the firmware, so
@@ -1209,17 +1277,24 @@
               ...(Number.isInteger(pressed) && pressed >= 0 && pressed < 34
                 ? [pressed]
                 : []),
+              ...isolatedNow,
             ]),
           ]
             .filter((z) => threshold[z] !== 65535)
             .sort((a, b) => a - b);
           const oldBase = [...ito.base];
-          ito.faultZones = faultZones;
-          // Same shape and key order as the real host (studio_backend.cpp).
+          // Isolated zones are reported through the boot fields, not as a
+          // sticky legacy fault (they follow the physical channel).
+          ito.faultZones = faultZones.filter((z) => !isolatedNow.includes(z));
+          // Same shape and key order as the real host (studio_backend.cpp);
+          // the boot fields ride along only in the boot scenarios so the
+          // long-standing default reply shape stays as before.
+          const bootReply = () => (bootScenario ? bootFields(ito) : {});
           if (faultZones.length)
             return {
               ok: false,
               faultZones,
+              ...bootReply(),
               faultCodes: itoFaultCodes(ito),
               oldBase,
               newBase: oldBase,
@@ -1237,6 +1312,7 @@
           return {
             ok: true,
             faultZones: [],
+            ...bootReply(),
             faultCodes: itoFaultCodes(ito),
             oldBase,
             newBase: [...ito.base],
@@ -1645,6 +1721,17 @@
             data.faultCodes.every((c) => Number.isInteger(c) && c >= 0 && c <= 4)
           )
             ito.faultCodes = [...data.faultCodes];
+        }
+        // Boot calibration: { stage?: int | null, isolatedPhys?: phys[] }.
+        // Any integer stage is passed through (7+ exercises "未知").
+        if (kind === "curva-bootcal" && backend === "curva" && !oldCurvaFw && data && typeof data === "object") {
+          const ito = boardState().ito;
+          if (data.stage === null) ito.stageOverride = null;
+          else if (Number.isInteger(data.stage) && data.stage >= 0) ito.stageOverride = data.stage;
+          if (Array.isArray(data.isolatedPhys))
+            ito.isolatedPhys = [...new Set(data.isolatedPhys.filter((p) => inRange(p, 0, 33)))].sort((a, b) => a - b);
+          if (typeof data.paused === "boolean") ito.paused = data.paused;
+          ito.bootTimeline = false;
         }
         // Online update drill: { mode?, fault?, delayMs? } (null resets).
         if (kind === "update" && data && typeof data === "object") {

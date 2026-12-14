@@ -98,10 +98,10 @@
             data-dot="false"
             aria-haspopup="dialog"
             aria-controls="studio-update-dialog"
-            title="ArcDeck Studio 0.1.0-alpha.14"
-            aria-label="ArcDeck Studio 0.1.0-alpha.14，查看更新"
+            title="ArcDeck Studio 0.1.0-alpha.15"
+            aria-label="ArcDeck Studio 0.1.0-alpha.15，查看更新"
           >
-            <span id="update-badge-text">ALPHA 14</span
+            <span id="update-badge-text">ALPHA 15</span
             ><span class="update-dot" aria-hidden="true"></span>
           </button>
           <button
@@ -390,6 +390,35 @@
                 </button>
               </div>
             </div>
+            <div class="curva-boot-strip" data-cap="touch-curva">
+              <div
+                id="curva-stream-banner"
+                class="curva-stream-banner"
+                role="alert"
+                hidden
+              >
+                <span class="curva-stream-banner-icon" aria-hidden="true">!</span>
+                <p>
+                  <strong>触摸整条流不可信</strong
+                  ><span id="curva-stream-banner-text"></span>
+                </p>
+                <button id="curva-stream-retry" type="button" disabled>
+                  手动重新校准
+                </button>
+              </div>
+              <button
+                id="curva-iso-summary"
+                type="button"
+                class="curva-iso-summary"
+                data-tone="none"
+                aria-controls="curva-health-card"
+                title="查看「高级设置 · ITO 健康状态」"
+                hidden
+              >
+                <span id="curva-iso-summary-text">—</span
+                ><span class="curva-iso-summary-go" aria-hidden="true">查看 →</span>
+              </button>
+            </div>
             <div class="touch-stage">
               <svg
                 id="topology"
@@ -470,6 +499,13 @@
                   id="stats-disable-hint"
                   class="zone-disable-hint"
                   data-cap="touch-curva"
+                  role="note"
+                ></small>
+                <small
+                  id="stats-zone-state"
+                  class="zone-state-note"
+                  data-cap="touch-curva"
+                  data-state="normal"
                   role="note"
                 ></small>
               </div>
@@ -1484,9 +1520,11 @@
             <p id="capture-count">0 / 3000 帧</p>
           </article>
           <article
+            id="curva-health-card"
             class="card"
             data-cap="touch-curva"
             aria-labelledby="curva-health-title"
+            tabindex="-1"
           >
             <div class="card-heading">
               <h2 id="curva-health-title">ITO 健康状态</h2>
@@ -1495,6 +1533,12 @@
               >
             </div>
             <p id="curva-health-gaps" class="ch-gaps" role="status">帧间隔：—</p>
+            <div id="curva-health-boot" class="ch-boot" data-tone="none" role="status" hidden>
+              <span class="caption">开机校准</span
+              ><b id="curva-health-boot-stage" class="pill ch-boot-stage">—</b
+              ><span id="curva-health-boot-text" class="ch-boot-text"></span
+              ><button id="curva-iso-retry" type="button" disabled>重试隔离区</button>
+            </div>
             <div
               id="curva-health-summary"
               class="ch-summary"
@@ -2068,7 +2112,7 @@
         </section>
       </section>
       <footer>
-        ArcDeck Studio <span>0.1.0-alpha.14</span
+        ArcDeck Studio <span>0.1.0-alpha.15</span
         ><span id="footer-message">等待连接</span>
       </footer>
     </main>
@@ -2680,11 +2724,17 @@
     >
       <div class="card-heading">
         <div>
-          <span class="page-badge">确认空载 16 帧</span>
+          <span id="curva-zd-badge" class="page-badge">确认空载 16 帧</span>
           <h2 id="curva-zd-title">零漂复位</h2>
         </div>
         <span id="curva-zd-phase" class="pill">准备</span>
       </div>
+      <ol id="curva-zd-steps" class="zd-steps" aria-label="零漂复位步骤">
+        <li data-step="0" data-state="todo"><b>1</b><span>等待空载</span></li>
+        <li data-step="1" data-state="todo"><b>2</b><span>前段估基</span></li>
+        <li data-step="2" data-state="todo"><b>3</b><span>后段复验</span></li>
+        <li data-step="3" data-state="todo"><b>4</b><span>结果</span></li>
+      </ol>
       <div class="zd-stage">
         <div class="zd-ring" aria-hidden="true">
           <span id="curva-zd-countdown" class="zd-countdown">3</span>
@@ -2709,6 +2759,16 @@
         ></label
       >
       <div id="curva-zd-result" class="zd-result" hidden>
+        <dl id="curva-zd-counts" class="zd-counts" hidden>
+          <div data-kind="pass"><dt>通过</dt><dd id="curva-zd-count-pass">—</dd></div>
+          <div data-kind="isolated" id="curva-zd-count-isolated-row">
+            <dt>隔离</dt><dd id="curva-zd-count-isolated">—</dd>
+          </div>
+          <div data-kind="failed" id="curva-zd-count-failed-row" hidden>
+            <dt>未通过</dt><dd id="curva-zd-count-failed">—</dd>
+          </div>
+          <div data-kind="disabled"><dt>禁用</dt><dd id="curva-zd-count-disabled">—</dd></div>
+        </dl>
         <p id="curva-zd-result-text"></p>
         <ul id="curva-zd-faults" class="zd-faults" role="list"></ul>
       </div>
@@ -2716,6 +2776,29 @@
         <button id="curva-zd-cancel" type="button">取消</button
         ><button id="curva-zd-start" type="button" class="primary" disabled>
           开始 3 秒倒计时
+        </button>
+      </div>
+    </dialog>
+    <dialog
+      id="curva-iso-retry-dialog"
+      class="studio-dialog curva-ito-dialog curva-iso-retry-dialog"
+      aria-labelledby="curva-iso-retry-title"
+      aria-describedby="curva-iso-retry-text"
+    >
+      <div class="card-heading">
+        <div>
+          <span class="page-badge">完整两段空载重校</span>
+          <h2 id="curva-iso-retry-title">请移开双手，保持空载</h2>
+        </div>
+      </div>
+      <p id="curva-iso-retry-text">
+        将对全部分区重新执行「等待空载 → 前段估基 → 后段复验」，约 4～10 秒。不提供单区强制恢复：仍未通过的分区会继续隔离，其余区照常可玩。取消不会更改设备基线。
+      </p>
+      <p id="curva-iso-retry-zones" class="hint"></p>
+      <div class="dialog-actions">
+        <button id="curva-iso-retry-cancel" type="button">取消</button
+        ><button id="curva-iso-retry-go" type="button" class="primary">
+          已移开双手，开始重校
         </button>
       </div>
     </dialog>
@@ -2868,7 +2951,7 @@
       </div>
       <div class="version-line">
         <div>
-          <span>当前版本</span><strong id="studio-update-current">0.1.0-alpha.14</strong>
+          <span>当前版本</span><strong id="studio-update-current">0.1.0-alpha.15</strong>
         </div>
         <span class="version-arrow" aria-hidden="true">→</span>
         <div>

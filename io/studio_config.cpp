@@ -265,14 +265,35 @@ Array decode_curva_samples(std::span<const uint8_t> bytes, const Array &map) {
   return result;
 }
 
-CurvaTouchTelemetry decode_curva_telemetry(std::span<const uint8_t> bytes, const Array &map) {
+CurvaTouchTelemetry decode_curva_telemetry(std::span<const uint8_t> bytes, const Array &map,
+                                           uint32_t capabilities) {
   constexpr size_t header = 20;
   constexpr size_t legacy_size = header + 13 * curva_zones + 8;
-  const bool extended = bytes.size() == legacy_size + curva_zones / 2;
-  if ((!extended && bytes.size() != legacy_size) ||
+  constexpr size_t fault_size = legacy_size + curva_zones / 2;
+  const bool boot = capabilities & curva_boot_cal;
+  const bool extended = boot || bytes.size() == fault_size;
+  if ((boot ? bytes.size() != fault_size + 6 : (!extended && bytes.size() != legacy_size)) ||
+      map.size() != curva_zones ||
       bytes[0] > 2 || bytes[1] > 1 || bytes[2] > 1 || le(bytes, 8, 4) > 3)
     throw std::runtime_error("Curva 触摸遥测格式无效");
   const uint64_t faults = le(bytes, 4, 4) | (uint64_t(le(bytes, 8, 4)) << 32);
+  Json stage, isolated_mask, isolated_zones;
+  if (boot) {
+    if (bytes[fault_size] > 6 || bytes.back() > 3)
+      throw std::runtime_error("Curva 校准阶段或隔离掩码超出范围");
+    const uint64_t mask = le(bytes, fault_size + 1, 4) | (uint64_t(bytes.back()) << 32);
+    Array isolated;
+    uint64_t seen = 0;
+    for (size_t i = 0; i < curva_zones; ++i) {
+      const auto bit = uint64_t{1} << map[i].integer(0, curva_zones - 1);
+      if (seen & bit) throw std::runtime_error("Curva 触摸映射重复");
+      seen |= bit;
+      if (mask & bit) isolated.emplace_back(i);
+    }
+    stage = unsigned(bytes[fault_size]);
+    isolated_mask = std::to_string(mask);
+    isolated_zones = std::move(isolated);
+  }
   Array zones, codes;
   for (size_t i = 0; i < curva_zones; ++i) {
     if (faults & (uint64_t{1} << i)) zones.emplace_back(i);
@@ -285,6 +306,8 @@ CurvaTouchTelemetry decode_curva_telemetry(std::span<const uint8_t> bytes, const
   }
   return {Object{{"mode", unsigned(bytes[0])}, {"haveBase", bool(bytes[1])},
     {"calibrating", bool(bytes[2])}, {"faultZones", std::move(zones)},
+    {"stage", std::move(stage)}, {"isolatedPhysMask", std::move(isolated_mask)},
+    {"isolatedZones", std::move(isolated_zones)},
     {"faultCodes", extended ? Json(std::move(codes)) : Json{}},
     {"gap8ms", le(bytes, 12, 4)}, {"gap100ms", le(bytes, 16, 4)},
     {"base", decode_curva_samples(bytes.subspan(header, curva_base_size), map)},
@@ -314,7 +337,7 @@ bool curva_calibration_confirmed(const CurvaTouchTelemetry &result, bool rebuild
     throw std::runtime_error("未收到本次稳星重建结果，请重新检查设备；未请求写入 Flash");
   if (result.interrupted)
     throw std::runtime_error("重建已中止，未更改基线。请退出游戏、松开按键并保持连接");
-  // A faulty frame can arrive between the 16th sample and our poll.
+  // A faulty frame can arrive between the final sample and our poll.
   // Never promote a stale confirmation to Flash in that case.
   if (result.confirmed && (!status.get("haveBase").boolean() ||
       !status.get("faultZones").array().empty() ||

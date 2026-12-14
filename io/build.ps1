@@ -31,7 +31,7 @@ if ($LASTEXITCODE) { throw 'ArcDeck update ZIP inflater build failed' }
 if ($LASTEXITCODE) { throw 'ArcDeck IO core test build failed' }
 & (Join-Path (Resolve-Path -LiteralPath $Output) 'arcdeck_core_test.exe')
 if ($LASTEXITCODE) { throw 'ArcDeck IO core tests failed' }
-$nativeTestSources = @('studio_config.cpp', 'studio_prime.cpp' | ForEach-Object { Join-Path $PSScriptRoot $_ })
+$nativeTestSources = @('studio_config.cpp', 'studio_prime.cpp', 'online_update.cpp' | ForEach-Object { Join-Path $PSScriptRoot $_ })
 & $Zig @buildFlags @common @services @nativeTestSources @updateSources $inflate (Join-Path $root 'tests\arcdeck_native_test.cpp') @serviceLibraries '-o' (Join-Path $Output 'arcdeck_native_test.exe')
 if ($LASTEXITCODE) { throw 'ArcDeck native test build failed' }
 & (Join-Path (Resolve-Path -LiteralPath $Output) 'arcdeck_native_test.exe')

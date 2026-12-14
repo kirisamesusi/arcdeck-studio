@@ -27,6 +27,28 @@
 //                 compatibility fields; otherwise a built-in default is used.
 //   --portal <path>  download landing page copied to <out>/index.html
 //                 (default web/update-portal/index.html; skipped if absent)
+//   --allow-prerelease  (flag, no value) permit prerelease firmware (e.g.
+//                 0.2.2-test.1) and a "-test" Studio version in this manifest. Without it
+//                 they are rejected so a test build can never reach the formal
+//                 manifest.json. With it the output must NOT be the formal root
+//                 manifest.json: pass --manifest-name (e.g. manifest-test.json) or use a
+//                 test --out directory whose name contains a "test" word
+//                 (update-test, out-test, ...).
+//   --manifest-name  manifest file name inside <out> (default manifest.json; plain
+//                 "<name>.json", no path separators). The portal index.html is only
+//                 copied when writing the default manifest.json.
+//   --fw-dir <dir>  directory holding the firmware UF2s (default release/firmware;
+//                 test builds live in release/firmware-test).
+//
+// Hard gates (checked before anything is written to <out>):
+//   * same version + different SHA-256 as an entry of the existing <out>/manifest.json
+//     (and of <out>/<manifest-name> when different; Studio release or any firmware
+//     entry) -> error, exit 1. Same version + same SHA-256 is an idempotent re-publish
+//     and is allowed.
+//   * an existing manifest that is unreadable, not signed with KEY_ID or fails the
+//     pinned-key signature check -> error, exit 1 (never skips the hash gate).
+//   * prerelease firmware / "-test" Studio version without --allow-prerelease -> error.
+//   * --allow-prerelease aimed at the formal root manifest.json -> error.
 //
 // The private key is only read; its content is never printed or written.
 //
@@ -35,6 +57,7 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -112,12 +135,18 @@ const hashes = (file) => {
 };
 const posix = (...parts) => parts.join("/");
 
+const BOOLEAN_FLAGS = new Set(["allow-prerelease"]);
+
 function parseArgs(argv) {
   const o = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (!a.startsWith("--")) throw new Error(`unexpected argument: ${a}`);
     const name = a.slice(2);
+    if (BOOLEAN_FLAGS.has(name)) {
+      o[name] = true;
+      continue;
+    }
     const val = argv[++i];
     if (val === undefined) throw new Error(`--${name} needs a value`);
     o[name] = val;
@@ -128,47 +157,92 @@ function parseArgs(argv) {
 const desktopVersion = () =>
   JSON.parse(fs.readFileSync(path.join(root, "desktop", "package.json"), "utf8")).version;
 
-// Numeric x.y.z comparison (firmware versions only).
+// SemVer precedence for firmware versions: x.y.z[-prerelease]; a prerelease sorts
+// below the same x.y.z release.
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 const compareFw = (a, b) => {
-  const pa = a.split(".").map(Number), pb = b.split(".").map(Number);
-  return pa[0] - pb[0] || pa[1] - pb[1] || pa[2] - pb[2];
+  const pa = SEMVER_RE.exec(a), pb = SEMVER_RE.exec(b);
+  if (!pa || !pb) throw new Error(`invalid version: ${a} / ${b}`);
+  for (let i = 1; i <= 3; i++) {
+    const d = Number(pa[i]) - Number(pb[i]);
+    if (d) return d;
+  }
+  if (!pa[4] || !pb[4]) return (pa[4] ? 0 : 1) - (pb[4] ? 0 : 1);
+  const x = pa[4].split("."), y = pb[4].split(".");
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] === y[i]) continue;
+    const nx = /^\d+$/.test(x[i]), ny = /^\d+$/.test(y[i]);
+    if (nx && ny) return Number(x[i]) - Number(y[i]);
+    if (nx !== ny) return nx ? -1 : 1;
+    return x[i] < y[i] ? -1 : 1;
+  }
+  return x.length - y.length;
 };
 
-// "arcdeck-<target>-v1-<ver>.uf2" with the highest <ver> in release/firmware.
-function findFirmware(target) {
-  const dir = path.join(root, "release", "firmware");
-  const re = new RegExp(`^arcdeck-${target}-v1-(\\d+\\.\\d+\\.\\d+)\\.uf2$`);
+// "arcdeck-<target>-v1-<ver>.uf2" with the highest <ver> (prereleases included, so
+// a stray test UF2 is noticed rather than silently skipped) in <dir>.
+function findFirmware(target, dir) {
+  if (!fs.existsSync(dir)) throw new Error(`firmware directory not found: ${dir}`);
+  const re = new RegExp(`^arcdeck-${target}-v1-(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)\\.uf2$`);
   const hits = fs
     .readdirSync(dir)
     .map((n) => ({ n, m: re.exec(n) }))
     .filter((x) => x.m)
     .map((x) => ({ file: path.join(dir, x.n), name: x.n, version: x.m[1] }))
     .sort((a, b) => compareFw(a.version, b.version));
-  if (!hits.length) throw new Error(`no ${target} UF2 found in release/firmware`);
+  if (!hits.length) throw new Error(`no ${target} UF2 found in ${dir}`);
   return hits[hits.length - 1];
 }
 
 const FW_PATH = /^firmware\/[0-9A-Za-z._+-]+\/\d+\.\d+\.\d+\/[0-9A-Za-z._+-]+\.uf2$/;
-// Firmware entries per target of the manifest already in <out>. Its entries are
-// re-signed into the new manifest, so they are only trusted when the old file
-// carries KEY_ID and a valid signature under the pinned public key; otherwise
-// nothing is merged ({}). Absent file (very first release) -> {}.
-function existingFirmware(out) {
-  const file = path.join(out, "manifest.json");
-  if (!fs.existsSync(file)) return {};
+// Loads <out>/<name> (the manifest already published there) and returns its payload.
+// Its firmware entries are re-signed into the new manifest and its versions feed the
+// same-version/different-hash gate, so the file is only accepted when it parses,
+// carries KEY_ID and has a valid signature under the pinned public key. If the file
+// exists but fails any of that this THROWS: silently skipping would also skip the hash
+// gate and allow a same-version/different-hash overwrite. Absent file -> null.
+function loadOldManifest(out, name) {
+  const file = path.join(out, name);
+  if (!fs.existsSync(file)) return null;
   let old;
   try {
     old = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch (e) {
-    console.warn(`[sign] existing manifest.json unreadable (${e.message}); firmware history NOT merged`);
-    return {};
+    throw new Error(`existing ${file} is unreadable (${e.message}); fix or remove it before publishing (hash gate cannot be skipped)`);
   }
-  if (!old || old.keyId !== KEY_ID || !verifyManifest(old, PINNED_PUBLIC_KEY)) {
-    console.warn(`[sign] existing manifest.json fails ${KEY_ID} signature verification; firmware history NOT merged`);
-    return {};
-  }
-  const fw = old.payload?.firmware;
+  if (!old || old.keyId !== KEY_ID || !verifyManifest(old, PINNED_PUBLIC_KEY))
+    throw new Error(`existing ${file} fails ${KEY_ID} signature verification; fix or remove it before publishing (hash gate cannot be skipped)`);
+  return old.payload;
+}
+function existingFirmware(oldPayload) {
+  const fw = oldPayload?.firmware;
   return fw && typeof fw === "object" && !Array.isArray(fw) ? fw : {};
+}
+
+const MANIFEST_NAME_RE = /^[0-9A-Za-z][0-9A-Za-z._-]*\.json$/;
+// An --out directory that is clearly a test tree: a "test" word in its name.
+const isTestDir = (dir) => /(^|[-_.])test([-_.]|$)/i.test(path.basename(dir));
+
+// Hard gate: a version already published in the existing manifest must never be
+// re-signed with different bytes (clients/mirrors may already hold the old build).
+// items: [{ kind: "studio" | "firmware", target?, version, sha256 }]. Same version
+// with the same SHA-256 is an idempotent re-publish and passes.
+export function assertNoSameVersionOverwrite(oldPayload, items) {
+  if (!oldPayload || typeof oldPayload !== "object") return;
+  const clashes = [];
+  for (const it of items) {
+    const list = it.kind === "studio" ? oldPayload.studio?.releases : oldPayload.firmware?.[it.target];
+    if (!Array.isArray(list)) continue;
+    for (const r of list) {
+      if (r && r.version === it.version && typeof r.sha256 === "string" && r.sha256.toLowerCase() !== it.sha256.toLowerCase())
+        clashes.push(`${it.kind === "studio" ? "studio" : it.target}@${it.version}: published sha256 ${r.sha256} != new ${it.sha256}`);
+    }
+  }
+  if (clashes.length)
+    throw new Error(
+      "refusing to overwrite an already published version with a different SHA-256 (bump the version instead):\n  " +
+        clashes.join("\n  "),
+    );
 }
 const validFwEntry = (r) =>
   !!r && typeof r === "object" &&
@@ -246,21 +320,32 @@ function zipStudio(dest) {
   );
 }
 
-function packageStudio(out, version, options) {
+// `gate(sha256)` runs on the staged artifact before anything is written to <out>,
+// so a rejected build leaves the published tree untouched.
+function packageStudio(out, version, options, gate) {
   const installerName = `ArcDeckStudio-Setup-${version}.exe`;
   const defaultInstaller = path.join(root, "release", installerName);
   const explicitZip = options["studio-zip"];
   const installer = options["studio-installer"] ||
     (!explicitZip && fs.existsSync(defaultInstaller) ? defaultInstaller : undefined);
   const name = installer ? installerName : `ArcDeckStudio-win64-${version}.zip`;
-  const source = installer || explicitZip;
+  let source = installer || explicitZip;
   const dest = path.join(out, "studio", version, name);
 
-  if (source) {
+  let stage;
+  try {
+    if (source) {
+      source = path.resolve(source);
+    } else {
+      stage = fs.mkdtempSync(path.join(os.tmpdir(), "arcdeck-studio-zip-"));
+      source = path.join(stage, name);
+      zipStudio(source);
+    }
+    gate(hashes(source).sha256);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.copyFileSync(path.resolve(source), dest);
-  } else {
-    zipStudio(dest);
+    fs.copyFileSync(source, dest);
+  } finally {
+    if (stage) fs.rmSync(stage, { recursive: true, force: true });
   }
   return { path: posix("studio", version, name), ...hashes(dest) };
 }
@@ -289,8 +374,39 @@ function main() {
 
   const out = path.resolve(o.out);
   const version = desktopVersion();
+  const allowPre = o["allow-prerelease"] === true;
+  const manifestName = o["manifest-name"] === undefined ? "manifest.json" : o["manifest-name"];
+  if (!MANIFEST_NAME_RE.test(manifestName) || manifestName.includes(".."))
+    throw new Error(`--manifest-name must be a plain "<name>.json" file name, got: ${manifestName}`);
+  const fwDir = o["fw-dir"] ? path.resolve(o["fw-dir"]) : path.join(root, "release", "firmware");
 
-  const studioArtifact = packageStudio(out, version, o);
+  // ---- hard gates: nothing below writes to <out> until all of them passed ----
+  const isFormalManifest = manifestName.toLowerCase() === "manifest.json";
+  if (allowPre && isFormalManifest && !isTestDir(out))
+    throw new Error(
+      `--allow-prerelease must not write the formal manifest.json into ${out}; ` +
+        "pass --manifest-name (e.g. manifest-test.json) or use a test --out directory (name contains \"test\")",
+    );
+  if (/-test/i.test(version) && !allowPre)
+    throw new Error(`Studio version ${version} is a -test build; refusing to write it to the formal manifest (pass --allow-prerelease with a separate test --out)`);
+  // Both the root manifest.json and the named one (when different) feed the hash gate.
+  const oldPayloads = (isFormalManifest ? ["manifest.json"] : ["manifest.json", manifestName]).map((n) => loadOldManifest(out, n));
+  const oldPayload = oldPayloads[oldPayloads.length - 1]; // history comes from the file being rewritten
+  const picks = FIRMWARE_TARGETS.map((target) => {
+    const fw = findFirmware(target, fwDir);
+    if (fw.version.includes("-") && !allowPre)
+      throw new Error(
+        `${fw.name} is a prerelease/test firmware (${fw.version}); refusing to write it to the formal manifest. ` +
+          "Remove it from the firmware directory, or pass --allow-prerelease with a separate test --out / --manifest-name",
+      );
+    return { target, fw, sha256: hashes(fw.file).sha256 };
+  });
+  const fwItems = picks.map((p) => ({ kind: "firmware", target: p.target, version: p.fw.version, sha256: p.sha256 }));
+  for (const p of oldPayloads) assertNoSameVersionOverwrite(p, fwItems);
+
+  const studioArtifact = packageStudio(out, version, o, (sha256) => {
+    for (const p of oldPayloads) assertNoSameVersionOverwrite(p, [{ kind: "studio", version, sha256 }]);
+  });
   const splitLog = (s) =>
     String(s || "")
       .split(/\r?\n|;/)
@@ -314,10 +430,9 @@ function main() {
   // Firmware
   // Firmware: current UF2 first (the only recommended entry), then the older
   // releases carried over from the existing manifest for the downgrade list.
-  const oldFirmware = existingFirmware(out);
+  const oldFirmware = existingFirmware(oldPayload);
   const firmware = {};
-  for (const target of FIRMWARE_TARGETS) {
-    const fw = findFirmware(target);
+  for (const { target, fw } of picks) {
     const rel = posix("firmware", target, fw.version, fw.name);
     const dest = path.join(out, ...rel.split("/"));
     fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -358,14 +473,15 @@ function main() {
   const text = JSON.stringify(manifest, null, 2) + "\n";
   if (!verifyManifest(JSON.parse(text), PINNED_PUBLIC_KEY)) throw new Error("self-verification of the signed manifest FAILED");
   fs.mkdirSync(out, { recursive: true });
-  // Portal first: if copying it fails, the old manifest.json is left untouched.
-  copyPortal(out, o.portal);
-  fs.writeFileSync(path.join(out, "manifest.json"), text, "utf8");
+  // Portal first: if copying it fails, the old manifest is left untouched.
+  if (isFormalManifest) copyPortal(out, o.portal);
+  else console.log(`[sign] portal skipped (--manifest-name ${manifestName})`);
+  fs.writeFileSync(path.join(out, manifestName), text, "utf8");
 
   const fwSummary = FIRMWARE_TARGETS.map((t) =>
     `${t}@${firmware[t][0].version}${firmware[t].length > 1 ? `(+${firmware[t].length - 1} history)` : ""}`).join(",");
   console.log(`[sign] OK seq=${seq} studio=${version} fw=${fwSummary}`);
-  console.log(`[sign] expires ${expires}; manifest + self-verify passed -> ${path.join(out, "manifest.json")}`);
+  console.log(`[sign] expires ${expires}; manifest + self-verify passed -> ${path.join(out, manifestName)}`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

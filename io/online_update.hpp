@@ -149,7 +149,7 @@ public:
 using UpdateProgress = std::function<void(const char *, size_t, size_t)>;
 Json read_studio_board_info(Management &channel, const Board &board);
 void check_firmware_offer(const FirmwareUpdateTarget &target, const UpdateOffer &offer,
-                          const std::map<std::string, UpdateOffer> &offers);
+                          const std::map<std::string, UpdateOffer> &offers, bool force_reflash = false);
 // Returns the user-facing result (which config source was restored, or why none was).
 std::string flash_online_firmware(const FirmwareUpdateTarget &target, const UpdateOffer &offer,
                                   std::stop_token stop, const UpdateProgress &progress);

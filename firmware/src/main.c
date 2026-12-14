@@ -328,6 +328,10 @@ static void management_flush(void) {
 static void reply(uint8_t cmd, uint8_t seq, uint8_t status, const uint8_t *p,
                   uint16_t n) {
   static uint8_t data[MGMT_REPLY_MAX];
+  if (n >= sizeof data) {
+    status = 2;
+    n = 0;
+  }
   data[0] = status;
   if (n)
     memcpy(data + 1, p, n);
@@ -561,7 +565,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   mgmt_ms = now;
   // The management payload reserves one byte for status. snprintf also needs
   // one byte for a terminator, which is excluded from the transmitted JSON.
-  static uint8_t out[TOUCH_TELEMETRY_EXT_SIZE];
+  static uint8_t out[MGMT_REPLY_MAX];
   uint16_t len = 0;
   uint8_t status = 0;
   /* A restart/BOOTSEL request is already acknowledged: refuse everything else
@@ -582,7 +586,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
 #if ARCDECK_PRIME_KEYS
                    "\"psocLink\":0,\"touchSupported\":0,\"hwRole\":\"prime-keys\""
 #else
-                   "\"psocLink\":1,\"touchSupported\":1,\"touchModel\":%u,"
+                   "\"psocLink\":1,\"touchModel\":%u,"
                    "\"capMask\":%u"
 #endif
                    ",\"nfc\":1}",
@@ -592,7 +596,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
 #if !ARCDECK_PRIME_KEYS
         , touch.mode == TOUCH_CLASSIC ? 161u : touch.mode == TOUCH_ENHANCED ? 180u : 200u,
         (unsigned)(MGMT_CAP_TOUCH_STREAM | MGMT_CAP_TOUCH_DISABLE |
-                   MGMT_CAP_TOUCH_REBUILD | OPTICAL_CAP)
+                   MGMT_CAP_TOUCH_REBUILD | MGMT_CAP_BOOT_CAL | OPTICAL_CAP)
 #endif
     );
     if (written < 0 || (size_t)written >= MGMT_MAX)
@@ -1014,8 +1018,7 @@ static void game_command(const uint8_t *b, uint32_t now) {
         break;
       if (config.threshold[b[3]] != threshold) {
         config.threshold[b[3]] = threshold;
-        if (touch.mode == TOUCH_ITO || touch.calibrating)
-          touch_apply_config(&touch, &config, now);
+        touch_apply_config(&touch, &config, now);
         touch_path_invalidate();
         dirty = true;
       }
@@ -1032,8 +1035,7 @@ static void game_command(const uint8_t *b, uint32_t now) {
       config_encode(&config, tmp);
       memcpy(tmp + 68, b + 3, 34);
       if (config_decode(&config, tmp, CONFIG_SIZE)) {
-        if (touch.mode == TOUCH_ITO || touch.calibrating)
-          touch_apply_config(&touch, &config, now);
+        touch_apply_config(&touch, &config, now);
         touch_path_invalidate();
         dirty = true;
         legacy_reply(cmd, &v, 1);
@@ -1391,6 +1393,8 @@ static uint8_t cal_fault_leds(uint64_t faults) {
 }
 static void cal_led_overlay(uint32_t now) {
   uint32_t fill = 0;
+  if (touch.cal_idle_lights)
+    return; // Leave the normal lighting policy in control for the final window.
   bool replace_ring = true;
   if (cal_chord_held) {
     unsigned remaining = 3 - (now - cal_chord_ms) / 1000;
@@ -1405,10 +1409,9 @@ static void cal_led_overlay(uint32_t now) {
   } else if (touch.cal_succeeded && now - touch.cal_success_ms < CAL_READY_MS) {
     fill = CAL_LED_LEVEL << 24; // Green in DMA's GRB order.
   } else {
-    replace_ring = touch.cal_retry;
+    replace_ring = false;
   }
-  uint8_t amber = touch.cal_blocked && !touch.calibrating
-                      ? 0 : cal_fault_leds(touch.cal_fault_mask);
+  uint8_t amber = replace_ring ? 0 : cal_fault_leds(touch.cal_fault_mask);
   uint32_t phase = now % 1200;
   bool flash = phase < 120 || (phase >= 240 && phase < 360);
   for (unsigned i = 0; i < 8; i++) {
@@ -1465,6 +1468,10 @@ static void leds_tick(uint32_t now) {
 #endif
   dma_channel_set_read_addr(led_dma, led_pixels, false);
   dma_channel_set_trans_count(led_dma, 16, true);
+#if !ARCDECK_PRIME_KEYS
+  // Allow the 16 WS2812 pixels to shift and latch before accepting samples.
+  touch_idle_lights_started(&touch, now + 2);
+#endif
 }
 void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
   (void)rts;
@@ -1666,8 +1673,9 @@ int main(void) {
           touch_interrupt_rebuild(&touch);
         touch.last_frame_ms = frame_ms;
         uint32_t gaps = touch.gap_100ms_count;
+        bool collecting = touch.calibrating;
         touch_tick(&touch, &config, frame_ms);
-        if (gaps != touch.gap_100ms_count)
+        if (gaps != touch.gap_100ms_count || (collecting && !touch.calibrating))
           touch_delay_reset(&touch_a_delay);
       } else if (previous_errors != touch.errors) {
         reset_psoc_stream(frame_ms);

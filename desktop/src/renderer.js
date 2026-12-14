@@ -34,7 +34,14 @@ let curvaItoStatus = null,
   curvaLastIdleStats = null,
   curvaLastArrows = [],
   curvaHealthCard = null,
-  curvaZd = null, // { timer, remaining, running }
+  curvaZd = null, // { timer, stepTimer, sampleAt, remaining, rebuild, retry, saveRef, twoStage }
+  // Boot calibration / physical isolation: the running map changed (or a
+  // Curva Zero map was loaded) and isolatedZones has not been re-read yet,
+  // so no logical isolation from the old map is shown; poll timer while the
+  // firmware is still in a transient boot stage; last Curva frame fault.
+  curvaIsoStale = false,
+  curvaBootPoll = null,
+  curvaFrameFaultAt = 0,
   // Firmware 20 ms / 300 Hz stream (snapshot.curvaStream; null = old
   // firmware or mock fallback): dedupe state and the optimiser's capture sink
   // { frames, breaks, available } (breaks++ on gap / generation change).
@@ -442,10 +449,13 @@ function updateControls() {
   $("curva-health-export").disabled = !curvaHealthCard;
   $("curva-zd-start").disabled =
     !itoReady || busy || zdRunning || !!last?.game;
-  $("curva-zd-save-ref").disabled = !itoReady || busy || zdRunning;
+  // 重试隔离区 never rebuilds or writes Flash: lock both opt-ins.
+  const zdRetry = $("curva-zero-drift-dialog").dataset.retry === "true";
+  $("curva-zd-save-ref").disabled = !itoReady || busy || zdRunning || zdRetry;
   const allowRebuild = itoReady && connCaps.curvaRebuild === true && curvaItoStatus.mode === 2;
-  $("curva-zd-rebuild-choice").hidden = !allowRebuild;
-  $("curva-zd-rebuild").disabled = !allowRebuild || busy || zdRunning || !!last?.game;
+  $("curva-zd-rebuild-choice").hidden = !allowRebuild || zdRetry;
+  $("curva-zd-rebuild").disabled = !allowRebuild || busy || zdRunning || !!last?.game || zdRetry;
+  syncCurvaRetryControls();
   $("curva-cal-track").hidden = optimiser?.mode !== "curva";
   document.querySelectorAll('input[name="curva-cal-track"]').forEach(
     (radio) =>
@@ -588,6 +598,8 @@ function clearLive() {
   }
   touchFrame = null;
   renderTouchStats();
+  // Snapshot timeout → the whole Curva stream is untrustworthy (banner).
+  renderCurvaZoneStates();
   text("stat-link", "已断开");
   if (primeTest?.curva) renderCurvaTestLevels();
 }
@@ -1749,6 +1761,7 @@ function renderThresholds() {
   renderZoneDisableSwitches();
   renderTouchStats();
   if (caps.has("touch-curva")) renderPresetBar();
+  renderCurvaZoneStates();
 }
 function renderFunctionKeys() {
   const mask = activeMask(),
@@ -1864,6 +1877,10 @@ function fill(c) {
   clearTimeout(inlineTimer);
   pendingInline.clear();
   document.activeElement?.blur();
+  // A new running map re-labels every physical channel: drop the cached
+  // logical isolation now and re-read it for the new map.
+  const mapChanged = backend === "curva" && Array.isArray(config?.map) &&
+    JSON.stringify(config.map) !== JSON.stringify(c?.map);
   config = structuredClone(c);
   draft = structuredClone(c);
   $("role").value = c.role;
@@ -1875,6 +1892,7 @@ function fill(c) {
   if (backend === "curva") renderThresholds();
   renderFunctionKeys();
   refreshSelection();
+  if (mapChanged) invalidateCurvaIsolation();
 }
 
 // ---------- PRIME touch parameters (§5.3, CMD 0x41/0x43/0x48/0x44) ----------
@@ -2463,7 +2481,12 @@ function ensureTestTopology() {
   for (const node of $("topology").children) {
     const copy = node.cloneNode(true);
     copy.querySelectorAll("foreignObject, [id]").forEach((el) => el.remove());
-    copy.classList.remove("button-on", "touch-on", "selected", "is-disabled");
+    copy.classList.remove("button-on", "touch-on", "selected", "is-disabled",
+      "is-isolated", "is-untrusted");
+    // Live four-state labels belong to the overview disc only.
+    if (copy.dataset?.baseLabel) copy.setAttribute("aria-label", copy.dataset.baseLabel);
+    delete copy.dataset?.zoneState;
+    delete copy.dataset?.baseLabel;
     svg.append(copy);
   }
 }
@@ -2794,6 +2817,7 @@ function renderTouchStats() {
           `共 ${f.active.filter(Boolean).length} 区`,
   );
   text("stats-mask", f ? M.triggerMask(f.active) : "—");
+  renderZoneStateNote(zone);
 }
 
 // ---------- ZoneOptimiser (PRIME) & Auto-Calibrate (Curva) ----------
@@ -4195,6 +4219,8 @@ function renderOnlineUpdate() {
   text("studio-update-meta", [
     M.formatBytes(hasStudioOffer ? studio.offer.bytes : null),
     notice.skipped ? "已跳过此版本" : "",
+    // 发布异常 (same version, different SHA-256) is never offered.
+    onlineUpdate.phase === "ready" && studio?.identity === "conflict" ? studio.notice : "",
     onlineUpdate.error?.message,
     channel.reason === "unsupported" ? "当前宿主未提供在线更新。" : "",
   ].filter(Boolean).join(" · "));
@@ -4251,6 +4277,8 @@ function renderOnlineUpdate() {
     newer: "当前版本较新",
     unknown: "无法识别当前版本",
     none: "暂无适用固件",
+    // Same version, different SHA-256: flashing stays blocked (state ≠ update).
+    conflict: "发布异常 · 已禁止刷写",
   }[view.state]);
   text("fw-online-checked", fmtCheckedAt(onlineUpdate.result?.checkedAt));
   renderUpdateNotes("fw-online-changelog", view.latest, "暂无更新日志");
@@ -4401,7 +4429,12 @@ function openFirmwareHistory() {
       const pill = document.createElement("span");
       pill.className = "pill";
       pill.dataset.state = tag;
-      pill.textContent = { recommended: "★ 推荐", current: "● 当前", history: "历史" }[tag];
+      pill.textContent = {
+        conflict: "⚠ 发布异常",
+        recommended: "★ 推荐",
+        current: "● 当前",
+        history: "历史",
+      }[tag];
       return pill;
     });
     detail.textContent = [release.blocked || release.changelog.join(" · "), M.formatBytes(release.bytes)]
@@ -5294,6 +5327,7 @@ function render(s) {
       }
     : null;
   renderTouchStats();
+  renderCurvaZoneStates();
   text(
     "diagnostics",
     "运行时间      " +
@@ -5368,6 +5402,11 @@ function drainCurvaStreamSink() {
 function snapshot(s) {
   if (!connected) return;
   const gameChanged = !!s.game !== !!last?.game;
+  // A rising PSoC receive-error counter = Curva frame error: the whole
+  // stream is untrusted for a short window (four-state priority 1).
+  if (backend === "curva" && Number.isInteger(s.errors) &&
+      Number.isInteger(last?.errors) && s.errors > last.errors)
+    curvaFrameFaultAt = Date.now();
   received = Date.now();
   last = s;
   if (backend === "curva" && connCaps.curvaOpticalLab && Object.hasOwn(s, "curvaOptical")) {
@@ -6145,14 +6184,200 @@ async function refreshCurvaIto() {
     if (epoch !== curvaItoEpoch || !connected || backend !== "curva")
       return curvaItoStatus;
     curvaItoStatus = status && typeof status === "object" ? status : null;
+    // isolatedZones now matches the running map again.
+    curvaIsoStale = false;
   } catch {}
   if (epoch === curvaItoEpoch) {
     syncCurvaTouchMode();
     renderCurvaHealth();
+    scheduleCurvaBootPoll();
     controls();
   }
   return curvaItoStatus;
 }
+// While the firmware is still in a transient boot stage (1 等待空载 /
+// 2 前段估基 / 3 后段复验) re-read the status once a second; a settled stage
+// (pass / isolated / paused / unknown) needs no polling.
+function scheduleCurvaBootPoll() {
+  clearTimeout(curvaBootPoll);
+  curvaBootPoll = null;
+  if (!connected || backend !== "curva" || curvaZd) return;
+  if (!M.curvaBootStage(curvaItoStatus?.stage).transient && !curvaIsoStale) return;
+  curvaBootPoll = setTimeout(() => {
+    curvaBootPoll = null;
+    if (!busy) void refreshCurvaIto();
+    else scheduleCurvaBootPoll();
+  }, 1000);
+}
+// Mapping changed / Curva Zero map loaded: never keep the old logical zones.
+function invalidateCurvaIsolation() {
+  if (!connected || backend !== "curva") return;
+  curvaIsoStale = true;
+  renderCurvaZoneStates();
+  void refreshCurvaIto();
+}
+// ---- Four-state zones (plan Phase 2 §2): untrusted > disabled > isolated
+// > normal. One context feeds the disc, the overview strip, the ITO health
+// boot row and the per-zone note, so they can never disagree.
+// (A function, not a const: controls() can run before this line executes.)
+function curvaIsoUnknown() {
+  return { supported: false, zones: [], channels: [], mask: null, mismatch: false, warning: "" };
+}
+function curvaZoneCtx() {
+  if (!connected || backend !== "curva" || !config) return null;
+  const now = Date.now();
+  return {
+    status: curvaItoStatus,
+    map: config.map,
+    thresholds: config.threshold,
+    frameError: curvaFrameFaultAt > 0 && now - curvaFrameFaultAt < 2000,
+    // Only after a first snapshot: a fresh link is "waiting", not "timed out".
+    timeout: received > 0 && (now - received > 1000 || last?.psocOnline === false),
+    // Map changed and not re-read yet: never show the old logical zones.
+    isolation: curvaIsoStale ? curvaIsoUnknown() : M.curvaIsolation(curvaItoStatus, config.map),
+  };
+}
+function renderCurvaZoneStates() {
+  const ctx = curvaZoneCtx(),
+    states = ctx ? Array.from({ length: 34 }, (_, z) => M.curvaZoneState(z, ctx)) : null;
+  document.querySelectorAll("#topology .sensor").forEach((el, z) => {
+    const st = states?.[z];
+    el.dataset.baseLabel ??= el.getAttribute("aria-label") || names[z];
+    // Disabled stays visible under an untrusted stream (it is a setting);
+    // off Curva the class is owned by renderThresholds / the reset path.
+    if (ctx) el.classList.toggle("is-disabled", curvaZoneOff(z));
+    el.classList.toggle("is-isolated", st?.state === "isolated");
+    el.classList.toggle("is-untrusted", st?.state === "untrusted");
+    if (st) el.dataset.zoneState = st.state;
+    else delete el.dataset.zoneState;
+    el.setAttribute(
+      "aria-label",
+      st && st.state !== "normal"
+        ? `${el.dataset.baseLabel} · ${st.label}${st.reason && st.state === "isolated" ? "（" + st.reason + "）" : ""}`
+        : el.dataset.baseLabel,
+    );
+  });
+  $("curva-health-grid")
+    .querySelectorAll(".ch-cell")
+    .forEach((cell) => {
+      const st = states?.[Number(cell.dataset.zone)];
+      cell.classList.toggle("is-isolated", st?.state === "isolated");
+      cell.classList.toggle("is-disabled", st?.state === "disabled");
+      if (st) cell.dataset.zoneState = st.state;
+      else delete cell.dataset.zoneState;
+    });
+  const trust = ctx ? M.curvaStreamTrust(ctx.status, ctx) : { trusted: true, reason: "", text: "" };
+  // Whole-stream banner (priority 1) + manual re-trigger for a global pause.
+  $("curva-stream-banner").hidden = trust.trusted;
+  $("curva-stream-banner").dataset.reason = trust.reason;
+  text("curva-stream-banner-text", trust.trusted ? "" : trust.text);
+  $("curva-stream-retry").hidden = trust.reason !== "paused";
+  // Overview summary strip (click → 高级设置 · ITO 健康状态).
+  let summary = ctx
+    ? M.curvaIsolationSummary(ctx.status, ctx)
+    : { visible: false, tone: "none", text: "", zones: [] };
+  if (ctx && curvaIsoStale && trust.trusted && summary.visible)
+    summary = { ...summary, tone: "pending", text: "映射已变更 · 正在重新读取隔离状态…" };
+  const strip = $("curva-iso-summary");
+  strip.hidden = !summary.visible;
+  strip.dataset.tone = summary.tone;
+  text("curva-iso-summary-text", summary.visible ? summary.text : "—");
+  // ITO health card: boot-calibration row with the 重试隔离区 entry.
+  const stage = M.curvaBootStage(curvaItoStatus?.stage);
+  $("curva-health-boot").hidden = !ctx || !stage.supported;
+  $("curva-health-boot").dataset.tone = summary.tone;
+  text("curva-health-boot-stage", curvaIsoStale ? "刷新中" : stage.label);
+  text(
+    "curva-health-boot-text",
+    !ctx || !stage.supported
+      ? ""
+      : !trust.trusted
+        ? trust.text + (trust.reason === "paused" ? "。可移开双手后点「重试隔离区」手动重校。" : "")
+        : summary.text,
+  );
+  syncCurvaRetryControls();
+  renderZoneStateNote(M.focusZone(touchSelection, touchFrame?.level));
+}
+// Overview per-zone note under 禁用该分区: state, reason and what to do.
+function renderZoneStateNote(zone) {
+  const note = $("stats-zone-state"),
+    ctx = caps.has("touch-curva") && Number.isInteger(zone) ? curvaZoneCtx() : null,
+    st = ctx ? M.curvaZoneState(zone, ctx) : null;
+  note.dataset.state = st?.state ?? "normal";
+  if (!st) return text("stats-zone-state", "");
+  const name = names[zone],
+    stage = M.curvaBootStage(ctx.status?.stage);
+  let msg;
+  if (st.state === "untrusted") msg = `${name} · 整条流不可信：${st.hint}`;
+  else if (st.state === "disabled") msg = `${name} · 已禁用：${st.hint}，不参与校准与隔离`;
+  else if (st.state === "isolated")
+    msg = `⚠ ${name} · ${st.hint} · 原因：${st.reason}。在「高级设置 · ITO 健康状态」可重试隔离区`;
+  else if (curvaIsoStale) msg = `${name} · 映射已变更，正在重新读取隔离状态…`;
+  else if (!stage.supported) msg = ""; // old firmware: nothing to claim
+  else if (stage.stage === 4 || stage.stage === 5) msg = `${name} · 正常`;
+  // 0 空闲 / 1–3 进行中 / 未知: not isolated, but never claimed as passed.
+  else msg = `${name} · 未隔离 · 开机校准${stage.known ? "：" + stage.label : "阶段未知"}，暂不视为通过`;
+  if (msg && ctx.isolation.warning && st.state !== "untrusted") msg += ` · ${ctx.isolation.warning}`;
+  text("stats-zone-state", msg);
+}
+$("curva-iso-summary").addEventListener("click", () => {
+  choosePage("advanced");
+  if (page !== "advanced") return; // navigation locked (online update)
+  const card = $("curva-health-card");
+  card.scrollIntoView({ block: "start", behavior: "smooth" });
+  card.focus({ preventScroll: true });
+});
+// 重试隔离区 / global-pause escape: confirm "hands off", then the full
+// two-stage empty-panel re-calibration (zero-drift on boot-cal firmware).
+// Never a per-zone force-recover.
+function curvaBootRetryState() {
+  const status = curvaItoStatus,
+    stage = M.curvaBootStage(status?.stage),
+    iso = curvaIsoStale || !config ? curvaIsoUnknown() : M.curvaIsolation(status, config.map),
+    zones = iso.supported ? iso.zones.filter((z) => !curvaZoneOff(z)) : [],
+    ready = connected && backend === "curva" && !!config && !!status && stage.supported &&
+      !busy && !curvaZd && !last?.game;
+  return { ready, allowed: ready && (stage.paused || zones.length > 0), paused: stage.paused, zones };
+}
+function syncCurvaRetryControls() {
+  const r = curvaBootRetryState(),
+    retry = $("curva-iso-retry");
+  retry.disabled = !r.allowed;
+  retry.title = r.allowed
+    ? "移开双手后重新执行完整两段空载校准"
+    : last?.game
+      ? "游戏运行中，请先退出游戏"
+      : r.ready
+        ? "当前没有隔离分区，也未全局暂停"
+        : "";
+  $("curva-stream-retry").disabled = !(r.ready && r.paused);
+  $("curva-iso-retry-go").disabled = !r.allowed;
+}
+function openCurvaIsoRetry() {
+  const r = curvaBootRetryState();
+  if (!r.allowed) return;
+  text(
+    "curva-iso-retry-zones",
+    r.paused
+      ? "当前：开机校准无法确认空载，触摸已全局暂停。重校通过后自动恢复。"
+      : `当前隔离 ${r.zones.length} 区：${r.zones.map(M.curvaZoneName).join("、")}`,
+  );
+  const dialog = $("curva-iso-retry-dialog");
+  if (!dialog.open) dialog.showModal();
+  controls();
+}
+for (const id of ["curva-iso-retry", "curva-stream-retry"])
+  $(id).addEventListener("click", openCurvaIsoRetry);
+$("curva-iso-retry-cancel").addEventListener("click", () => $("curva-iso-retry-dialog").close());
+$("curva-iso-retry-go").addEventListener("click", () => {
+  const dialog = $("curva-iso-retry-dialog");
+  if (!dialog.open || !curvaBootRetryState().allowed) return dialog.close();
+  dialog.close();
+  // Hands-off already confirmed: open the step bar and start at once
+  // (3 s 等待空载 → 前段估基 → 后段复验 → 结果). Never rebuild / save Flash.
+  openCurvaZeroDrift({ retry: true });
+  startCurvaZeroDrift();
+});
 function syncCurvaTouchMode() {
   const sel = $("curva-touch-mode"),
     mode = curvaItoStatus?.mode;
@@ -6165,8 +6390,13 @@ function resetCurvaIto() {
   curvaLastIdleStats = null;
   curvaLastArrows = [];
   curvaHealthCard = null;
+  curvaIsoStale = false;
+  curvaFrameFaultAt = 0;
+  clearTimeout(curvaBootPoll);
+  curvaBootPoll = null;
   const dialog = $("curva-zero-drift-dialog");
   if (dialog.open) dialog.close();
+  if ($("curva-iso-retry-dialog").open) $("curva-iso-retry-dialog").close();
   stopCurvaZeroDrift();
   renderCurvaHealth();
 }
@@ -6188,21 +6418,55 @@ $("curva-touch-mode").addEventListener("change", async (event) => {
   syncCurvaTouchMode();
 });
 
-// Zero-drift: 3-2-1 "hands off" countdown, then the firmware confirms 16
-// empty frames. curvaZd is the live session; replacing/clearing it makes any
+// Zero-drift: 3-2-1 "hands off" countdown (step 1 等待空载), then on
+// boot-cal firmware the full two-stage empty-panel calibration (2 前段估基
+// → 3 后段复验 → 4 结果: 通过 / 隔离 / 禁用); old firmware confirms 16 empty
+// frames. curvaZd is the live session; replacing/clearing it makes any
 // in-flight reply stale so a closed dialog never gets repainted.
+function curvaZdTwoStage() {
+  return M.curvaBootStage(curvaItoStatus?.stage).supported;
+}
 function renderCurvaZdCount(seconds) {
   text("curva-zd-countdown", String(seconds));
   text("curva-zero-drift-seconds", String(seconds));
 }
-function setCurvaZdPhase(phase, pill, prompt) {
+// outcome (result step only): "ok" | "isolated" | "fail".
+function renderCurvaZdSteps(phase, elapsedMs = 0, outcome = null) {
+  const step = M.curvaZdStep(phase, elapsedMs);
+  $("curva-zd-steps").querySelectorAll("li").forEach((li) => {
+    const i = Number(li.dataset.step);
+    let state = step < 0 || i > step ? "todo" : i < step ? "done" : "active";
+    if (i === 3 && step === 3)
+      state = outcome === "ok" ? "done" : outcome === "isolated" ? "warn" : "fail";
+    li.dataset.state = state;
+    if (state === "active") li.setAttribute("aria-current", "step");
+    else li.removeAttribute("aria-current");
+  });
+}
+function setCurvaZdPhase(phase, pill, prompt, outcome = null) {
   $("curva-zero-drift-dialog").dataset.phase = phase;
   text("curva-zd-phase", pill);
   text("curva-zd-prompt", prompt);
   $("curva-zd-cancel").disabled = phase === "sampling";
+  if (phase !== "sampling") renderCurvaZdSteps(phase, 0, outcome);
+}
+// In-flight step: the host call blocks for the whole run, so the bar
+// follows the firmware schedule (front window ~2 s, then the re-check).
+function renderCurvaZdSampling(session) {
+  if (curvaZd !== session) return;
+  if (!session.twoStage) {
+    renderCurvaZdSteps("sampling", 0);
+    return text("curva-zd-prompt", "正在确认 16 帧空载…");
+  }
+  const elapsed = Date.now() - session.sampleAt;
+  renderCurvaZdSteps("sampling", elapsed);
+  text("curva-zd-prompt", elapsed < M.CURVA_ZD_ESTIMATE_MS
+    ? "前段估基中，请保持双手离开面板…"
+    : "后段复验中，请继续保持空载…");
 }
 function stopCurvaZeroDrift() {
   if (curvaZd?.timer) clearInterval(curvaZd.timer);
+  if (curvaZd?.stepTimer) clearInterval(curvaZd.stepTimer);
   curvaZd = null;
   $("curva-zero-drift-countdown").hidden = true;
   controls();
@@ -6211,40 +6475,67 @@ function resetCurvaZdOptions() {
   $("curva-zd-rebuild").checked = $("curva-zd-save-ref").checked = false;
   updateCurvaZdHint();
 }
+function resetCurvaZdResult() {
+  $("curva-zd-result").hidden = true;
+  $("curva-zd-counts").hidden = true;
+  text("curva-zd-result-text", "");
+  $("curva-zd-faults").replaceChildren();
+}
 function updateCurvaZdHint() {
+  const twoStage = curvaZdTwoStage(),
+    retry = $("curva-zero-drift-dialog").dataset.retry === "true";
+  text("curva-zd-badge", twoStage ? "完整两段空载重校" : "确认空载 16 帧");
+  // Old firmware has no 前段估基 / 后段复验: never show steps it cannot run.
+  $("curva-zd-steps").hidden = !twoStage;
+  text("curva-zd-title", retry ? "重试隔离区" : "零漂复位");
   text("curva-zd-hint", $("curva-zd-rebuild").checked
-    ? "将忽略旧基线产生的触发，重新采集 16 帧。持续按住也可能被学成空载，请移开双手和物品。"
-    : "3 秒后采集 16 帧。请移开手和物品，所有启用分区的读数都必须有效、稳定。");
+    ? twoStage
+      ? "将忽略旧基线产生的触发，重新执行两段空载校准（前段估基 → 后段复验）。持续按住也可能被学成空载，请移开双手和物品。"
+      : "将忽略旧基线产生的触发，重新采集 16 帧。持续按住也可能被学成空载，请移开双手和物品。"
+    : twoStage
+      ? "3 秒后执行完整两段空载校准：前段估基约 2 秒，随后后段复验，共约 4～10 秒。请移开手和物品；仍未通过的分区会继续隔离，其余区照常可玩。"
+      : "3 秒后采集 16 帧。请移开手和物品，所有启用分区的读数都必须有效、稳定。");
 }
 $("curva-zd-rebuild").addEventListener("change", () => {
   // Never carry a Flash opt-in from one calibration path to the other.
   $("curva-zd-save-ref").checked = false;
   updateCurvaZdHint();
 });
-function openCurvaZeroDrift() {
+// `options.retry` = opened from 重试隔离区 / global-pause escape (hands-off
+// already confirmed): no rebuild, no Flash write, same full two-stage run.
+function openCurvaZeroDrift(options) {
   if (!curvaItoStatus) return;
+  const retry = options?.retry === true,
+    dlg = $("curva-zero-drift-dialog");
   stopCurvaZeroDrift();
+  dlg.dataset.retry = String(retry);
   resetCurvaZdOptions();
   setCurvaZdPhase("idle", "准备", "请双手离开面板");
   renderCurvaZdCount(3);
-  $("curva-zd-result").hidden = true;
-  text("curva-zd-result-text", "");
-  $("curva-zd-faults").replaceChildren();
-  const dlg = $("curva-zero-drift-dialog");
+  resetCurvaZdResult();
   if (!dlg.open) dlg.showModal();
   controls();
 }
 function startCurvaZeroDrift() {
   const dialog = $("curva-zero-drift-dialog");
   if (!dialog.open || curvaZd || busy || !curvaItoStatus || last?.game) return;
-  const rebuild = $("curva-zd-rebuild").checked;
+  const retry = dialog.dataset.retry === "true",
+    rebuild = !retry && $("curva-zd-rebuild").checked;
   if (rebuild && (connCaps.curvaRebuild !== true || curvaItoStatus.mode !== 2)) return;
-  const session = { timer: null, remaining: 3, rebuild, saveRef: $("curva-zd-save-ref").checked },
+  const session = {
+      timer: null,
+      stepTimer: null,
+      sampleAt: 0,
+      remaining: 3,
+      rebuild,
+      retry,
+      saveRef: !retry && $("curva-zd-save-ref").checked,
+      twoStage: curvaZdTwoStage(),
+    },
     epoch = editEpoch;
   curvaZd = session;
-  $("curva-zd-result").hidden = true;
-  $("curva-zd-faults").replaceChildren();
-  setCurvaZdPhase("counting", "倒计时", "请双手离开面板，保持不动");
+  resetCurvaZdResult();
+  setCurvaZdPhase("counting", "等待空载", "请双手离开面板，保持不动");
   renderCurvaZdCount(3);
   session.timer = setInterval(() => {
     if (curvaZd !== session) return clearInterval(session.timer);
@@ -6259,9 +6550,16 @@ function startCurvaZeroDrift() {
   controls();
 }
 async function runCurvaZeroDrift(session, epoch) {
-  setCurvaZdPhase("sampling", "采样中", "正在确认 16 帧空载…");
+  setCurvaZdPhase("sampling", session.twoStage ? "校准中" : "采样中", "");
+  session.sampleAt = Date.now();
+  renderCurvaZdSampling(session);
+  if (session.twoStage)
+    session.stepTimer = setInterval(() => {
+      if (curvaZd !== session) return clearInterval(session.stepTimer);
+      renderCurvaZdSampling(session);
+    }, 200);
   controls();
-  const { saveRef, rebuild } = session;
+  const { saveRef, rebuild, retry, twoStage } = session;
   let result = null,
     error = null;
   try {
@@ -6276,16 +6574,45 @@ async function runCurvaZeroDrift(session, epoch) {
   // P2-02: per-zone faultCodes (timeout / bad channel / range / drift) and
   // the real fallback (Flash reference vs running baseline vs none) come
   // from the reply; nothing is inferred beyond what the firmware reported.
+  const thresholds = config?.threshold ?? null;
   const { ok, refNotSaved, faults, message } = M.curvaZeroDriftOutcome(result, {
     error,
     errorText: error ? curvaErrorText(error) : undefined,
     saveRef,
     rebuild,
     status: curvaItoStatus,
-    thresholds: config?.threshold ?? null,
+    thresholds,
   });
-  setCurvaZdPhase(ok ? "ok" : "fail", ok ? "完成" : "失败", ok ? "零漂复位完成" : "零漂复位未通过");
-  const canRetry = !rebuild && !$("curva-zd-rebuild-choice").hidden &&
+  // Result step: 通过 / 隔离 / 禁用 (+ 未通过 when the firmware cannot
+  // isolate). A thrown request reports nothing, so no counts then.
+  const counts = !error && result && typeof result === "object"
+    ? M.curvaBootCalCounts(result, thresholds)
+    : null;
+  if (counts) {
+    text("curva-zd-count-pass", String(counts.passed));
+    text("curva-zd-count-isolated", counts.isolated === null ? "—" : String(counts.isolated));
+    text("curva-zd-count-failed", String(counts.failed));
+    text("curva-zd-count-disabled", String(counts.disabled));
+    $("curva-zd-count-isolated-row").hidden = counts.isolated === null;
+    $("curva-zd-count-failed-row").hidden = counts.isolated !== null && counts.failed === 0;
+  }
+  $("curva-zd-counts").hidden = !counts;
+  const isolatedOnly = !ok && !!counts && !counts.paused && counts.isolated > 0 && counts.failed === 0,
+    outcome = ok ? "ok" : isolatedOnly ? "isolated" : "fail",
+    doneText = retry ? "重校通过，已解除隔离" : twoStage ? "两段空载校准全部通过" : "零漂复位完成";
+  setCurvaZdPhase(
+    ok ? "ok" : "fail",
+    ok ? "完成" : isolatedOnly ? "已隔离" : counts?.paused ? "全局暂停" : "失败",
+    ok
+      ? doneText
+      : isolatedOnly
+        ? `${counts.isolated} 区仍未通过，继续隔离，其余区照常可玩`
+        : counts?.paused
+          ? "仍无法确认空载，触摸保持全局暂停；移开双手后可再次重试"
+          : twoStage ? "两段空载校准未通过" : "零漂复位未通过",
+    outcome,
+  );
+  const canRetry = !rebuild && !retry && !$("curva-zd-rebuild-choice").hidden &&
     error && /手台忙碌/.test(curvaErrorText(error));
   text("curva-zd-result-text", canRetry
     ? message + "。若换膜或换主控后空载仍亮，请确认无人触碰，再勾选重建基线。"
@@ -6300,11 +6627,11 @@ async function runCurvaZeroDrift(session, epoch) {
     }),
   );
   $("curva-zd-result").hidden = false;
-  toast(ok && !refNotSaved ? "零漂复位完成" : message, !ok || refNotSaved);
+  toast(ok && !refNotSaved ? doneText : message, !ok || refNotSaved);
   await refreshCurvaIto();
 }
 for (const id of ["curva-zero-drift-btn", "curva-health-zero-drift"])
-  $(id).addEventListener("click", openCurvaZeroDrift);
+  $(id).addEventListener("click", () => openCurvaZeroDrift());
 $("curva-zd-start").addEventListener("click", startCurvaZeroDrift);
 $("curva-zd-cancel").addEventListener("click", () => $("curva-zero-drift-dialog").close());
 $("curva-zero-drift-dialog").addEventListener("cancel", (event) => {
@@ -6312,6 +6639,7 @@ $("curva-zero-drift-dialog").addEventListener("cancel", (event) => {
   if ($("curva-zero-drift-dialog").dataset.phase === "sampling") event.preventDefault();
 });
 $("curva-zero-drift-dialog").addEventListener("close", () => {
+  $("curva-zero-drift-dialog").dataset.retry = "false";
   stopCurvaZeroDrift();
   setCurvaZdPhase("idle", "准备", "请双手离开面板");
   renderCurvaZdCount(3);
@@ -6425,6 +6753,8 @@ function renderCurvaHealth() {
         ]),
   );
   $("curva-health-export").disabled = !card;
+  // Status changed (refresh / reset / mode switch): repaint the four states.
+  renderCurvaZoneStates();
 }
 $("curva-health-refresh").addEventListener("click", refreshCurvaIto);
 $("curva-health-export").addEventListener("click", () => {

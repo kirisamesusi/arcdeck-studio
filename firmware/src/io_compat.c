@@ -10,7 +10,7 @@ void io_input_report(uint8_t out[IO_INPUT_BYTES], uint16_t buttons,
   if (!touch)
     return;
   for (unsigned i = 0; i < 34; i++)
-    if (touch->active[i])
+    if (touch->active[i] && touch_output_allowed(touch, i))
       out[4 + i / 8] |= 1u << (i % 8);
 }
 bool io_command_valid(const uint8_t *p, size_t received, size_t *length) {

@@ -502,9 +502,8 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
 
 Json StudioBackend::curva_touch(std::string_view name, const Json &arg) {
   constexpr uint8_t set_mode = 0x1b, save_ref = 0x1c, start_cal = 0x1d, telemetry = 0x1e;
-  constexpr std::array<uint8_t, 1> calibration_view{1};
-  const bool fault_codes = capabilities_ & curva_extended_telemetry;
-  constexpr std::array<uint8_t, 1> fault_view{2}, confirmed_fault_view{3};
+  const bool boot = capabilities_ & curva_boot_cal;
+  const uint8_t view = boot ? 6 : (capabilities_ & curva_extended_telemetry) ? 2 : 0;
   if (backend_ != "curva") throw std::runtime_error("当前硬件不支持 Curva ITO 稳星");
   const auto optional_flag = [&](std::string_view key) {
     if (arg.null()) return false;
@@ -520,23 +519,25 @@ Json StudioBackend::curva_touch(std::string_view name, const Json &arg) {
   }
   const auto config = decode_config(channel_.request(3));
   const auto &map = config.get("map").array();
-  if (name != "curva-zero-drift")
-    return decode_curva_telemetry(channel_.request(telemetry,
-        fault_codes ? std::span<const uint8_t>(fault_view) : std::span<const uint8_t>{}), map).status;
+  const auto read_status = [&](bool confirmed, DWORD timeout) {
+    const uint8_t flags = view | uint8_t(confirmed);
+    const auto payload = std::span<const uint8_t>(&flags, flags ? 1 : 0);
+    return decode_curva_telemetry(channel_.request(telemetry, payload, timeout), map, capabilities_);
+  };
+  if (name != "curva-zero-drift") return read_status(false, 1000).status;
 
   const bool save = optional_flag("saveRef"), rebuild = optional_flag("rebuild");
   const auto request = curva_calibration_request(capabilities_, rebuild);
   auto old_base = decode_curva_samples(channel_.request(start_cal, request), map);
-  // Firmware allows 200 ms for fast senders or 300 ms for stable slow ITO.
-  const auto deadline = GetTickCount64() + 500;
+  // Allow the full firmware deadline plus one final management round trip.
+  const auto deadline = GetTickCount64() + (boot ? 11000 : 500);
   CurvaTouchTelemetry result;
   for (;;) {
     const auto now = GetTickCount64();
     if (now >= deadline) throw std::runtime_error("Curva 零漂校准应答超时");
-    result = decode_curva_telemetry(
-        channel_.request(telemetry, fault_codes ? confirmed_fault_view : calibration_view, DWORD(deadline - now)), map);
+    result = read_status(true, DWORD(deadline - now));
     if (!result.status.get("calibrating").boolean()) break;
-    Sleep(15);
+    Sleep(boot ? 80 : 15);
   }
   const bool confirmed = curva_calibration_confirmed(result, rebuild);
   bool saved_ref = false;
@@ -551,6 +552,8 @@ Json StudioBackend::curva_touch(std::string_view name, const Json &arg) {
     }
   }
   return Object{{"ok", confirmed}, {"faultZones", result.status.get("faultZones")},
+    {"stage", result.status.get("stage")}, {"isolatedPhysMask", result.status.get("isolatedPhysMask")},
+    {"isolatedZones", result.status.get("isolatedZones")},
     {"faultCodes", result.status.get("faultCodes")},
     {"oldBase", std::move(old_base)}, {"newBase", result.status.get("base")}, {"savedRef", saved_ref}};
 }
@@ -1077,7 +1080,13 @@ Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::f
         !valid_location(board_.location))
       throw UpdateFailure("device-changed", "当前连接的板卡与请求的序列号不符");
     const FirmwareUpdateTarget target{board_, kind(), info_, prime_ ? std::optional(prime_->device()) : std::nullopt};
-    check_firmware_offer(target, offer, online_update_.offers());
+    // Optional third argument is an explicit recovery request, independent of update-check.
+    const bool force_reflash = args.array().size() == 3 && args.at(2).boolean();
+    check_firmware_offer(target, offer, online_update_.offers(), force_reflash);
+    if (force_reflash && !compare_update_versions(offer.release.get("version").string(), info_.get("version").string()) &&
+        !accept(window_, L"即将对 " + board_.serial + L" 重刷相同版本的固件。仅在修复设备时继续。",
+                L"确认救援重刷"))
+      throw UpdateFailure("cancelled", "已取消同版本救援重刷");
     if (game() || (target.touch && prime_game_active(*target.touch)))
       throw UpdateFailure("game-running", "请先退出游戏再更新固件");
     online_reconnect_ = board_;

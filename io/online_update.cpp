@@ -316,7 +316,7 @@ Json read_studio_board_info(Management &channel, const Board &board) {
 }
 
 void check_firmware_offer(const FirmwareUpdateTarget &target, const UpdateOffer &offer,
-                          const std::map<std::string, UpdateOffer> &offers) {
+                          const std::map<std::string, UpdateOffer> &offers, bool force_reflash) {
   if (offer.target != (target.kind == 1 ? "curva-zero" : "prime-keys"))
     throw UpdateFailure("wrong-target", "清单制品与当前 RP2040 板型不符");
   if (compare_update_versions(studio_version, offer.release.get("minStudioVersion").string()) < 0 ||
@@ -324,7 +324,10 @@ void check_firmware_offer(const FirmwareUpdateTarget &target, const UpdateOffer 
     throw UpdateFailure("incompatible", "目标固件要求更新的 Studio 或管理协议");
   const auto &current = target.info.get("version").string();
   const auto &requested = offer.release.get("version").string();
-  if (compare_update_versions(requested, current) >= 0) return;
+  const int order = compare_update_versions(requested, current);
+  if (!order && !force_reflash)
+    throw UpdateFailure("same-version", "已安装相同版本的固件，仅允许明确确认的救援重刷");
+  if (order >= 0) return;
   const Json *running = nullptr, *latest = nullptr;
   for (const auto &[id, candidate] : offers) {
     if (candidate.target != offer.target) continue;

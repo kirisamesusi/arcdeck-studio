@@ -1139,6 +1139,210 @@
     } else message = `设备未确认空载校准成功（未报告具体分区）。${FALLBACK_TEXT[fallback]}`;
     return { ok, refNotSaved, faults, fallback, message };
   }
+  // ---- Curva two-stage boot calibration + physical isolation ----
+  // (docs/MAIN_TEST_MERGE_AND_BOOTCAL_PLAN.md Phase 1 §2–3 / Phase 2 §2)
+  // `curva-ito-status.stage` 0..6; any other value is "未知" and never
+  // counts as ready. `null` = firmware without boot calibration.
+  const CURVA_BOOT_STAGES = Object.freeze([
+    Object.freeze({ stage: 0, key: "idle", label: "空闲" }),
+    Object.freeze({ stage: 1, key: "wait", label: "等待空载" }),
+    Object.freeze({ stage: 2, key: "estimate", label: "前段估基" }),
+    Object.freeze({ stage: 3, key: "verify", label: "后段复验" }),
+    Object.freeze({ stage: 4, key: "pass", label: "全部通过" }),
+    Object.freeze({ stage: 5, key: "isolated", label: "局部隔离" }),
+    Object.freeze({ stage: 6, key: "paused", label: "全局暂停" }),
+  ]);
+  const CURVA_PHYS_CHANNELS = 34,
+    CURVA_PHYS_LIMIT = 1n << BigInt(CURVA_PHYS_CHANNELS);
+  function curvaBootStage(stage) {
+    if (stage === null || stage === undefined)
+      return { stage: null, key: "none", label: "—", supported: false, known: false,
+        ready: false, transient: false, paused: false };
+    const entry = Number.isInteger(stage) ? CURVA_BOOT_STAGES[stage] : undefined;
+    if (!entry)
+      return { stage, key: "unknown", label: "未知", supported: true, known: false,
+        ready: false, transient: false, paused: false };
+    return {
+      stage,
+      key: entry.key,
+      label: entry.label,
+      supported: true,
+      known: true,
+      ready: stage === 4 || stage === 5,
+      transient: stage >= 1 && stage <= 3,
+      paused: stage === 6,
+    };
+  }
+  // 34-bit physical isolation mask. Accepts the host's decimal string, a
+  // BigInt, a safe non-negative integer or { lo, hi } 32-bit halves. All bit
+  // math is BigInt: `1 << ch` wraps at 32 and would alias channels 32/33
+  // onto 0/1. Returns null for an absent mask, or { mask, channels } with
+  // `channels` sorted; a malformed or out-of-range (phys >= 34) mask is
+  // { mask: null, channels: [], invalid: true }.
+  function parseCurvaPhysMask(value) {
+    if (value === null || value === undefined) return null;
+    let mask = null;
+    try {
+      if (typeof value === "bigint") mask = value;
+      else if (typeof value === "string" && /^\d{1,20}$/.test(value.trim())) mask = BigInt(value.trim());
+      else if (typeof value === "number" && Number.isSafeInteger(value)) mask = BigInt(value);
+      else if (value && typeof value === "object" && !Array.isArray(value)) {
+        const { lo, hi } = value;
+        if (Number.isInteger(lo) && lo >= 0 && lo <= 0xffffffff &&
+            Number.isInteger(hi) && hi >= 0 && hi <= 0xffffffff)
+          mask = (BigInt(hi) << 32n) | BigInt(lo);
+      }
+    } catch {
+      mask = null;
+    }
+    if (mask === null || mask < 0n || mask >= CURVA_PHYS_LIMIT)
+      return { mask: null, channels: [], invalid: true };
+    const channels = [];
+    for (let phys = 0; phys < CURVA_PHYS_CHANNELS; phys++)
+      if ((mask >> BigInt(phys)) & 1n) channels.push(phys);
+    return { mask, channels, invalid: false };
+  }
+  const validMap = (map) =>
+    Array.isArray(map) && map.length === CURVA_ZONES &&
+    map.every((p) => Number.isInteger(p) && p >= 0 && p < CURVA_PHYS_CHANNELS) &&
+    new Set(map).size === CURVA_ZONES;
+  // Isolation view of one `curva-ito-status` (or zero-drift reply).
+  // `isolatedZones` (already mapped by the host for the running map) is
+  // authoritative; the BigInt mask is only cross-checked against `map`.
+  // Old firmware (isolatedZones null) → { supported: false }: hide the UI
+  // instead of claiming "0 区隔离".
+  function curvaIsolation(status, map = null) {
+    const raw = status?.isolatedZones;
+    if (!Array.isArray(raw)) return { supported: false, zones: [], channels: [], warning: "" };
+    const zones = [...new Set(raw.filter((z) => Number.isInteger(z) && z >= 0 && z < CURVA_ZONES))]
+      .sort((a, b) => a - b);
+    const parsed = parseCurvaPhysMask(status.isolatedPhysMask);
+    const warnings = [];
+    if (zones.length !== raw.length) warnings.push("隔离分区列表含无效项，已忽略");
+    if (parsed?.invalid) warnings.push("隔离掩码无效（物理通道应为 0～33），以逻辑分区列表为准");
+    let mismatch = false;
+    if (parsed && !parsed.invalid && validMap(map)) {
+      const derived = map.flatMap((phys, zone) => (parsed.channels.includes(phys) ? [zone] : []));
+      mismatch = derived.length !== zones.length || derived.some((z, i) => z !== zones[i]);
+      if (mismatch) warnings.push("隔离掩码与逻辑分区不一致（映射可能刚改动），以固件换算的分区为准，请刷新状态");
+    }
+    return {
+      supported: true,
+      zones,
+      channels: parsed && !parsed.invalid ? parsed.channels : [],
+      mask: parsed && !parsed.invalid ? parsed.mask.toString() : null,
+      mismatch,
+      warning: warnings.join("；"),
+    };
+  }
+  // Whole-stream trust: global pause (stage 6), a frame error or a
+  // management / snapshot timeout makes every zone untrustworthy.
+  function curvaStreamTrust(status, { frameError = false, timeout = false } = {}) {
+    if (status?.stage === 6)
+      return { trusted: false, reason: "paused", text: "开机校准无法确认空载，触摸已全局暂停（10 s 超时或共同干扰）" };
+    if (frameError) return { trusted: false, reason: "frame", text: "触摸数据帧错误，整条流暂不可信" };
+    if (timeout) return { trusted: false, reason: "timeout", text: "触摸数据超时，整条流暂不可信" };
+    return { trusted: true, reason: "", text: "" };
+  }
+  function curvaIsolationReason(status, zone) {
+    const code = curvaFaultCodes(status)?.[zone];
+    return code ? CURVA_ZD_REASONS[code].label : "开机复验未通过";
+  }
+  // Four-state priority for one logical zone:
+  //   untrusted (whole stream) > disabled (65535) > isolated > normal.
+  // ctx = { status, map, thresholds, frameError, timeout, isolation? }.
+  function curvaZoneState(zone, ctx = {}) {
+    if (!Number.isInteger(zone) || zone < 0 || zone >= CURVA_ZONES) return null;
+    const trust = curvaStreamTrust(ctx.status, ctx);
+    if (!trust.trusted)
+      return { state: "untrusted", label: "整条流不可信", hint: trust.text, reason: trust.reason };
+    if (Array.isArray(ctx.thresholds) && curvaZoneDisabled(ctx.thresholds[zone]))
+      return { state: "disabled", label: "已禁用", hint: "已在灵敏度设置中禁用", reason: "" };
+    const iso = ctx.isolation ?? curvaIsolation(ctx.status, ctx.map);
+    if (iso.supported && iso.zones.includes(zone))
+      return {
+        state: "isolated",
+        label: "已隔离",
+        hint: "本区已隔离，其余区照常可玩",
+        reason: curvaIsolationReason(ctx.status, zone),
+      };
+    return { state: "normal", label: "正常", hint: "", reason: "" };
+  }
+  // One-line overview summary (click → 高级设置 · ITO 健康状态).
+  function curvaIsolationSummary(status, ctx = {}) {
+    if (!status || typeof status !== "object") return { visible: false, tone: "none", text: "", zones: [] };
+    const stage = curvaBootStage(status.stage),
+      iso = ctx.isolation ?? curvaIsolation(status, ctx.map),
+      trust = curvaStreamTrust(status, ctx);
+    if (!stage.supported && !iso.supported && trust.trusted)
+      return { visible: false, tone: "none", text: "", zones: [] };
+    const thresholds = Array.isArray(ctx.thresholds) ? ctx.thresholds : null,
+      disabled = thresholds ? thresholds.filter(curvaZoneDisabled).length : 0,
+      zones = iso.supported
+        ? iso.zones.filter((z) => !(thresholds && curvaZoneDisabled(thresholds[z])))
+        : [],
+      tail = disabled ? ` · ${disabled} 区已禁用` : "";
+    let tone, text;
+    if (!trust.trusted) {
+      tone = "alert";
+      text = `触摸整条流不可信 · ${trust.reason === "paused" ? "全局暂停" : trust.reason === "frame" ? "帧错误" : "超时"} · 点此查看`;
+    } else if (stage.supported && !stage.known) {
+      tone = "unknown";
+      text = `开机校准阶段未知（${String(status.stage)}）· 暂不视为就绪`;
+    } else if (stage.transient) {
+      tone = "pending";
+      text = `开机校准中 · ${stage.label}…`;
+    } else if (zones.length) {
+      tone = "warn";
+      text = `⚠ 已隔离 ${zones.length} 区（${zones.map(curvaZoneName).join("、")}）· 其余区照常可玩${tail}`;
+    } else if (stage.stage === 4 || (stage.stage === 5 && iso.supported)) {
+      // Only a settled pass (4) — or 局部隔离 (5) whose isolated zones are
+      // all disabled — is "通过". 0 = 空闲 is never reported as passed.
+      tone = "ok";
+      text = `开机校准通过 · ${CURVA_ZONES - disabled} 区正常${tail}`;
+    } else if (stage.stage === 0) {
+      tone = "idle";
+      text = `开机校准空闲 · 尚未执行，暂不视为通过${tail}`;
+    } else {
+      // Isolation-only firmware without a boot stage: nothing proves a pass.
+      tone = "unknown";
+      text = `开机校准：${stage.supported ? stage.label : "未提供阶段"} · 暂不视为通过${tail}`;
+    }
+    if (iso.warning) text += " · 状态不一致";
+    return { visible: true, tone, text, zones, stage: stage.stage, warning: iso.warning };
+  }
+  // Zero-drift step bar: 0 等待空载 → 1 前段估基 → 2 后段复验 → 3 结果.
+  // The host call blocks for the whole run, so the in-flight step follows
+  // the firmware schedule (front window ~2 s, then the raw re-check).
+  const CURVA_ZD_STEPS = Object.freeze(["等待空载", "前段估基", "后段复验", "结果"]),
+    CURVA_ZD_ESTIMATE_MS = 2000;
+  function curvaZdStep(phase, elapsedMs = 0) {
+    if (phase === "counting") return 0;
+    if (phase === "sampling") return elapsedMs < CURVA_ZD_ESTIMATE_MS ? 1 : 2;
+    if (phase === "ok" || phase === "fail") return 3;
+    return -1;
+  }
+  // Result page counts: 通过 / 隔离 / 禁用 (+ 失败 for old firmware that
+  // cannot isolate). A global pause passes nothing.
+  function curvaBootCalCounts(result, thresholds = null) {
+    const off = (z) => Array.isArray(thresholds) && curvaZoneDisabled(thresholds[z]),
+      disabled = Array.from({ length: CURVA_ZONES }, (_, z) => z).filter(off).length,
+      iso = curvaIsolation(result),
+      isolated = iso.supported ? iso.zones.filter((z) => !off(z)) : null,
+      failing = new Set(isolated ?? []);
+    for (const z of curvaFaultZoneSet(result, thresholds)) failing.add(z);
+    const st = curvaBootStage(result?.stage);
+    const paused = result?.stage === 6;
+    const noPass = paused || (result?.stage !== undefined && result?.stage !== null && !st.passed);
+    return {
+      passed: noPass ? 0 : CURVA_ZONES - disabled - failing.size,
+      isolated: isolated ? isolated.length : null,
+      failed: isolated ? failing.size - isolated.length : failing.size,
+      disabled,
+      paused,
+      stage: st,
+    };
+  }
   // Logical zone label: A1..A8, B1..B8, C1..C2, D1..D8, E1..E8.
   function curvaZoneName(zone) {
     if (!Number.isInteger(zone) || zone < 0 || zone >= CURVA_ZONES) return "?";
@@ -2042,7 +2246,7 @@
   // ---------- Online update (docs/ONLINE_UPDATE_ARCHITECTURE.md §四/§五) ----------
   // Pure helpers shared by renderer.js (badge, banner, firmware page, 60 s
   // local fallback) and the tests. Nothing here talks to the host.
-  const STUDIO_VERSION = "0.1.0-alpha.14",
+  const STUDIO_VERSION = "0.1.0-alpha.15",
     UPDATE_SKELETON_MS = 5000,
     UPDATE_FALLBACK_MS = 60000,
     UPDATE_REFRESH_COOLDOWN_MS = 10000,
@@ -2123,15 +2327,43 @@
       minDowngradeVersion: parseVersion(r.minDowngradeVersion)
         ? cleanVersion(r.minDowngradeVersion)
         : null,
+      // 发布异常 flag from an earlier sortReleases pass (normalizeUpdateCheck
+      // → firmwareView sorts twice): never dropped by re-normalising.
+      conflict: r.conflict === true,
     };
   }
-  // Valid, de-duplicated releases, newest first.
+  const SHA256_RE = /^[0-9a-f]{64}$/i;
+  const sha256Of = (v) => (typeof v === "string" && SHA256_RE.test(v.trim()) ? v.trim().toLowerCase() : null);
+  const RELEASE_SAME_TEXT = "已是该版本，已跳过",
+    RELEASE_CONFLICT_TEXT = "发布异常：同一版本号对应不同的 SHA-256，已禁止刷写";
+  // Same-version guard: SemVer precedence (so -test.10 > -test.9) plus the
+  // SHA-256 when both sides carry one. Equal version + equal (or unknown)
+  // hash → "same" (skip); equal version + different hash → "conflict" (a
+  // release was overwritten under an old number: never flash it).
+  function releaseIdentity(candidate, installed) {
+    const cmp = compareVersions(candidate?.version, installed?.version);
+    if (cmp === null) return { state: "unknown", cmp, reason: "无法识别版本号" };
+    if (cmp > 0) return { state: "newer", cmp, reason: "" };
+    if (cmp < 0) return { state: "older", cmp, reason: "" };
+    const a = sha256Of(candidate?.sha256),
+      b = sha256Of(installed?.sha256);
+    if (a && b && a !== b) return { state: "conflict", cmp, reason: RELEASE_CONFLICT_TEXT };
+    return { state: "same", cmp, reason: RELEASE_SAME_TEXT };
+  }
+  // Valid, de-duplicated releases, newest first. A version listed twice
+  // with different SHA-256 values is kept once and flagged `conflict`. The
+  // flag is sticky: an input entry already flagged (a list that went
+  // through sortReleases before) keeps it, and any duplicate carrying the
+  // flag taints the kept entry, so re-sorting is idempotent.
   function sortReleases(list) {
-    const seen = new Set();
-    return (Array.isArray(list) ? list : [])
-      .map(normalizeRelease)
-      .filter((r) => r && !seen.has(r.version) && seen.add(r.version))
-      .sort((a, b) => compareVersions(b.version, a.version));
+    const byVersion = new Map();
+    for (const r of (Array.isArray(list) ? list : []).map(normalizeRelease)) {
+      if (!r) continue;
+      const seen = byVersion.get(r.version);
+      if (!seen) byVersion.set(r.version, { ...r });
+      else if (r.conflict || releaseIdentity(r, seen).state === "conflict") seen.conflict = true;
+    }
+    return [...byVersion.values()].sort((a, b) => compareVersions(b.version, a.version));
   }
   // `update-check` reply → { status, checkedAt, drill, studio, firmware }.
   // Accepts `studioOffer` (architecture §四.2) or `studio.offer`, and
@@ -2142,7 +2374,8 @@
     const s = result.studio && typeof result.studio === "object" ? result.studio : {};
     const current = parseVersion(s.current) ? cleanVersion(s.current) : studioVersion;
     const offer = normalizeRelease(result.studioOffer ?? s.offer ?? null);
-    const newer = !!offer && compareVersions(offer.version, current) === 1;
+    const identity = offer ? releaseIdentity(offer, { version: current, sha256: s.sha256 }) : null;
+    const newer = identity?.state === "newer";
     const hasUpdate = newer && s.hasUpdate !== false;
     const firmware = {};
     const offers = result.firmwareOffers ?? result.firmware;
@@ -2158,6 +2391,14 @@
         latest: hasUpdate ? offer.version : current,
         hasUpdate,
         offer: hasUpdate ? offer : null,
+        // Same version offered again: "same" (nothing to do) or "conflict"
+        // (发布异常 — same number, different hash).
+        identity: identity && (identity.state === "same" || identity.state === "conflict")
+          ? identity.state
+          : null,
+        notice: identity && (identity.state === "same" || identity.state === "conflict")
+          ? identity.reason
+          : "",
       },
       firmware,
     };
@@ -2170,31 +2411,44 @@
   }
   // Firmware page model for one device: latest (⭐ recommended or newest),
   // update state and the history list with current / downgrade / blocked.
-  function firmwareView(releases, currentVersion) {
-    const list = sortReleases(releases);
+  // `currentSha256` (optional) is the installed image hash when the host
+  // knows it; an equal version with a different hash is 发布异常.
+  function firmwareView(releases, currentVersion, currentSha256 = null) {
+    const installed = { version: currentVersion, sha256: currentSha256 };
+    // sortReleases keeps a manifest-level conflict; an installed-hash
+    // mismatch on the same version is added here. Both block flashing.
+    const list = sortReleases(releases).map((r) =>
+      r.conflict || releaseIdentity(r, installed).state === "conflict"
+        ? { ...r, conflict: true }
+        : r,
+    );
     const latest = list.find((r) => r.recommended) || list[0] || null;
     const cmp = latest ? compareVersions(latest.version, currentVersion) : null;
     const state = !latest
       ? "none"
-      : cmp === null
-        ? "unknown"
-        : cmp > 0
-          ? "update"
-          : cmp === 0
-            ? "latest"
-            : "newer";
+      : latest.conflict
+        ? "conflict"
+        : cmp === null
+          ? "unknown"
+          : cmp > 0
+            ? "update"
+            : cmp === 0
+              ? "latest"
+              : "newer";
     const running = list.find((r) => compareVersions(r.version, currentVersion) === 0);
     // minDowngradeVersion of the running build wins; else the recommended's.
     const floor = running?.minDowngradeVersion ?? latest?.minDowngradeVersion ?? null;
     const history = list.map((r) => {
       const c = compareVersions(r.version, currentVersion);
       const tags = [];
+      if (r.conflict) tags.push("conflict");
       if (r === latest) tags.push("recommended");
       if (c === 0) tags.push("current");
       if (!tags.length) tags.push("history");
       const downgrade = c === -1;
-      const blocked =
-        downgrade && floor && compareVersions(r.version, floor) === -1
+      const blocked = r.conflict
+        ? RELEASE_CONFLICT_TEXT
+        : downgrade && floor && compareVersions(r.version, floor) === -1
           ? `低于最低可降级版本 v${floor}，与当前硬件修订不兼容`
           : "";
       return { ...r, tags, current: c === 0, downgrade, blocked };
@@ -2202,10 +2456,14 @@
     return { latest, state, history, floor };
   }
   // Gate before `firmware-online-flash`: only signed entries of the current
-  // manifest, never below the downgrade floor, and only after the checkbox.
+  // manifest, never 发布异常 (same version, different SHA-256), never the
+  // version already installed (已是该版本 → skip), never below the
+  // downgrade floor, and only after the checkbox.
   function firmwareFlashCheck(view, offerId, { acknowledged = false } = {}) {
     const entry = view?.history?.find((r) => r.offerId === offerId);
     if (!entry) return { ok: false, downgrade: false, reason: "所选版本不在最新已签名清单中，请重新检查更新" };
+    if (entry.conflict) return { ok: false, downgrade: false, conflict: true, reason: RELEASE_CONFLICT_TEXT };
+    if (entry.current) return { ok: false, downgrade: false, same: true, reason: RELEASE_SAME_TEXT };
     if (entry.blocked) return { ok: false, downgrade: true, reason: entry.blocked };
     if (!acknowledged)
       return {
@@ -2799,6 +3057,7 @@
     firmwareTarget,
     normalizeRelease,
     sortReleases,
+    releaseIdentity,
     normalizeUpdateCheck,
     studioNotice,
     firmwareView,
@@ -2821,6 +3080,18 @@
     curvaFaultCodes,
     curvaFaultZoneSet,
     curvaZeroDriftOutcome,
+    CURVA_BOOT_STAGES,
+    CURVA_PHYS_CHANNELS,
+    CURVA_ZD_STEPS,
+    CURVA_ZD_ESTIMATE_MS,
+    curvaBootStage,
+    parseCurvaPhysMask,
+    curvaIsolation,
+    curvaStreamTrust,
+    curvaZoneState,
+    curvaIsolationSummary,
+    curvaZdStep,
+    curvaBootCalCounts,
     curvaStreamIngest,
     curvaStreamPeak,
     curvaStreamRange16,

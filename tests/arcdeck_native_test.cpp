@@ -27,6 +27,32 @@ void write_le(Bytes &bytes, size_t offset, uint32_t value, size_t width) {
   for (size_t i = 0; i < width; ++i) bytes.at(offset + i) = uint8_t(value >> (8 * i));
 }
 
+void test_firmware_offer() {
+  assert(compare_update_versions("0.2.2-test.10", "0.2.2-test.9") > 0);
+  assert(compare_update_versions("0.2.2", "0.2.2-test.10") > 0);
+  FirmwareUpdateTarget target{};
+  target.kind = 1;
+  target.info = Object{{"protocol", 1}, {"version", "0.2.2-test.9"}};
+  UpdateOffer offer{};
+  offer.target = "curva-zero";
+  offer.release = Object{{"minStudioVersion", "0.1.0-alpha.15"}, {"minProtocol", 1},
+                         {"minDowngradeVersion", "0.2.1"}, {"version", "0.2.2-test.9"}};
+  for (const auto *version : {"0.2.2-test.9", "0.2.2-test.9+other"}) {
+    offer.release["version"] = version;
+    try {
+      check_firmware_offer(target, offer, {});
+      assert(false);
+    } catch (const UpdateFailure &e) {
+      assert(std::string_view(e.code) == "same-version");
+    }
+    check_firmware_offer(target, offer, {}, true);
+  }
+  offer.release["version"] = "0.2.2-test.10";
+  check_firmware_offer(target, offer, {});
+  offer.release["version"] = "0.2.0";
+  assert(rejected([&] { check_firmware_offer(target, offer, {}, true); }));
+}
+
 void test_update_manifest() {
   // Signed with scripts/sign-release.mjs and the pinned primary-2026 key.
   // The hashes describe a one-byte fixture and the version is reserved for this test.
@@ -191,7 +217,7 @@ void test_curva_telemetry() {
   const auto map = curva_reverse_endpoints();
   const auto decoded = decode_curva_telemetry(std::span(reply->payload).subspan(1), map);
   const auto &status = decoded.status;
-  assert(decoded.confirmed && status.object().size() == 10 && status.get("faultCodes").null());
+  assert(decoded.confirmed && status.object().size() == 13 && status.get("faultCodes").null());
   assert(status.get("mode").integer() == 2 && status.get("haveBase").boolean() &&
          !status.get("calibrating").boolean());
   assert(status.get("faultZones").dump() == "[2,31,32,33]");
@@ -220,6 +246,28 @@ void test_curva_telemetry() {
   codes[33] = 4;
   expected["faultCodes"] = codes;
   assert(decoded_ext.confirmed && decoded_ext.status.dump() == expected.dump());
+
+  assert(status.get("stage").null() && status.get("isolatedPhysMask").null() &&
+         status.get("isolatedZones").null());
+  auto boot = extended;
+  boot.insert(boot.end(), {5, 1, 0, 0, 0, 3}); // CH0, CH32, CH33
+  constexpr auto caps = curva_boot_cal | curva_extended_telemetry;
+  assert(boot.size() == 493);
+  const auto isolated = decode_curva_telemetry(boot, map, caps).status;
+  assert(isolated.get("stage").integer() == 5 && isolated.get("isolatedPhysMask").string() == "12884901889");
+  assert(isolated.get("isolatedZones").dump() == "[0,32,33]");
+  boot.back() = 2;
+  assert(decode_curva_telemetry(boot, map, caps).status.get("isolatedZones").dump() == "[0,33]");
+  boot[488] = 0;
+  assert(decode_curva_telemetry(boot, map, caps).status.get("isolatedZones").dump() == "[0]");
+  assert(rejected([&] { decode_curva_telemetry(boot, map, 7); }));
+  assert(rejected([&] { decode_curva_telemetry(extended, map, caps); }));
+  assert(rejected([&] { decode_curva_telemetry(std::span(boot).first(492), map, caps); }));
+  boot[487] = 7;
+  assert(rejected([&] { decode_curva_telemetry(boot, map, caps); }));
+  boot[487] = 6;
+  boot.back() = 4;
+  assert(rejected([&] { decode_curva_telemetry(boot, map, caps); }));
 
   // No legacy/reduced-capability command probes and no fallback to an
   // ordinary zero drift (which would mis-handle a latched touch).
@@ -733,6 +781,7 @@ void test_prime_controls() {
 
 int main() {
   test_update_manifest();
+  test_firmware_offer();
   test_update_zip_paths();
   test_curva_telemetry();
   test_curva_stream();

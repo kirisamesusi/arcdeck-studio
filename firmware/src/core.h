@@ -10,7 +10,8 @@
 #define TOUCH_TELEMETRY_SIZE (20 + 13 * CHANNELS + 8)
 #define TOUCH_FAULT_SIZE ((CHANNELS + 1) / 2)
 #define TOUCH_TELEMETRY_EXT_SIZE (TOUCH_TELEMETRY_SIZE + TOUCH_FAULT_SIZE)
-#define MGMT_REPLY_MAX (1 + TOUCH_TELEMETRY_EXT_SIZE)
+#define TOUCH_TELEMETRY_BOOT_SIZE (TOUCH_TELEMETRY_EXT_SIZE + 6)
+#define MGMT_REPLY_MAX MGMT_ENCODE_MAX
 #define TOUCH_SNAPSHOT_SIZE 164
 #define TOUCH_WINDOW_SIZE (7 + 4 * CHANNELS)
 #define TOUCH_SNAPSHOT_EXT_SIZE (TOUCH_SNAPSHOT_SIZE + TOUCH_WINDOW_SIZE)
@@ -28,11 +29,13 @@ enum {
   MGMT_CAP_TOUCH_DISABLE = 1u << 1,
   MGMT_CAP_TOUCH_REBUILD = 1u << 2,
   MGMT_CAP_OPTICAL_LAB = 1u << 3,
+  MGMT_CAP_BOOT_CAL = 1u << 4,
   MGMT_CAL_REBUILD = 1,
   MGMT_CAL_WAS_REBUILD = 1u << 4,
   MGMT_CAL_INTERRUPTED = 1u << 5,
   MGMT_TOUCH_VIEW_CONFIRMED = 1u << 0,
   MGMT_TOUCH_VIEW_FAULTS = 1u << 1,
+  MGMT_TOUCH_VIEW_BOOT = 1u << 2,
 };
 enum {
   MGMT_TOUCH_MODE_READ = 26,
@@ -70,6 +73,26 @@ typedef struct {
   uint16_t pos;
 } TouchDelay;
 typedef struct {
+  uint16_t lo[CHANNELS], hi[CHANNELS];
+  uint32_t first[CHANNELS], last[CHANNELS];
+  uint16_t tail[TOUCH_CAL_FRAMES][CHANNELS];
+} CalWindow;
+enum {
+  CAL_IDLE, CAL_WARMUP, CAL_ESTIMATE, CAL_VERIFY, CAL_PASS, CAL_PARTIAL, CAL_FAILED
+};
+enum { BOOT_CAL_CAPACITY = 640 };
+// One sensor stream per board. Only the scratch space is shared between phases.
+typedef struct {
+  union {
+    uint16_t raw[CHANNELS][BOOT_CAL_CAPACITY];
+    CalWindow verify;
+  };
+  uint16_t candidate[CHANNELS], mad[CHANNELS];
+  uint8_t fault[CHANNELS];
+  uint8_t next_zone;
+  bool estimating;
+} BootCal;
+typedef struct {
   uint16_t raw[34], baseline[34], original[34];
   uint16_t held_frames[16], peak[16], dynamic_threshold[16];
   uint8_t state[16], cooldown[16], release_count[16], recovery[16];
@@ -79,7 +102,12 @@ typedef struct {
   uint16_t valley[16];
   int32_t base_q8[CHANNELS], confirmed_base[CHANNELS];
   uint8_t below[CHANNELS]; // Logical zone order.
-  uint8_t mode, cal_n;
+  uint8_t mode, stage;
+  uint16_t cal_n;
+  bool cal_idle_lights, cal_lights_ready;
+  uint64_t isolated_phys_mask, ref_deviation_mask;
+  uint8_t isolated_fault[CHANNELS];
+  const Config *config;
   bool have_base, calibrating, cal_retry, cal_succeeded, have_confirmed;
   bool cal_blocked, cal_rebuild, cal_interrupted;
   bool stream_seen, stream_lost, gap_8ms_seen, gap_100ms_seen, gap_broken;
@@ -90,11 +118,16 @@ typedef struct {
   uint64_t pending_sources;
   uint32_t gap_8ms_count, gap_100ms_count, stream_ms, stream_frames;
   uint32_t cal_start_ms, cal_boot_ms, cal_success_ms;
-  uint32_t cal_sum[CHANNELS];
-  uint16_t cal_lo[CHANNELS], cal_hi[CHANNELS];
+  uint32_t cal_window_ms;
   TouchHistory recovery_history;
   const TouchSettings *settings;
 } Touch;
+static inline bool touch_output_allowed(const Touch *t, unsigned i) {
+  unsigned p = t->config ? t->config->map[i] : i;
+  return !t->calibrating && !t->cal_blocked && !t->stream_lost &&
+         !(t->disabled_mask & (UINT64_C(1) << i)) &&
+         p < CHANNELS && !(t->isolated_phys_mask & (UINT64_C(1) << p));
+}
 typedef struct {
   uint8_t data[70];
   uint16_t used;
@@ -128,6 +161,7 @@ void touch_apply_config(Touch *t, const Config *c, uint32_t now_ms);
 bool touch_reference_for_save(const Touch *t, const Config *c,
                               TouchSettings *next);
 void touch_start_calibration(Touch *t, uint32_t now_ms);
+void touch_idle_lights_started(Touch *t, uint32_t now_ms);
 bool touch_idle(const Touch *t);
 uint8_t touch_calibration_request(Touch *t, uint32_t now_ms, bool busy,
                                   const uint8_t *request, size_t len, uint8_t *out);

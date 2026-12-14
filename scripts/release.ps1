@@ -14,6 +14,16 @@
      → （可选 -Deploy）直传更新服务器 → 校验 https://update.baka.moe/manifest.json 已上线。
   任意一步失败立即中止并给出中文提示。
 
+  防呆：正式发布在签名前会自动对比线上清单，同版本号但 SHA-256 不同（上位机安装包或
+  固件 UF2）直接中止，需先递增版本号；sign-release.mjs 对本地更新仓库也有同样的硬拒绝。
+
+  -TestChannel：测试发布。产物写入独立目录（默认 release\update-test，可用 -TestOut 指定），
+  以 --allow-prerelease 签名（允许 0.2.2-test.1 之类的测试固件 UF2），不克隆/不读写/不推送
+  正式 arcdeck-update 仓库，不对比线上清单，不允许 -Deploy。-TestOut 目录名必须含独立的
+  test 单词（如 update-test）。-FirmwareVersion 在测试通道可用 x.y.z-test.N（不要求大于当前
+  正式版本），UF2 写入独立的 release\firmware-test\（不污染 release\firmware\），构建后会还原
+  firmware\CMakeLists.txt 的 FW_VERSION。
+
   -Deploy 直传：每次（含同步中断后的同版重跑）都完整上传 studio/ 与 firmware/
   （rsync --ignore-times，无 rsync 时 scp -r 全量），再原子替换 index.html、
   chmod -R a+rX（Nginx www-data 可读），最后原子替换 manifest.json；
@@ -53,7 +63,11 @@ param(
     [string] $DeployTarget = 'ubuntu@129.203.186.63',
     [string] $DeployDir = '/var/www/arcdeck-update',
     # 直传用 SSH 私钥（省略则用 ssh 默认配置 / ~/.ssh/config）
-    [string] $DeployKey
+    [string] $DeployKey,
+    # 测试通道：产物写入独立目录（-TestOut），以 --allow-prerelease 签名，
+    # 绝不触碰正式 arcdeck-update 仓库 / manifest.json；隐含 -SkipPush，禁止 -Deploy
+    [switch] $TestChannel,
+    [string] $TestOut
 )
 
 Set-StrictMode -Version 2.0
@@ -65,6 +79,13 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 
 $root = Split-Path -Parent $PSScriptRoot
 if (!$UpdateRepo) { $UpdateRepo = Join-Path (Split-Path -Parent $root) 'arcdeck-update' }
+$formalRepo = $UpdateRepo
+if ($TestChannel) {
+    if (!$TestOut) { $TestOut = Join-Path $root 'release\update-test' }
+    $TestOut = [IO.Path]::GetFullPath($TestOut)
+    $UpdateRepo = $TestOut
+    $SkipPush = $true
+}
 $psExe = (Get-Process -Id $PID).Path
 $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 $script:touched = New-Object System.Collections.Generic.List[string]
@@ -137,6 +158,10 @@ function Confirm-Yes([string] $prompt, [bool] $defaultYes = $true) {
 # 版本号工具（SemVer 2.0 优先级，与 desktop/src/ui-model.js compareVersions 一致）
 $semverRe = '^(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$'
 $fwRe = '^\d{1,9}\.\d{1,9}\.\d{1,9}$'
+# -TestChannel 固件：x.y.z 或 x.y.z-test.N（须 ≤15 字符以放入 ArcDeckFwMeta，见 release-firmware.py）
+$fwTestRe = '^\d{1,9}\.\d{1,9}\.\d{1,9}(?:-test\.\d{1,5})?$'
+# 测试输出目录名必须含独立的 test 单词（与 sign-release.mjs 的 isTestDir 一致）
+$testDirRe = '(^|[-_.])test([-_.]|$)'
 
 function ConvertTo-SemVer([string] $v) {
     $m = [regex]::Match("$v", $semverRe)
@@ -255,6 +280,58 @@ function Test-GitClean([string] $dir) {
     return [string]::IsNullOrWhiteSpace(($s | Out-String))
 }
 
+# StrictMode 下安全读取可能不存在的属性
+function Get-Prop($obj, [string] $name) {
+    if ($null -eq $obj) { return $null }
+    $p = $obj.PSObject.Properties[$name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
+
+# release/firmware 中某 target 版本最高的 UF2（含 -test 等预发布）；没有则返回 $null
+function Get-HighestFirmware([string] $target) {
+    $dir = Join-Path $root 'release\firmware'
+    if (!(Test-Path -LiteralPath $dir -PathType Container)) { return $null }
+    $re = '^arcdeck-' + [regex]::Escape($target) + '-v1-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.uf2$'
+    $best = $null
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.uf2' -File)) {
+        $m = [regex]::Match($f.Name, $re)
+        if (!$m.Success) { continue }
+        $ver = $m.Groups[1].Value
+        if (!(ConvertTo-SemVer $ver)) { continue }
+        if ($null -eq $best -or (Compare-SemVer $ver $best.version) -gt 0) {
+            $best = @{ version = $ver; file = $f.FullName; name = $f.Name }
+        }
+    }
+    return $best
+}
+
+# 线上清单里同版本号但 SHA-256 不同的条目；返回描述字符串数组（空数组 = 无冲突）
+# $items: @{ kind = 'studio'|'firmware'; target; version; sha256 }
+function Find-RemoteConflicts([string] $manifestFile, $items) {
+    $m = (Read-Text $manifestFile) | ConvertFrom-Json
+    $payload = Get-Prop $m 'payload'
+    $conflicts = New-Object System.Collections.Generic.List[string]
+    foreach ($it in $items) {
+        if ($it.kind -eq 'studio') {
+            $list = @(Get-Prop (Get-Prop $payload 'studio') 'releases')
+        } else {
+            $list = @(Get-Prop (Get-Prop $payload 'firmware') $it.target)
+        }
+        foreach ($r in $list) {
+            if ($null -eq $r) { continue }
+            $v = Get-Prop $r 'version'
+            $s = Get-Prop $r 'sha256'
+            if ($null -eq $v -or $null -eq $s) { continue }
+            if (("$v" -ceq $it.version) -and ("$s" -ine $it.sha256)) {
+                $label = if ($it.kind -eq 'studio') { 'studio' } else { $it.target }
+                $conflicts.Add("${label}@$($it.version)：线上 ${s}，本地 $($it.sha256)")
+            }
+        }
+    }
+    return $conflicts.ToArray()
+}
+
 # ===========================================================================
 Write-Host ''
 Write-Host '================  ArcDeck 一键发版  ================' -ForegroundColor Cyan
@@ -264,6 +341,13 @@ foreach ($tool in 'node', 'git') {
     if (!(Get-Command $tool -ErrorAction SilentlyContinue)) { Stop-Release "未找到 $tool，请先安装并加入 PATH" }
 }
 if (!(Test-Path -LiteralPath $SigningKey -PathType Leaf)) { Stop-Release "未找到签名私钥 $SigningKey（可用 -SigningKey 指定）" }
+if ($TestChannel) {
+    if ($Deploy) { Stop-Release '-TestChannel 不允许与 -Deploy 同时使用（测试产物绝不上线）' }
+    $fullFormal = [IO.Path]::GetFullPath($formalRepo).TrimEnd('\')
+    if ($TestOut.TrimEnd('\') -ieq $fullFormal) { Stop-Release "-TestOut 不能指向正式更新仓库 $formalRepo" }
+    if (Test-Path -LiteralPath (Join-Path $TestOut '.git')) { Stop-Release "-TestOut 不能是 git 仓库（$TestOut）" }
+    if ((Split-Path -Leaf $TestOut) -notmatch $testDirRe) { Stop-Release "-TestOut 目录名必须含独立的 test 单词（如 update-test），避免与正式目录混淆：$TestOut" }
+}
 if ($Deploy -and !$SkipPush) {
     foreach ($tool in 'ssh', 'scp') {
         if (!(Get-Command $tool -ErrorAction SilentlyContinue)) { Stop-Release "-Deploy 需要 $tool（Windows 可启用 OpenSSH 客户端）" }
@@ -283,17 +367,21 @@ $curFw = $fwMatch.Groups[1].Value
 # 线上 seq
 $remoteSeq = $null
 $tmpManifest = Join-Path ([IO.Path]::GetTempPath()) ("arcdeck-manifest-{0}.json" -f [Guid]::NewGuid().ToString('N'))
-try {
-    Get-RemoteManifestFile $tmpManifest
-    $remoteSeq = Get-ManifestSeq $tmpManifest
-} catch {
-    Write-Warn2 "拉取线上 manifest 失败：$($_.Exception.Message)"
-} finally {
-    Remove-Item -LiteralPath $tmpManifest -Force -ErrorAction SilentlyContinue
+if (!$TestChannel) {
+    try {
+        Get-RemoteManifestFile $tmpManifest
+        $remoteSeq = Get-ManifestSeq $tmpManifest
+    } catch {
+        Write-Warn2 "拉取线上 manifest 失败：$($_.Exception.Message)"
+    } finally {
+        Remove-Item -LiteralPath $tmpManifest -Force -ErrorAction SilentlyContinue
+    }
 }
 
-# 本地 arcdeck-update 克隆
-if (!(Test-Path -LiteralPath (Join-Path $UpdateRepo '.git'))) {
+# 本地 arcdeck-update 克隆（测试通道使用独立目录，不克隆）
+if ($TestChannel) {
+    Write-Warn2 "测试通道：产物写入 $TestOut，不触碰正式 manifest.json / arcdeck-update"
+} elseif (!(Test-Path -LiteralPath (Join-Path $UpdateRepo '.git'))) {
     Write-Warn2 "未找到更新仓库 $UpdateRepo"
     if (!(Confirm-Yes "从 $UpdateRepoUrl 克隆到该目录？")) { Stop-Release '缺少 arcdeck-update 仓库（可用 -UpdateRepo 指定路径）' }
     & git clone $UpdateRepoUrl $UpdateRepo
@@ -304,7 +392,9 @@ $localManifest = Join-Path $UpdateRepo 'manifest.json'
 if (Test-Path -LiteralPath $localManifest) {
     try { $localSeq = Get-ManifestSeq $localManifest } catch { Write-Warn2 "本地更新仓库 manifest.json 无法解析：$($_.Exception.Message)" }
 }
-if ($null -eq $remoteSeq -and $null -eq $localSeq) {
+if ($TestChannel -and $null -eq $localSeq) {
+    $newSeq = [int64]1
+} elseif ($null -eq $remoteSeq -and $null -eq $localSeq) {
     if ($Yes) { Stop-Release '无法确定当前 seq（线上与本地 manifest 均不可用）' }
     $ans = Read-Host '无法获取当前 seq，请手动输入本次发布使用的 seq（直接回车中止）'
     if ($ans -notmatch '^\s*\d+\s*$') { Stop-Release '未提供 seq' }
@@ -335,7 +425,7 @@ $StudioVersion = $StudioVersion.Trim() -replace '^v', ''
 if (!(ConvertTo-SemVer $StudioVersion)) { Stop-Release "上位机版本号格式无效：$StudioVersion（示例 0.1.0-alpha.15）" }
 $cmpStudio = Compare-SemVer $StudioVersion $curStudio
 if ($cmpStudio -lt 0) { Stop-Release "新上位机版本 $StudioVersion 低于当前 $curStudio" }
-if ($cmpStudio -eq 0) { Write-Warn2 "上位机版本保持 $curStudio 不变（同版本号的安装包会被覆盖重新签名）" }
+if ($cmpStudio -eq 0) { Write-Warn2 "上位机版本保持 $curStudio 不变（若线上已发布该版本且安装包哈希不同，签名前会被拦截，需递增版本号）" }
 
 $buildFw = $false
 $newFw = $curFw
@@ -351,9 +441,16 @@ if ($FirmwareVersion) {
     }
 }
 if ($buildFw) {
-    if ($newFw -notmatch $fwRe) { Stop-Release "固件版本号必须是 x.y.z：$newFw" }
-    if ((Compare-SemVer $newFw $curFw) -le 0) { Stop-Release "新固件版本 $newFw 必须大于当前 $curFw" }
+    if ($TestChannel) {
+        # 测试通道：允许 x.y.z-test.N，产物进独立目录，故不要求大于当前正式版本
+        if ($newFw -notmatch $fwTestRe) { Stop-Release "测试固件版本号必须是 x.y.z 或 x.y.z-test.N：$newFw" }
+    } else {
+        if ($newFw -notmatch $fwRe) { Stop-Release "固件版本号必须是 x.y.z：$newFw（-test.N 仅限 -TestChannel）" }
+        if ((Compare-SemVer $newFw $curFw) -le 0) { Stop-Release "新固件版本 $newFw 必须大于当前 $curFw" }
+    }
 }
+# 固件 UF2 目录：测试通道重编的固件写入独立的 release\firmware-test，绝不污染正式 release\firmware
+$fwOutDir = if ($TestChannel -and $buildFw) { Join-Path $root 'release\firmware-test' } else { Join-Path $root 'release\firmware' }
 
 if (!$Changelog) {
     Write-Host '本次更新日志（每行一条，空行结束）：'
@@ -411,6 +508,7 @@ Write-Info "seq：   $newSeq"
 Write-Info "日志：  $($changelogItems -join ' / ')"
 if ($fwChangelogArg) { Write-Info "固件日志：$($fwChangelogArg -replace ';', ' / ')" }
 Write-Info "更新仓库：$UpdateRepo"
+if ($TestChannel) { Write-Info "通道：  测试（输出 $TestOut，固件目录 $fwOutDir，--allow-prerelease）" }
 Write-Info ("推送：  {0}" -f $(if ($SkipPush) { '跳过（-SkipPush）' } else { 'arcdeck-studio + arcdeck-update，并校验线上' }))
 if ($Deploy -and !$SkipPush) { Write-Info "直传：  ${DeployTarget}:$DeployDir（完整同步 + chmod -R a+rX）" }
 if (!$SkipPush -and !(Test-GitClean $root)) {
@@ -478,10 +576,20 @@ Invoke-Step '同步版本号' {
 if ($buildFw) {
     Invoke-Step "编译固件 UF2 $newFw（curva-zero + prime-keys）" {
         $fwScript = Join-Path $PSScriptRoot 'build-firmware.ps1'
-        Invoke-PsScript '编译 Curva Zero 固件' $fwScript ($fwArgs + @('-Variant', 'curva'))
-        Invoke-PsScript '编译 Prime Keys 固件' $fwScript ($fwArgs + @('-Variant', 'prime-keys'))
+        $fwArgs += @('-ReleaseDir', $fwOutDir)
+        try {
+            Invoke-PsScript '编译 Curva Zero 固件' $fwScript ($fwArgs + @('-Variant', 'curva'))
+            Invoke-PsScript '编译 Prime Keys 固件' $fwScript ($fwArgs + @('-Variant', 'prime-keys'))
+        } finally {
+            # 测试固件版本（x.y.z-test.N）只用于本次构建，还原 CMakeLists.txt 以免污染正式版本号
+            if ($TestChannel) {
+                Update-File 'firmware\CMakeLists.txt' {
+                    param($t) Set-Literal $t "set(FW_VERSION `"$newFw`")" "set(FW_VERSION `"$curFw`")" 'firmware/CMakeLists.txt'
+                }
+            }
+        }
         foreach ($t in 'curva-zero', 'prime-keys') {
-            $uf2 = Join-Path $root "release\firmware\arcdeck-$t-v1-$newFw.uf2"
+            $uf2 = Join-Path $fwOutDir "arcdeck-$t-v1-$newFw.uf2"
             if (!(Test-Path -LiteralPath $uf2)) { throw "未生成 $uf2" }
             Write-Info "已生成 $uf2"
         }
@@ -513,6 +621,43 @@ Invoke-Step '生成安装包 build-installer.ps1' {
 }
 
 # ---- 5. 签名 ---------------------------------------------------------------------
+if (!$TestChannel) {
+    Invoke-Step '对比线上清单（拦截同版本异哈希）' {
+        $exe = Join-Path $root "release\ArcDeckStudio-Setup-$StudioVersion.exe"
+        $items = @(@{ kind = 'studio'; target = ''; version = $StudioVersion; sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash })
+        foreach ($t in 'curva-zero', 'prime-keys') {
+            $fw = Get-HighestFirmware $t
+            if ($null -ne $fw) {
+                $items += @{ kind = 'firmware'; target = $t; version = $fw.version; sha256 = (Get-FileHash -LiteralPath $fw.file -Algorithm SHA256).Hash }
+            }
+        }
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) ("arcdeck-manifest-{0}.json" -f [Guid]::NewGuid().ToString('N'))
+        $fetched = $false
+        try {
+            try {
+                Get-RemoteManifestFile $tmp
+                $fetched = $true
+            } catch {
+                Write-Warn2 "拉取线上 manifest 失败：$($_.Exception.Message)"
+            }
+            if (!$fetched) {
+                if ($SkipPush) { Write-Warn2 '无法对比线上清单（-SkipPush，仅本地产物），继续'; return }
+                if ($Yes) { throw '无法获取线上 manifest，不能确认没有同版本异哈希（-Yes 模式下中止）' }
+                if (!(Confirm-Yes '无法对比线上清单，仍要继续发布？' $false)) { throw '已取消：未能对比线上清单' }
+                return
+            }
+            $conflicts = @(Find-RemoteConflicts $tmp $items)
+            if ($conflicts.Count) {
+                foreach ($c in $conflicts) { Write-Host "  [冲突] $c" -ForegroundColor Red }
+                throw '线上已发布的同版本号构建与本地 SHA-256 不一致，禁止覆写；请递增上位机/固件版本号后重新构建（测试构建请用 -TestChannel）'
+            }
+            Write-Info "与线上清单无同版本异哈希冲突（已检查 $($items.Count) 项）"
+        } finally {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 Invoke-Step "签名 manifest（seq=$newSeq）" {
     if (!$SkipPush) {
         Invoke-Native '更新仓库 git pull' 'git' @('-C', $UpdateRepo, 'pull', '--ff-only') $null
@@ -526,6 +671,7 @@ Invoke-Step "签名 manifest（seq=$newSeq）" {
         '--key', $SigningKey, '--changelog', $changelogArg,
         '--studio-installer', (Join-Path $root "release\ArcDeckStudio-Setup-$StudioVersion.exe"))
     if ($fwChangelogArg) { $argv += @('--fw-changelog', $fwChangelogArg) }
+    if ($TestChannel) { $argv += @('--allow-prerelease', '--fw-dir', $fwOutDir) }
     Invoke-Native 'sign-release.mjs' 'node' $argv $root
     $signedSeq = Get-ManifestSeq $localManifest
     if ($signedSeq -ne $newSeq) { throw "签名后 manifest seq=$signedSeq，期望 $newSeq" }
@@ -534,8 +680,13 @@ Invoke-Step "签名 manifest（seq=$newSeq）" {
 
 if ($SkipPush) {
     Write-Host ''
-    Write-Host "[完成] 本地发版产物已就绪（-SkipPush，未提交/推送）：Studio $StudioVersion / FW $newFw / seq $newSeq" -ForegroundColor Green
-    Write-Info "更新仓库目录：$UpdateRepo"
+    if ($TestChannel) {
+        Write-Host "[完成] 测试通道产物已就绪（未碰正式 manifest.json，未推送）：Studio $StudioVersion / FW $newFw / seq $newSeq" -ForegroundColor Green
+        Write-Info "测试输出目录：$TestOut"
+    } else {
+        Write-Host "[完成] 本地发版产物已就绪（-SkipPush，未提交/推送）：Studio $StudioVersion / FW $newFw / seq $newSeq" -ForegroundColor Green
+        Write-Info "更新仓库目录：$UpdateRepo"
+    }
     exit 0
 }
 

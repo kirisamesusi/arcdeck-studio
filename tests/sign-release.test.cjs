@@ -2,7 +2,7 @@
 // Release signing: canonical JSON + Ed25519 manifest sign/verify round trip.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -127,4 +127,213 @@ test("signer publishes the selected Studio EXE or ZIP with signed hashes", async
       assert.equal(release.md5, crypto.createHash("md5").update(content).digest("hex"));
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Hard gates: same-version/different-hash rejection and -test channel isolation.
+const PINNED_HEX = "3b4c0797cb914632c59a9a153dc9f06e41bf3eeee9ac7f639db59e0021776260";
+
+// Builds a throw-away repo layout around a copy of the signer that trusts a test key.
+function makeGateFixture(t, { fwVersion = "0.2.0" } = {}) {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "arcdeck-sign-gate-"));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const version = "0.1.0-alpha.14";
+  const signer = path.join(fixture, "scripts", "sign-release.mjs");
+  const keyFile = path.join(fixture, "signing-key.pem");
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  for (const dir of ["scripts", "desktop", "release/firmware"]) fs.mkdirSync(path.join(fixture, dir), { recursive: true });
+  const pubHex = publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("hex");
+  const src = fs.readFileSync(path.join(__dirname, "..", "scripts", "sign-release.mjs"), "utf8");
+  fs.writeFileSync(signer, src.replace(PINNED_HEX, pubHex));
+  fs.writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }));
+  fs.writeFileSync(path.join(fixture, "desktop", "package.json"), JSON.stringify({ version }));
+  const installer = path.join(fixture, "release", `ArcDeckStudio-Setup-${version}.exe`);
+  const fwFile = (target) => path.join(fixture, "release", "firmware", `arcdeck-${target}-v1-${fwVersion}.uf2`);
+  const setStudio = (text) => fs.writeFileSync(installer, text);
+  const setFirmware = (text) => {
+    for (const target of ["curva-zero", "prime-keys"]) fs.writeFileSync(fwFile(target), `${text}:${target}`);
+  };
+  setStudio("MZ studio build A");
+  setFirmware("fw build A");
+  const run = (out, seq, ...extra) =>
+    spawnSync(process.execPath, [signer, "--out", out, "--seq", String(seq), "--key", keyFile, ...extra], {
+      cwd: fixture,
+      encoding: "utf8",
+    });
+  return { fixture, version, fwVersion, publicKey, setStudio, setFirmware, run };
+}
+const sha = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+const snapshot = (dir) => {
+  const files = {};
+  (function walk(d) {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else files[path.relative(dir, p)] = sha(fs.readFileSync(p));
+    }
+  })(dir);
+  return files;
+};
+
+test("same version with a different SHA-256 is hard-rejected and leaves the published tree untouched", async (t) => {
+  const g = makeGateFixture(t);
+  const out = path.join(g.fixture, "out");
+  const first = g.run(out, 1);
+  assert.equal(first.status, 0, first.stderr);
+  const before = snapshot(out);
+
+  // firmware rebuilt under the same version number
+  g.setFirmware("fw build B");
+  const fw = g.run(out, 2);
+  assert.notEqual(fw.status, 0);
+  assert.match(fw.stderr, /different SHA-256/);
+  assert.match(fw.stderr, /curva-zero@0\.2\.0/);
+  assert.deepEqual(snapshot(out), before);
+
+  // Studio installer rebuilt under the same version (firmware restored to build A)
+  g.setFirmware("fw build A");
+  g.setStudio("MZ studio build B");
+  const studio = g.run(out, 2);
+  assert.notEqual(studio.status, 0);
+  assert.match(studio.stderr, /different SHA-256/);
+  assert.match(studio.stderr, new RegExp(`studio@${g.version.replace(/\./g, "\\.")}`));
+  assert.deepEqual(snapshot(out), before);
+});
+
+test("same version with the same SHA-256 is an idempotent re-publish", async (t) => {
+  const { verifyManifest } = await load();
+  const g = makeGateFixture(t);
+  const out = path.join(g.fixture, "out");
+  assert.equal(g.run(out, 1).status, 0);
+  const again = g.run(out, 2);
+  assert.equal(again.status, 0, again.stderr);
+  const manifest = JSON.parse(fs.readFileSync(path.join(out, "manifest.json"), "utf8"));
+  assert.ok(verifyManifest(manifest, g.publicKey));
+  assert.equal(manifest.payload.seq, 2);
+  assert.equal(manifest.payload.studio.releases.length, 1);
+  assert.equal(manifest.payload.firmware["curva-zero"][0].version, g.fwVersion);
+});
+
+test("-test firmware is rejected by the formal manifest unless --allow-prerelease is given", async (t) => {
+  const { verifyManifest } = await load();
+  const g = makeGateFixture(t, { fwVersion: "0.2.2-test.1" });
+  const out = path.join(g.fixture, "out");
+
+  const denied = g.run(out, 1);
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /prerelease|test/i);
+  assert.match(denied.stderr, /--allow-prerelease/);
+  assert.equal(fs.existsSync(path.join(out, "manifest.json")), false);
+  assert.equal(fs.existsSync(path.join(out, "firmware")), false);
+
+  const testOut = path.join(g.fixture, "out-test");
+  const allowed = g.run(testOut, 1, "--allow-prerelease");
+  assert.equal(allowed.status, 0, allowed.stderr);
+  const manifest = JSON.parse(fs.readFileSync(path.join(testOut, "manifest.json"), "utf8"));
+  assert.ok(verifyManifest(manifest, g.publicKey));
+  assert.equal(manifest.payload.firmware["curva-zero"][0].version, "0.2.2-test.1");
+  assert.equal(manifest.payload.firmware["prime-keys"][0].version, "0.2.2-test.1");
+});
+
+test("--allow-prerelease must not write the formal root manifest.json", async (t) => {
+  const { verifyManifest } = await load();
+  const g = makeGateFixture(t, { fwVersion: "0.2.2-test.1" });
+
+  // non-test --out + default manifest name -> refused, nothing written
+  const formal = path.join(g.fixture, "update-repo");
+  const denied = g.run(formal, 1, "--allow-prerelease");
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /--allow-prerelease must not write the formal manifest\.json/);
+  assert.equal(fs.existsSync(formal), false);
+
+  // an explicit test manifest name is fine, and the root manifest.json stays absent
+  const named = g.run(formal, 1, "--allow-prerelease", "--manifest-name", "manifest-test.json");
+  assert.equal(named.status, 0, named.stderr);
+  assert.equal(fs.existsSync(path.join(formal, "manifest.json")), false);
+  const manifest = JSON.parse(fs.readFileSync(path.join(formal, "manifest-test.json"), "utf8"));
+  assert.ok(verifyManifest(manifest, g.publicKey));
+  assert.equal(manifest.payload.firmware["curva-zero"][0].version, "0.2.2-test.1");
+
+  // a dedicated test sub-directory may use the default name
+  const testDir = path.join(g.fixture, "release", "update-test");
+  const sub = g.run(testDir, 1, "--allow-prerelease");
+  assert.equal(sub.status, 0, sub.stderr);
+  assert.ok(fs.existsSync(path.join(testDir, "manifest.json")));
+
+  // "contest"/"latest" style names are not test directories
+  const fake = g.run(path.join(g.fixture, "latest"), 1, "--allow-prerelease");
+  assert.notEqual(fake.status, 0);
+
+  // manifest names must be plain file names
+  for (const bad of ["../manifest-test.json", "sub/manifest-test.json", "manifest-test.txt"]) {
+    const r = g.run(formal, 2, "--allow-prerelease", "--manifest-name", bad);
+    assert.notEqual(r.status, 0, bad);
+    assert.match(r.stderr, /--manifest-name/);
+  }
+});
+
+test("--fw-dir selects a separate firmware directory (release/firmware-test)", async (t) => {
+  const { verifyManifest } = await load();
+  const g = makeGateFixture(t); // release/firmware holds formal 0.2.0 UF2s
+  const testFw = path.join(g.fixture, "release", "firmware-test");
+  fs.mkdirSync(testFw, { recursive: true });
+  for (const target of ["curva-zero", "prime-keys"])
+    fs.writeFileSync(path.join(testFw, `arcdeck-${target}-v1-0.2.3-test.2.uf2`), `t:${target}`);
+
+  const out = path.join(g.fixture, "update-test");
+  const ok = g.run(out, 1, "--allow-prerelease", "--fw-dir", testFw);
+  assert.equal(ok.status, 0, ok.stderr);
+  const manifest = JSON.parse(fs.readFileSync(path.join(out, "manifest.json"), "utf8"));
+  assert.ok(verifyManifest(manifest, g.publicKey));
+  assert.equal(manifest.payload.firmware["curva-zero"][0].version, "0.2.3-test.2");
+  assert.equal(manifest.payload.firmware["prime-keys"][0].version, "0.2.3-test.2");
+
+  const missing = g.run(path.join(g.fixture, "o2-test"), 1, "--allow-prerelease", "--fw-dir", path.join(g.fixture, "nope"));
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /firmware directory not found/);
+});
+
+test("an existing manifest that is corrupt or fails verification aborts instead of skipping the hash gate", async (t) => {
+  const g = makeGateFixture(t);
+  const out = path.join(g.fixture, "out");
+  assert.equal(g.run(out, 1).status, 0);
+  const file = path.join(out, "manifest.json");
+  const good = fs.readFileSync(file, "utf8");
+
+  // firmware rebuilt under the same version: must stay blocked even when the old manifest is broken
+  g.setFirmware("fw build B");
+  const cases = {
+    unparsable: "{ not json",
+    "bad signature": JSON.stringify({ ...JSON.parse(good), sig: Buffer.alloc(64).toString("base64") }),
+    "tampered payload": JSON.stringify({ ...JSON.parse(good), payload: { ...JSON.parse(good).payload, seq: 99 } }),
+    "wrong keyId": JSON.stringify({ ...JSON.parse(good), keyId: "other" }),
+    "not an object": "null",
+  };
+  for (const [name, text] of Object.entries(cases)) {
+    fs.writeFileSync(file, text);
+    const before = snapshot(out);
+    const r = g.run(out, 2);
+    assert.notEqual(r.status, 0, name);
+    assert.match(r.stderr, /hash gate cannot be skipped/, name);
+    assert.deepEqual(snapshot(out), before, name);
+  }
+
+  // a valid old manifest + same-version/different-hash is still the regular hash error
+  fs.writeFileSync(file, good);
+  const r = g.run(out, 2);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /different SHA-256/);
+});
+
+test("a -test publish next to the formal manifest.json is still hash-gated against it", async (t) => {
+  const g = makeGateFixture(t);
+  const out = path.join(g.fixture, "out");
+  assert.equal(g.run(out, 1).status, 0);
+
+  // same Studio version, different installer bytes, written under a test manifest name
+  g.setStudio("MZ studio build B");
+  const r = g.run(out, 2, "--allow-prerelease", "--manifest-name", "manifest-test.json");
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /different SHA-256/);
+  assert.equal(fs.existsSync(path.join(out, "manifest-test.json")), false);
 });
