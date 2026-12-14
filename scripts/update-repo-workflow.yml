@@ -58,7 +58,7 @@ jobs:
       - name: Check manifest is present
         run: test -s manifest.json
 
-      - name: 1/2 Sync payload (studio/ + firmware/, without manifest.json)
+      - name: 1/2 Sync payload (studio/ + firmware/ + index.html, without manifest.json)
         run: |
           set -euo pipefail
           # manifest.json lives in the repo root, so syncing only these two
@@ -68,6 +68,22 @@ jobs:
             studio/ "arcdeck-update:${DEPLOY_DIR}/studio/"
           rsync -rlptz --human-readable --exclude 'manifest.json' \
             firmware/ "arcdeck-update:${DEPLOY_DIR}/firmware/"
+          # Download landing page (https://update.baka.moe/). It only reads
+          # ./manifest.json at runtime, so publishing it before the manifest is
+          # safe. Nginx must list it first: `index index.html manifest.json;`.
+          if [ -f index.html ]; then
+            scp index.html "arcdeck-update:${DEPLOY_DIR}/.index.html.tmp"
+            ssh arcdeck-update "chmod 644 '${DEPLOY_DIR}/.index.html.tmp' && mv -f '${DEPLOY_DIR}/.index.html.tmp' '${DEPLOY_DIR}/index.html'"
+          else
+            echo "::warning::index.html not found in repo root; landing page not updated"
+          fi
+          # Nginx runs as www-data: everything synced must be world-readable
+          # (dirs traversable) or it answers 403.
+          perms="'${DEPLOY_DIR}/studio' '${DEPLOY_DIR}/firmware'"
+          if ssh arcdeck-update "test -e '${DEPLOY_DIR}/index.html'"; then
+            perms="${perms} '${DEPLOY_DIR}/index.html'"
+          fi
+          ssh arcdeck-update "chmod -R a+rX ${perms}"
 
       - name: 2/2 Publish manifest.json atomically
         run: |
@@ -81,3 +97,13 @@ jobs:
           set -euo pipefail
           curl -fsS https://update.baka.moe/manifest.json | head -c 200
           echo
+          code="$(curl -sS -o /tmp/portal.html -w '%{http_code}' https://update.baka.moe/)" || code="curl-failed"
+          if [ "$code" != "200" ]; then
+            echo "::error::https://update.baka.moe/ returned HTTP ${code} (expected 200; check file permissions and Nginx 'index index.html manifest.json;')"
+            exit 1
+          fi
+          if ! grep -q 'ArcDeck Studio' /tmp/portal.html; then
+            echo "::error::https://update.baka.moe/ returned 200 but is not the ArcDeck Studio landing page"
+            exit 1
+          fi
+          echo "landing page OK (HTTP 200, contains 'ArcDeck Studio')"

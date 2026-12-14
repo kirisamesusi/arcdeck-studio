@@ -94,7 +94,9 @@ test("signer publishes the selected Studio EXE or ZIP with signed hashes", async
   for (const dir of ["scripts", "desktop", "release/firmware"]) {
     fs.mkdirSync(path.join(fixture, dir), { recursive: true });
   }
-  fs.copyFileSync(path.join(__dirname, "..", "scripts", "sign-release.mjs"), signer);
+  const testPubHex = publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("hex");
+  const signerSrc = fs.readFileSync(path.join(__dirname, "..", "scripts", "sign-release.mjs"), "utf8");
+  fs.writeFileSync(signer, signerSrc.replace("3b4c0797cb914632c59a9a153dc9f06e41bf3eeee9ac7f639db59e0021776260", testPubHex));
   fs.writeFileSync(pathToKey, privateKey.export({ type: "pkcs8", format: "pem" }));
   fs.writeFileSync(path.join(fixture, "desktop", "package.json"), JSON.stringify({ version }));
   fs.writeFileSync(path.join(fixture, "release", installerName), defaultInstaller);

@@ -2187,7 +2187,472 @@
     if (bytes < 1024 * 1024) return Math.max(1, Math.round(bytes / 1024)) + " KB";
     return (bytes / 1024 / 1024).toFixed(1) + " MB";
   }
+
+  // ---------- 舞萌实战体检 (field check): slide trails + ms waterfall ----------
+  // Channels 0..33 = touch zones (A1..E8), 34..41 = main keys 1..8. Pure
+  // state machine fed with sampled frames; timestamps are caller ms (e.g.
+  // performance.now()). State is mutated in place for the 60 fps renderer.
+  const FIELD_CHECK_TOUCH = 34,
+    FIELD_CHECK_KEYS = 8,
+    FIELD_CHECK_CHANNELS = FIELD_CHECK_TOUCH + FIELD_CHECK_KEYS,
+    FIELD_CHECK_WINDOW_MS = 3000,
+    FIELD_CHECK_TRAIL_MS = 1500,
+    // Shorter closed presses count as glitches (疑似鬼触 / 抖动), not as the
+    // shortest valid trigger.
+    FIELD_CHECK_GHOST_MS = 20,
+    // A key press and the A zone beside it (key i ↔ A(i+1)) pair up when
+    // their rising edges are at most this far apart.
+    FIELD_CHECK_SYNC_WINDOW_MS = 150,
+    // Consecutive touch rises closer than this are drawn as one slide.
+    FIELD_CHECK_LINK_MS = 160,
+    FIELD_CHECK_SYNC_KEEP = 64;
+  function fieldCheckCreate() {
+    return {
+      touch: new Array(FIELD_CHECK_TOUCH).fill(false),
+      keys: 0,
+      open: new Array(FIELD_CHECK_CHANNELS).fill(null),
+      releasedAt: new Array(FIELD_CHECK_TOUCH).fill(null),
+      events: [],
+      rises: [],
+      trail: [],
+      syncSamples: [],
+      minTouchMs: null,
+      minKeyMs: null,
+      ghostCount: 0,
+      peakConcurrent: 0,
+      touches: 0,
+      keyPresses: 0,
+      // Touch and keys keep separate clocks (combo boards feed them from two
+      // streams): a stalled touch stream released at its last-seen time must
+      // not be pushed later by key frames that kept arriving.
+      lastT: null,
+      lastTouchT: null,
+      lastKeyT: null,
+    };
+  }
+  function fieldCheckChannelName(ch, names) {
+    if (ch >= FIELD_CHECK_TOUCH) return "键" + (ch - FIELD_CHECK_TOUCH + 1);
+    return names?.[ch] ?? curvaZoneName(ch);
+  }
+  function fieldCheckPair(state, rise) {
+    const touch = rise.ch < FIELD_CHECK_TOUCH,
+      idx = touch ? rise.ch : rise.ch - FIELD_CHECK_TOUCH;
+    if (idx >= FIELD_CHECK_KEYS) return;
+    const partner = touch ? FIELD_CHECK_TOUCH + idx : idx;
+    for (let k = state.rises.length - 1; k >= 0; k--) {
+      const r = state.rises[k];
+      if (rise.t - r.t > FIELD_CHECK_SYNC_WINDOW_MS) break;
+      if (r.ch !== partner || r.paired) continue;
+      r.paired = rise.paired = true;
+      const keyT = touch ? r.t : rise.t,
+        touchT = touch ? rise.t : r.t;
+      state.syncSamples.push(keyT - touchT);
+      if (state.syncSamples.length > FIELD_CHECK_SYNC_KEEP) state.syncSamples.shift();
+      return;
+    }
+  }
+  function fieldCheckEdge(state, ch, down, t) {
+    const touch = ch < FIELD_CHECK_TOUCH;
+    if (down) {
+      if (state.open[ch] !== null) return;
+      state.open[ch] = t;
+      const rise = { ch, t, paired: false };
+      fieldCheckPair(state, rise);
+      state.rises.push(rise);
+      if (touch) {
+        state.touches++;
+        state.trail.push({ zone: ch, t });
+      } else state.keyPresses++;
+      return;
+    }
+    const start = state.open[ch];
+    if (start === null) return;
+    state.open[ch] = null;
+    const dur = t - start;
+    state.events.push({ ch, start, end: t });
+    if (touch) state.releasedAt[ch] = t;
+    if (dur < FIELD_CHECK_GHOST_MS) state.ghostCount++;
+    else if (touch) state.minTouchMs = Math.min(state.minTouchMs ?? dur, dur);
+    else state.minKeyMs = Math.min(state.minKeyMs ?? dur, dur);
+  }
+  function fieldCheckPrune(state, t) {
+    const from = t - FIELD_CHECK_WINDOW_MS;
+    let n = 0;
+    while (n < state.events.length && state.events[n].end < from) n++;
+    if (n) state.events.splice(0, n);
+    n = 0;
+    while (n < state.rises.length && state.rises[n].t < from) n++;
+    if (n) state.rises.splice(0, n);
+    n = 0;
+    while (n < state.trail.length && state.trail[n].t < t - FIELD_CHECK_TRAIL_MS) n++;
+    if (n) state.trail.splice(0, n);
+  }
+  // frame = { touch?: 34 truthy flags, keys?: 8-bit mask }; a missing part
+  // keeps its previous level (PRIME combo: touch and keys arrive separately).
+  // Each part is only clamped against its own previous time (P2: a touch
+  // stall released at `touchAt` stays there even after newer key frames).
+  function fieldCheckIngest(state, frame, t) {
+    if (!Number.isFinite(t)) return state;
+    const touch = frame?.touch,
+      hasTouch = !!touch && typeof touch.length === "number",
+      hasKeys = Number.isInteger(frame?.keys);
+    if (!hasTouch && !hasKeys) return state;
+    const clampTo = (prev) => (prev !== null && prev !== undefined && t < prev ? prev : t);
+    if (hasTouch) {
+      const tt = clampTo(state.lastTouchT);
+      state.lastTouchT = tt;
+      for (let i = 0; i < FIELD_CHECK_TOUCH; i++) {
+        const v = !!touch[i];
+        if (v !== state.touch[i]) {
+          state.touch[i] = v;
+          fieldCheckEdge(state, i, v, tt);
+        }
+      }
+    }
+    if (hasKeys) {
+      const tk = clampTo(state.lastKeyT);
+      state.lastKeyT = tk;
+      const keys = frame.keys & 0xff;
+      for (let k = 0; k < FIELD_CHECK_KEYS; k++) {
+        const v = !!(keys & (1 << k));
+        if (v !== !!(state.keys & (1 << k))) fieldCheckEdge(state, FIELD_CHECK_TOUCH + k, v, tk);
+      }
+      state.keys = keys;
+    }
+    state.lastT = Math.max(state.lastTouchT ?? -Infinity, state.lastKeyT ?? -Infinity);
+    const concurrent = state.touch.reduce((n, v) => n + (v ? 1 : 0), 0);
+    if (concurrent > state.peakConcurrent) state.peakConcurrent = concurrent;
+    fieldCheckPrune(state, state.lastT);
+    return state;
+  }
+  // ---- 300 Hz stream → field-check touch (P1) ----
+  // A 20~30 ms tap can fall entirely between two ~65 ms snapshots, so on
+  // Curva the firmware 20 ms windows (snapshot.curvaStream.frames[], seq-
+  // deduped by curvaStreamIngest) feed the field check too. Per zone, with
+  // the device's raw trigger threshold T (config.threshold; 65535 = off):
+  //   • a window with peak >= T raises the zone, but only once armed by an
+  //     earlier window below T/2 — a hold the firmware itself suppresses can
+  //     never flicker on and off;
+  //   • a zone the stream raised falls at the first window below T/2 (under
+  //     every firmware release threshold);
+  //   • a zone the snapshot holds stays the snapshot's (the stream never
+  //     releases it), so held presses behave exactly as before.
+  // Window k of an n-frame batch received at `endT` starts at
+  // endT - (n - k) * 20 ms; durations are therefore 20 ms-granular.
+  const FIELD_CHECK_STREAM_WINDOW_MS = 20;
+  function fieldCheckStreamCreate() {
+    return {
+      armed: new Array(FIELD_CHECK_TOUCH).fill(false),
+      owned: new Array(FIELD_CHECK_TOUCH).fill(0),
+    };
+  }
+  function fieldCheckStreamThreshold(thresholds, z) {
+    const T = thresholds?.[z];
+    return Number.isInteger(T) && T > 0 && T < 65535 ? T : null;
+  }
+  // Returns [{ t, touch }] (only windows that change the level) to ingest
+  // before the snapshot frame; `level` = the field check's current touch[].
+  function fieldCheckStreamFrames(
+    st,
+    level,
+    frames,
+    thresholds,
+    endT,
+    windowMs = FIELD_CHECK_STREAM_WINDOW_MS,
+  ) {
+    const out = [];
+    if (
+      !st ||
+      !Array.isArray(frames) ||
+      !Array.isArray(thresholds) ||
+      thresholds.length !== FIELD_CHECK_TOUCH ||
+      !Number.isFinite(endT)
+    )
+      return out;
+    let cur = Array.from({ length: FIELD_CHECK_TOUCH }, (_, i) => !!level?.[i]);
+    const n = frames.length;
+    frames.forEach((f, k) => {
+      // Unknown frames were lost: nothing may rise until a quiet window.
+      if (f?.gapBefore) st.armed.fill(false);
+      if (!f?.valid || !Array.isArray(f.peak)) return;
+      const next = [...cur];
+      let changed = false;
+      for (let z = 0; z < FIELD_CHECK_TOUCH; z++) {
+        const T = fieldCheckStreamThreshold(thresholds, z),
+          p = f.peak[z];
+        if (T === null || !Number.isFinite(p)) {
+          st.armed[z] = false;
+          continue;
+        }
+        if (p * 2 < T) {
+          st.armed[z] = true;
+          if (st.owned[z]) {
+            st.owned[z] = 0;
+            if (next[z]) {
+              next[z] = false;
+              changed = true;
+            }
+          }
+        } else if (p >= T) {
+          if (st.armed[z] && !next[z]) {
+            next[z] = true;
+            st.owned[z] = 1;
+            changed = true;
+          }
+          st.armed[z] = false;
+        }
+      }
+      if (changed) out.push({ t: endT - (n - k) * windowMs, touch: next });
+      cur = next;
+    });
+    return out;
+  }
+  // Touch level for the snapshot frame itself: snapshot active[] OR a zone
+  // the stream raised. A zone the snapshot confirms becomes the snapshot's;
+  // one still unconfirmed a full snapshot later is dropped (the firmware never
+  // registered it), so a stream-raised zone can never stick.
+  function fieldCheckStreamMerge(st, active) {
+    const touch = Array.from({ length: FIELD_CHECK_TOUCH }, (_, i) => !!active?.[i]);
+    if (!st) return touch;
+    for (let z = 0; z < FIELD_CHECK_TOUCH; z++) {
+      if (!st.owned[z]) continue;
+      if (touch[z] || st.owned[z] >= 2) st.owned[z] = 0;
+      else {
+        st.owned[z]++;
+        touch[z] = true;
+      }
+    }
+    return touch;
+  }
+  function fieldCheckStats(state) {
+    const s = [...state.syncSamples].sort((a, b) => a - b);
+    const syncMs = s.length
+      ? Math.round(
+          s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2,
+        )
+      : null;
+    const round = (v) => (v === null ? null : Math.round(v));
+    return {
+      minTouchMs: round(state.minTouchMs),
+      minKeyMs: round(state.minKeyMs),
+      syncMs,
+      syncPairs: s.length,
+      peakConcurrent: state.peakConcurrent,
+      concurrent: state.touch.reduce((n, v) => n + (v ? 1 : 0), 0),
+      ghostCount: state.ghostCount,
+      touches: state.touches,
+      keyPresses: state.keyPresses,
+    };
+  }
+  function fieldCheckSyncText(syncMs) {
+    if (syncMs === null || !Number.isFinite(syncMs)) return "—";
+    if (Math.abs(syncMs) <= 2) return "≈ 同步";
+    return syncMs > 0 ? `按键晚 ${syncMs} ms` : `按键早 ${-syncMs} ms`;
+  }
+  // Waterfall bars inside the last `windowMs`: ages are ms before `now`
+  // (0 = right edge). Open presses run to the right edge (`live`).
+  function fieldCheckBars(state, now, windowMs = FIELD_CHECK_WINDOW_MS) {
+    const bars = [];
+    const push = (ch, start, end, live) => {
+      const endAge = Math.max(0, now - end);
+      if (endAge > windowMs) return;
+      bars.push({
+        ch,
+        startAge: Math.min(windowMs, Math.max(0, now - start)),
+        endAge,
+        durationMs: Math.round(end - start),
+        live,
+        ghost: !live && end - start < FIELD_CHECK_GHOST_MS,
+      });
+    };
+    for (const e of state.events) push(e.ch, e.start, e.end, false);
+    state.open.forEach((start, ch) => {
+      if (start !== null) push(ch, start, Math.max(start, now), true);
+    });
+    return bars;
+  }
+  function fieldCheckFade(ageMs, lifeMs = FIELD_CHECK_TRAIL_MS) {
+    if (!(ageMs > 0)) return 1;
+    if (ageMs >= lifeMs) return 0;
+    return 1 - ageMs / lifeMs;
+  }
+  // Per-zone heat (1 while held, fading for `lifeMs` after release) and the
+  // slide trail: touch rises of consecutive frames within FIELD_CHECK_LINK_MS
+  // link up. Rises sharing one frame (a chord / 多押) are never linked to each
+  // other (P2); each links from the previous frame's rises — except frame to
+  // frame where both are chords, which is ambiguous and stays unlinked.
+  function fieldCheckTrail(state, now, lifeMs = FIELD_CHECK_TRAIL_MS) {
+    const heat = state.touch.map((on, i) =>
+      on ? 1 : state.releasedAt[i] === null ? 0 : fieldCheckFade(now - state.releasedAt[i], lifeMs),
+    );
+    const groups = [];
+    for (const p of state.trail) {
+      const g = groups[groups.length - 1];
+      if (g && g.t === p.t) g.zones.push(p.zone);
+      else groups.push({ t: p.t, zones: [p.zone] });
+    }
+    const points = [],
+      links = [];
+    groups.forEach((g, k) => {
+      const alpha = fieldCheckFade(now - g.t, lifeMs);
+      if (alpha <= 0) return;
+      for (const zone of g.zones) points.push({ zone, alpha });
+      const prev = groups[k - 1];
+      if (
+        !prev ||
+        g.t - prev.t > FIELD_CHECK_LINK_MS ||
+        (prev.zones.length > 1 && g.zones.length > 1)
+      )
+        return;
+      for (const from of prev.zones)
+        for (const to of g.zones) if (from !== to) links.push({ from, to, alpha });
+    });
+    return { heat, points, links };
+  }
+  // Built-in drill (模拟预览 only): segments { ch, start, end } in ms. One
+  // loop shows an outer-ring star slide, key ↔ A-zone sync taps, a slide
+  // through the centre, a 4-zone chord and a deliberate 10 ms ghost blip.
+  const FIELD_CHECK_DRILL_MS = 3400;
+  function fieldCheckDrillScript() {
+    const seg = [];
+    const add = (ch, start, len) => seg.push({ ch, start, end: start + len });
+    // ① A1 → A8 clockwise star slide, 60 ms steps with 30 ms overlap.
+    for (let i = 0; i < 8; i++) add(i, 100 + i * 60, 90);
+    // ② Sync taps: key 1 lands 12 ms after A1, key 3 8 ms before A3, key 5
+    // 6 ms after A5 (median of +12 / -8 / +6 = +6 → "按键晚 6 ms").
+    add(0, 900, 70);
+    add(FIELD_CHECK_TOUCH + 0, 912, 60);
+    add(FIELD_CHECK_TOUCH + 2, 1100, 60);
+    add(2, 1108, 70);
+    add(4, 1300, 70);
+    add(FIELD_CHECK_TOUCH + 4, 1306, 60);
+    // ③ Through-centre slide A1 → B1 → C1 → B5 → A5.
+    [0, 8, 16, 12, 4].forEach((z, k) => add(z, 1600 + k * 70, 100));
+    // ④ Chord: A2 + A6 + E3 + D4 held together.
+    for (const z of [1, 5, 28, 21]) add(z, 2200, 260);
+    // ⑤ Ghost blip on E5 (10 ms, below FIELD_CHECK_GHOST_MS).
+    add(30, 2800, 10);
+    return seg;
+  }
+  function fieldCheckDrillFrame(script, t) {
+    const touch = new Array(FIELD_CHECK_TOUCH).fill(false);
+    let keys = 0;
+    for (const s of script)
+      if (t >= s.start && t < s.end) {
+        if (s.ch < FIELD_CHECK_TOUCH) touch[s.ch] = true;
+        else keys |= 1 << (s.ch - FIELD_CHECK_TOUCH);
+      }
+    return { touch, keys };
+  }
+  // Every segment boundary in (from, to], ascending, so playback can ingest
+  // exactly at each edge instead of at the coarser animation-frame times.
+  function fieldCheckDrillEdges(script, from, to) {
+    const edges = new Set();
+    for (const s of script)
+      for (const e of [s.start, s.end]) if (e > from && e <= to) edges.add(e);
+    return [...edges].sort((a, b) => a - b);
+  }
+
+  // ---------- 帮助手册 + 开发预览条 ----------
+  const HELP_GUIDE_TABS = Object.freeze([
+    Object.freeze({ id: "quick", label: "① 快速上手" }),
+    Object.freeze({ id: "ito", label: "② ITO 稳星与三模式" }),
+    Object.freeze({ id: "calibrate", label: "③ 一键校准与零漂复位" }),
+    Object.freeze({ id: "led", label: "④ LED 呼吸灯与故障色指南" }),
+    Object.freeze({ id: "float", label: "⑤ 浮地 50Hz 与常见故障自查" }),
+    Object.freeze({ id: "reader", label: "⑥ 读卡器与 1P/2P 绑定" }),
+  ]);
+  // Roving tablist focus: ArrowLeft/Right wrap, Home/End jump; other keys
+  // return the current index unchanged.
+  function helpGuideTabStep(index, key, count = HELP_GUIDE_TABS.length) {
+    if (key === "ArrowRight" || key === "ArrowDown") return (index + 1) % count;
+    if (key === "ArrowLeft" || key === "ArrowUp") return (index - 1 + count) % count;
+    if (key === "Home") return 0;
+    if (key === "End") return count - 1;
+    return index;
+  }
+  const DEV_PREVIEW_KEY = "arcdeck-dev-preview",
+    DEV_PREVIEW_TAPS = 5,
+    DEV_PREVIEW_TAP_GAP_MS = 700;
+  // The dev preview bar (and the update drill) stay hidden for players unless
+  // `?dev=1`, `?transport=mock` or localStorage["arcdeck-dev-preview"] = "1".
+  function devPreviewWanted(search, stored) {
+    let params;
+    try {
+      params = new URLSearchParams(typeof search === "string" ? search : "");
+    } catch {
+      params = new URLSearchParams();
+    }
+    return params.get("dev") === "1" || params.get("transport") === "mock" || stored === "1";
+  }
+  const DEV_PREVIEW_MODES = Object.freeze([
+    "real",
+    "curva",
+    "prime-combo",
+    "prime-keys-only",
+    "prime-touch-only",
+  ]);
+  // The simulated backend `?transport=mock` pins (same rules as mock-host
+  // create(): `backend` param, default curva, DIY-hub scenarios force
+  // keys-only); null when the URL does not pin one.
+  function devPreviewLockedMode(search) {
+    let params;
+    try {
+      params = new URLSearchParams(typeof search === "string" ? search : "");
+    } catch {
+      return null;
+    }
+    if (params.get("transport") !== "mock") return null;
+    const scenario = params.get("scenario") || "";
+    if (scenario === "diy-hub" || scenario === "diy-hub-busy") return "prime-keys-only";
+    const backend = params.get("backend") || "curva";
+    return backend !== "real" && DEV_PREVIEW_MODES.includes(backend) ? backend : null;
+  }
+  // Easter egg: DEV_PREVIEW_TAPS clicks on the logo, each within
+  // DEV_PREVIEW_TAP_GAP_MS of the previous, fire one toggle.
+  function devPreviewTap(taps, now) {
+    const prev = Array.isArray(taps) ? taps : [],
+      last = prev[prev.length - 1];
+    const chained =
+      prev.length > 0 && Number.isFinite(now) && now >= last && now - last <= DEV_PREVIEW_TAP_GAP_MS;
+    const kept = chained ? [...prev, now] : [now];
+    if (kept.length >= DEV_PREVIEW_TAPS) return { taps: [], fire: true };
+    return { taps: kept, fire: false };
+  }
   const api = {
+    FIELD_CHECK_TOUCH,
+    FIELD_CHECK_KEYS,
+    FIELD_CHECK_CHANNELS,
+    FIELD_CHECK_WINDOW_MS,
+    FIELD_CHECK_TRAIL_MS,
+    FIELD_CHECK_GHOST_MS,
+    FIELD_CHECK_SYNC_WINDOW_MS,
+    FIELD_CHECK_LINK_MS,
+    FIELD_CHECK_DRILL_MS,
+    fieldCheckCreate,
+    fieldCheckChannelName,
+    fieldCheckIngest,
+    fieldCheckStats,
+    fieldCheckSyncText,
+    fieldCheckBars,
+    fieldCheckFade,
+    fieldCheckTrail,
+    fieldCheckDrillScript,
+    fieldCheckDrillFrame,
+    fieldCheckDrillEdges,
+    FIELD_CHECK_STREAM_WINDOW_MS,
+    fieldCheckStreamCreate,
+    fieldCheckStreamFrames,
+    fieldCheckStreamMerge,
+    HELP_GUIDE_TABS,
+    helpGuideTabStep,
+    DEV_PREVIEW_KEY,
+    DEV_PREVIEW_TAPS,
+    DEV_PREVIEW_TAP_GAP_MS,
+    DEV_PREVIEW_MODES,
+    devPreviewWanted,
+    devPreviewLockedMode,
+    devPreviewTap,
     STUDIO_VERSION,
     UPDATE_SKELETON_MS,
     UPDATE_FALLBACK_MS,

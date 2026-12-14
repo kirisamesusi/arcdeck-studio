@@ -16,6 +16,17 @@
 //   --key         Ed25519 private key PEM
 //                 (default C:\Users\admin\.arcdeck-signing\ed25519-private.pem)
 //   --expires-days  manifest lifetime (default 365)
+//   --fw-history <n>  keep up to n older firmware releases per target from the
+//                 existing <out>/manifest.json (deduplicated by version, newest
+//                 first after the current one, recommended:false, only when the
+//                 file is still present in <out> with the same SHA-256;
+//                 default 20, 0 disables)
+//   --fw-changelog  free text for the current firmware entries ("\n" or ";"
+//                 separated). Without it an unchanged UF2 (same version + SHA-256
+//                 as in the existing manifest) keeps its previous changelog and
+//                 compatibility fields; otherwise a built-in default is used.
+//   --portal <path>  download landing page copied to <out>/index.html
+//                 (default web/update-portal/index.html; skipped if absent)
 //
 // The private key is only read; its content is never printed or written.
 //
@@ -30,6 +41,14 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const KEY_ID = "primary-2026";
 export const DEFAULT_KEY = "C:\\Users\\admin\\.arcdeck-signing\\ed25519-private.pem";
+// Raw Ed25519 public key of KEY_ID, pinned (same as Studio / the portal). The
+// signing key must derive exactly this key, and every manifest this script
+// reads or writes is verified against it, never against a key derived on the fly.
+export const PINNED_PUBLIC_KEY_HEX = "3b4c0797cb914632c59a9a153dc9f06e41bf3eeee9ac7f639db59e0021776260";
+export const PINNED_PUBLIC_KEY = crypto.createPublicKey({
+  key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(PINNED_PUBLIC_KEY_HEX, "hex").toString("base64url") },
+  format: "jwk",
+});
 const FIRMWARE_TARGETS = ["curva-zero", "prime-keys"];
 
 // Deterministic compact JSON: recursive, keys in default (UTF-16 code unit)
@@ -109,6 +128,12 @@ function parseArgs(argv) {
 const desktopVersion = () =>
   JSON.parse(fs.readFileSync(path.join(root, "desktop", "package.json"), "utf8")).version;
 
+// Numeric x.y.z comparison (firmware versions only).
+const compareFw = (a, b) => {
+  const pa = a.split(".").map(Number), pb = b.split(".").map(Number);
+  return pa[0] - pb[0] || pa[1] - pb[1] || pa[2] - pb[2];
+};
+
 // "arcdeck-<target>-v1-<ver>.uf2" with the highest <ver> in release/firmware.
 function findFirmware(target) {
   const dir = path.join(root, "release", "firmware");
@@ -118,12 +143,77 @@ function findFirmware(target) {
     .map((n) => ({ n, m: re.exec(n) }))
     .filter((x) => x.m)
     .map((x) => ({ file: path.join(dir, x.n), name: x.n, version: x.m[1] }))
-    .sort((a, b) => {
-      const pa = a.version.split(".").map(Number), pb = b.version.split(".").map(Number);
-      return pa[0] - pb[0] || pa[1] - pb[1] || pa[2] - pb[2];
-    });
+    .sort((a, b) => compareFw(a.version, b.version));
   if (!hits.length) throw new Error(`no ${target} UF2 found in release/firmware`);
   return hits[hits.length - 1];
+}
+
+const FW_PATH = /^firmware\/[0-9A-Za-z._+-]+\/\d+\.\d+\.\d+\/[0-9A-Za-z._+-]+\.uf2$/;
+// Firmware entries per target of the manifest already in <out>. Its entries are
+// re-signed into the new manifest, so they are only trusted when the old file
+// carries KEY_ID and a valid signature under the pinned public key; otherwise
+// nothing is merged ({}). Absent file (very first release) -> {}.
+function existingFirmware(out) {
+  const file = path.join(out, "manifest.json");
+  if (!fs.existsSync(file)) return {};
+  let old;
+  try {
+    old = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    console.warn(`[sign] existing manifest.json unreadable (${e.message}); firmware history NOT merged`);
+    return {};
+  }
+  if (!old || old.keyId !== KEY_ID || !verifyManifest(old, PINNED_PUBLIC_KEY)) {
+    console.warn(`[sign] existing manifest.json fails ${KEY_ID} signature verification; firmware history NOT merged`);
+    return {};
+  }
+  const fw = old.payload?.firmware;
+  return fw && typeof fw === "object" && !Array.isArray(fw) ? fw : {};
+}
+const validFwEntry = (r) =>
+  !!r && typeof r === "object" &&
+  typeof r.version === "string" && /^\d+\.\d+\.\d+$/.test(r.version) &&
+  typeof r.path === "string" && FW_PATH.test(r.path) && !r.path.includes("..") &&
+  typeof r.sha256 === "string" &&
+  typeof r.minStudioVersion === "string" && typeof r.minDowngradeVersion === "string" &&
+  Number.isSafeInteger(r.minProtocol) && Array.isArray(r.changelog);
+// Older firmware entries of <target> from the manifest already in <out>, so the
+// download portal and Studio's downgrade list keep showing them. An entry is
+// only carried over (as recommended:false) when its UF2 is still in <out> with
+// the signed SHA-256 and it has every field the client validates.
+function previousFirmware(out, list, target, currentVersion, limit) {
+  if (!(limit > 0) || !Array.isArray(list)) return [];
+  const kept = [];
+  for (const r of list) {
+    if (!validFwEntry(r)) continue;
+    if (r.version === currentVersion || kept.some((k) => k.version === r.version)) continue;
+    const local = path.join(out, ...r.path.split("/"));
+    if (!fs.existsSync(local)) {
+      console.warn(`[sign] history ${target}@${r.version} dropped: ${r.path} missing in --out`);
+      continue;
+    }
+    const h = hashes(local);
+    if (h.sha256 !== r.sha256) {
+      console.warn(`[sign] history ${target}@${r.version} dropped: SHA-256 mismatch`);
+      continue;
+    }
+    kept.push({ ...r, ...h, recommended: false });
+  }
+  return kept.sort((a, b) => compareFw(b.version, a.version)).slice(0, limit);
+}
+
+// Copies the static download portal next to manifest.json. An explicit
+// --portal that does not exist is an error; the default is optional.
+function copyPortal(out, explicit) {
+  const src = explicit ? path.resolve(explicit) : path.join(root, "web", "update-portal", "index.html");
+  if (!fs.existsSync(src)) {
+    if (explicit) throw new Error(`--portal file not found: ${src}`);
+    console.log("[sign] portal: web/update-portal/index.html not found, skipped");
+    return;
+  }
+  fs.mkdirSync(out, { recursive: true });
+  fs.copyFileSync(src, path.join(out, "index.html"));
+  console.log(`[sign] portal -> ${path.join(out, "index.html")}`);
 }
 
 function zipStudio(dest) {
@@ -182,6 +272,8 @@ function main() {
   if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("--seq must be a positive integer");
   const days = o["expires-days"] === undefined ? 365 : Number(o["expires-days"]);
   if (!Number.isFinite(days) || days <= 0) throw new Error("--expires-days must be > 0");
+  const fwHistory = o["fw-history"] === undefined ? 20 : Number(o["fw-history"]);
+  if (!Number.isSafeInteger(fwHistory) || fwHistory < 0) throw new Error("--fw-history must be a non-negative integer");
 
   const keyPath = o.key || DEFAULT_KEY;
   let privateKey;
@@ -191,18 +283,22 @@ function main() {
     throw new Error(`cannot load Ed25519 private key from ${keyPath} (${e.code || "invalid key"})`);
   }
   if (privateKey.asymmetricKeyType !== "ed25519") throw new Error("signing key must be Ed25519");
-  const publicKey = crypto.createPublicKey(privateKey);
+  const derivedX = crypto.createPublicKey(privateKey).export({ format: "jwk" }).x;
+  if (Buffer.from(derivedX, "base64url").toString("hex") !== PINNED_PUBLIC_KEY_HEX)
+    throw new Error(`signing key does not match the pinned ${KEY_ID} public key ${PINNED_PUBLIC_KEY_HEX}`);
 
   const out = path.resolve(o.out);
   const version = desktopVersion();
 
   const studioArtifact = packageStudio(out, version, o);
-  const changelogArr = o.changelog
-    ? o.changelog
-        .split(/\r?\n|;/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : ["初始在线更新基线版本"];
+  const splitLog = (s) =>
+    String(s || "")
+      .split(/\r?\n|;/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  const studioLog = splitLog(o.changelog);
+  const changelogArr = studioLog.length ? studioLog : ["初始在线更新基线版本"];
+  const fwLog = splitLog(o["fw-changelog"]);
   const studio = {
     latest: version,
     releases: [
@@ -216,41 +312,59 @@ function main() {
   };
 
   // Firmware
+  // Firmware: current UF2 first (the only recommended entry), then the older
+  // releases carried over from the existing manifest for the downgrade list.
+  const oldFirmware = existingFirmware(out);
   const firmware = {};
   for (const target of FIRMWARE_TARGETS) {
     const fw = findFirmware(target);
     const rel = posix("firmware", target, fw.version, fw.name);
     const dest = path.join(out, ...rel.split("/"));
     fs.mkdirSync(path.dirname(dest), { recursive: true });
+    const oldList = Array.isArray(oldFirmware[target]) ? oldFirmware[target] : [];
+    const history = previousFirmware(out, oldList, target, fw.version, fwHistory);
     fs.copyFileSync(fw.file, dest);
+    const h = hashes(dest);
+    // Same version with the same bytes as already published (firmware not
+    // rebuilt): keep its signed compatibility fields and changelog.
+    const prev = oldList.find((r) => validFwEntry(r) && r.version === fw.version && r.sha256 === h.sha256);
     firmware[target] = [
       {
         version: fw.version,
         recommended: true,
         path: rel,
-        ...hashes(dest),
-        minStudioVersion: version,
-        minProtocol: 1,
-        minDowngradeVersion: fw.version,
-        changelog: [
-          target === "curva-zero"
-            ? "ITO 稳星算法与 300Hz 实时推流、65535 独立禁用区及 A 区触摸延迟"
-            : "Prime 按键板低延迟固件基线",
-        ],
+        ...h,
+        minStudioVersion: prev ? prev.minStudioVersion : version,
+        minProtocol: prev ? prev.minProtocol : 1,
+        minDowngradeVersion: prev ? prev.minDowngradeVersion : fw.version,
+        changelog: fwLog.length
+          ? fwLog
+          : prev
+            ? prev.changelog
+            : [
+                target === "curva-zero"
+                  ? "ITO 稳星算法与 300Hz 实时推流、65535 独立禁用区及 A 区触摸延迟"
+                  : "Prime 按键板低延迟固件基线",
+              ],
       },
+      ...history,
     ];
   }
 
   const expires = new Date(Date.now() + days * 86400000).toISOString().replace(/\.\d{3}Z$/, "Z");
   const manifest = signManifest({ expires, firmware, schema: 1, seq, studio }, privateKey);
 
-  // Self-check before anything is published: the written file must verify.
+  // Self-check against the pinned key before anything is published.
   const text = JSON.stringify(manifest, null, 2) + "\n";
-  if (!verifyManifest(JSON.parse(text), publicKey)) throw new Error("self-verification of the signed manifest FAILED");
+  if (!verifyManifest(JSON.parse(text), PINNED_PUBLIC_KEY)) throw new Error("self-verification of the signed manifest FAILED");
   fs.mkdirSync(out, { recursive: true });
+  // Portal first: if copying it fails, the old manifest.json is left untouched.
+  copyPortal(out, o.portal);
   fs.writeFileSync(path.join(out, "manifest.json"), text, "utf8");
 
-  console.log(`[sign] OK seq=${seq} studio=${version} fw=${FIRMWARE_TARGETS.map((t) => `${t}@${firmware[t][0].version}`).join(",")}`);
+  const fwSummary = FIRMWARE_TARGETS.map((t) =>
+    `${t}@${firmware[t][0].version}${firmware[t].length > 1 ? `(+${firmware[t].length - 1} history)` : ""}`).join(",");
+  console.log(`[sign] OK seq=${seq} studio=${version} fw=${fwSummary}`);
   console.log(`[sign] expires ${expires}; manifest + self-verify passed -> ${path.join(out, "manifest.json")}`);
 }
 

@@ -1,0 +1,956 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ArcDeck Studio · 下载与固件中心</title>
+<meta name="description" content="ArcDeck Studio 上位机与 Curva Zero / Prime Keys 固件官方下载。Ed25519 离线签名，Studio 内置免拖 UF2 在线刷写。">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#fff4e4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#171422" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='28' fill='%23ff8fb8' stroke='%232b2438' stroke-width='5'/%3E%3Ccircle cx='32' cy='32' r='11' fill='%23ffe07a' stroke='%232b2438' stroke-width='4'/%3E%3C/svg%3E">
+<script>
+  // Apply theme before first paint: stored choice wins, else follow the OS.
+  (function () {
+    var t = null;
+    try { t = localStorage.getItem("arcdeck.theme"); } catch (e) {}
+    if (t !== "dark" && t !== "light")
+      t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", t);
+  })();
+</script>
+<style>
+  :root {
+    color-scheme: light;
+    --ink: #2b2438;
+    --bg: #fff4e4;
+    --muted: #6b6280;
+    --line: #eadfcc;
+    --pink: #ff8fb8;
+    --mint: #7ce3c6;
+    --sky: #8ccbff;
+    --yellow: #ffe07a;
+    --lavender: #c3b0ff;
+    --peach: #ffb894;
+    --ad-surface: #fff;
+    --ad-surface-soft: #fffdf9;
+    --ad-surface-inset: #f8f3ea;
+    --ad-border: var(--ink);
+    --ad-shadow: var(--ink);
+    --ad-on-candy: var(--ink);
+    --ad-candy-border: var(--ink);
+    --ad-tint-lavender: #f6f1ff;
+    --ad-tint-yellow: #fff6d6;
+    --ad-tint-mint: #ddf7ee;
+    --ad-warn-bg: #ffe3ee;
+    --ad-warn-border: #b3164d;
+    --ad-warn-ink: #8f113d;
+    --ad-ok-bg: #ddf7ee;
+    --ad-ok-border: #238566;
+    --ad-ok-ink: #17604a;
+    --ad-dot: #ebd9bc;
+    --ad-hover: #fff6d6;
+    --ad-primary-hover: #ffa7c7;
+    --ad-btn-bg: var(--ad-surface);
+    --focus: #7c5cff;
+    --font-body: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+    --font-latin: Fredoka, "Nunito", "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+    --font-title: "ZCOOL KuaiLe", "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+    --font-mono: "DM Mono", Consolas, "Cascadia Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  }
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --ink: #ece6f7;
+    --bg: #171422;
+    --muted: #b7add0;
+    --line: #3e3656;
+    --dm-surface: #231e33;
+    --dm-surface-2: #2c2642;
+    --dm-surface-inset: #1b1729;
+    --dm-border: #5a4f7c;
+    --dm-shadow: #0c0914;
+    --dm-ink-candy: #231c30;
+    --ad-surface: var(--dm-surface);
+    --ad-surface-soft: var(--dm-surface-2);
+    --ad-surface-inset: var(--dm-surface-inset);
+    --ad-border: var(--dm-border);
+    --ad-shadow: var(--dm-shadow);
+    --ad-on-candy: var(--dm-ink-candy);
+    --ad-candy-border: #14101f;
+    --ad-tint-lavender: #28223a;
+    --ad-tint-yellow: #332c22;
+    --ad-tint-mint: #1d3531;
+    --ad-warn-bg: #3b1e2d;
+    --ad-warn-border: #e0618d;
+    --ad-warn-ink: #ffc2d7;
+    --ad-ok-bg: #1d3531;
+    --ad-ok-border: #4ea892;
+    --ad-ok-ink: #d4f7ec;
+    --ad-dot: #2d2645;
+    --ad-hover: #3a3256;
+    --ad-primary-hover: #ffa7c7;
+    --ad-btn-bg: var(--dm-surface-2);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    color: var(--ink);
+    background: var(--bg) radial-gradient(var(--ad-dot) 1.4px, transparent 1.4px) 0 0 / 24px 24px;
+    font: 14px/1.5 var(--font-body);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; }
+  button { font: inherit; color: inherit; }
+  [hidden] { display: none !important; }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+  .wrap { width: min(1120px, 100% - 40px); margin: 0 auto; }
+
+  /* ---------- Header ---------- */
+  .site-header {
+    position: sticky; top: 0; z-index: 30;
+    background: color-mix(in srgb, var(--bg) 92%, transparent);
+    border-bottom: 2px solid var(--ad-border);
+  }
+  @supports not (background: color-mix(in srgb, red, blue)) { .site-header { background: var(--bg); } }
+  .site-header .wrap { display: flex; align-items: center; gap: 16px; min-height: 64px; }
+  .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; min-width: 0; }
+  .brand-mark {
+    flex: none; width: 34px; height: 34px; border-radius: 50%;
+    background: var(--pink); border: 2px solid var(--ad-candy-border);
+    box-shadow: 2px 2px 0 var(--ad-shadow); position: relative;
+  }
+  .brand-mark::after {
+    content: ""; position: absolute; inset: 8px; border-radius: 50%;
+    background: var(--yellow); border: 2px solid var(--ad-candy-border);
+  }
+  .brand-name { font: 600 20px/1.1 var(--font-latin); white-space: nowrap; }
+  .brand-name small { display: block; font: 400 12px/1.3 var(--font-body); color: var(--muted); }
+  .site-nav { display: flex; gap: 6px; margin-left: auto; }
+  .site-nav a {
+    padding: 6px 14px; border: 2px solid transparent; border-radius: 999px;
+    font-weight: 700; text-decoration: none; white-space: nowrap;
+    transition: background 0.08s, border-color 0.08s;
+  }
+  .site-nav a:hover { background: var(--ad-surface); border-color: var(--ad-border); }
+  .theme-box { display: flex; align-items: center; gap: 6px; }
+  .theme-auto {
+    border: 0; background: none; padding: 4px 6px; cursor: pointer;
+    font-size: 12.5px; color: var(--muted); white-space: nowrap;
+  }
+  .theme-auto:hover { color: var(--ink); text-decoration: underline; }
+
+  /* ---------- Buttons ---------- */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    min-height: 40px; padding: 7px 16px;
+    border: 2px solid var(--ad-border); border-radius: 12px;
+    background: var(--ad-btn-bg); color: var(--ink);
+    box-shadow: 3px 3px 0 var(--ad-shadow);
+    font-weight: 700; text-decoration: none; white-space: nowrap; cursor: pointer;
+    transition: transform 0.08s, box-shadow 0.08s, background 0.08s;
+  }
+  /* Dark surface comes from --ad-btn-bg (not a higher-specificity dark .btn
+     rule), so candy / pressed buttons keep their light fill under dark ink. */
+  .btn:hover:not(:disabled) { transform: translate(-1px, -1px); box-shadow: 4px 4px 0 var(--ad-shadow); background: var(--ad-hover); }
+  .btn:active:not(:disabled) { transform: translate(2px, 2px); box-shadow: none; }
+  .btn:disabled { opacity: 0.5; box-shadow: none; cursor: default; }
+  .btn[aria-disabled="true"] { opacity: 0.55; box-shadow: none; cursor: not-allowed; pointer-events: none; }
+  .btn.primary, .btn.candy {
+    background: var(--pink); color: var(--ad-on-candy); border-color: var(--ad-candy-border);
+  }
+  .btn.primary:hover:not(:disabled), .btn.candy:hover:not(:disabled) { background: var(--ad-primary-hover); }
+  .btn.candy.mint { background: var(--mint); }
+  .btn.candy.mint:hover:not(:disabled) { background: #9cecd5; }
+  .btn.candy.yellow { background: var(--yellow); }
+  .btn.candy.yellow:hover:not(:disabled) { background: #ffe999; }
+  .btn.big {
+    min-height: 64px; padding: 12px 28px; border-radius: 18px;
+    font: 700 20px/1.2 var(--font-latin);
+    box-shadow: 5px 5px 0 var(--ad-shadow);
+  }
+  .btn.big:hover:not(:disabled) { box-shadow: 6px 6px 0 var(--ad-shadow); }
+  .btn.big small { display: block; font: 500 12px/1.3 var(--font-mono); opacity: 0.85; }
+  .btn.small { min-height: 32px; padding: 3px 12px; border-radius: 10px; font-size: 13px; box-shadow: 2px 2px 0 var(--ad-shadow); }
+  .btn.small:hover:not(:disabled) { box-shadow: 3px 3px 0 var(--ad-shadow); }
+  .btn.icon { width: 40px; padding: 0; font-size: 18px; }
+  .btn[aria-pressed="true"] { background: var(--lavender); color: var(--ad-on-candy); border-color: var(--ad-candy-border); }
+  .btn[aria-pressed="true"]:hover:not(:disabled) { background: #d3c5ff; }
+  a[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; pointer-events: none; }
+  .btn-stack { display: flex; flex-direction: column; align-items: flex-start; text-align: left; }
+  .text-link { color: var(--muted); font-size: 13px; text-underline-offset: 3px; }
+  .text-link:hover { color: var(--ink); }
+
+  /* ---------- Pills / tags ---------- */
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 12px; border: 2px solid var(--ad-candy-border); border-radius: 999px;
+    background: var(--yellow); color: var(--ad-on-candy);
+    font: 700 12px/1.5 var(--font-mono); letter-spacing: 0.04em; white-space: nowrap;
+  }
+  .pill.pink { background: var(--pink); }
+  .pill.mint { background: var(--mint); }
+  .pill.sky { background: var(--sky); }
+  .pill.lavender { background: var(--lavender); }
+  .pill.ghost { background: var(--ad-surface); color: var(--ink); border-color: var(--ad-border); }
+  .pill.ok { background: var(--ad-ok-bg); border-color: var(--ad-ok-border); color: var(--ad-ok-ink); }
+  .pill.warn { background: var(--ad-warn-bg); border-color: var(--ad-warn-border); color: var(--ad-warn-ink); }
+
+  /* ---------- Cards ---------- */
+  main { padding: 28px 0 40px; display: grid; gap: 32px; }
+  .card {
+    position: relative; min-width: 0;
+    border: 2px solid var(--ad-border); border-radius: 24px;
+    background: var(--ad-surface); box-shadow: 5px 5px 0 var(--ad-shadow);
+    padding: 28px;
+  }
+  .section-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; margin: 0 0 16px; }
+  h1, h2, h3 { margin: 0; }
+  h2 { font: 400 26px/1.2 var(--font-title); }
+  h3 { font: 400 22px/1.2 var(--font-title); }
+  .section-head p, .lead { margin: 0; font-size: 13px; line-height: 1.8; color: var(--muted); }
+
+  /* ---------- Hero ---------- */
+  .hero { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 28px; align-items: center; padding: 36px; }
+  .hero h1 { font: 600 52px/1.05 var(--font-latin); letter-spacing: -0.01em; }
+  .hero h1 span { color: var(--pink); -webkit-text-stroke: 2px var(--ad-candy-border); paint-order: stroke fill; }
+  html[data-theme="dark"] .hero h1 span { -webkit-text-stroke: 0; }
+  .hero .lead { font-size: 15px; margin: 12px 0 18px; max-width: 34em; }
+  .hero-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 22px; }
+  .hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 18px; }
+  .hash-box {
+    margin-top: 22px; padding: 12px 14px;
+    border: 2px dashed var(--line); border-radius: 16px; background: var(--ad-surface-inset);
+    display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px;
+  }
+  .hash-box .label { font: 700 12px/1.5 var(--font-mono); color: var(--muted); white-space: nowrap; }
+  .hash-box code {
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font: 500 13px/1.5 var(--font-mono);
+  }
+  .hint { margin: 10px 0 0; font-size: 12.5px; line-height: 1.7; color: var(--muted); }
+  .hint code { font: 500 12px/1.5 var(--font-mono); padding: 1px 6px; border-radius: 6px; background: var(--ad-surface-inset); border: 1px solid var(--line); word-break: break-all; }
+  .mirror { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 6px 16px; }
+
+  .hero-art { display: grid; place-items: center; min-width: 0; }
+  .hero-art svg { width: min(100%, 360px); height: auto; overflow: visible; }
+  .hero-art .stroke { stroke: var(--ad-candy-border); }
+  .hero-art .ring-face { fill: var(--ad-surface-soft); }
+  .hero-art .shadow { fill: var(--ad-shadow); }
+  .hero-art .key { transform-box: fill-box; transform-origin: center; animation: bob 2.8s ease-in-out infinite; }
+  .hero-art .key:nth-of-type(2n) { animation-delay: -1.4s; }
+  @keyframes bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+
+  /* ---------- Status banners ---------- */
+  .banner {
+    display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap;
+    padding: 14px 18px; border: 2px solid var(--ad-warn-border); border-radius: 16px;
+    background: var(--ad-warn-bg); color: var(--ad-warn-ink);
+  }
+  .banner.info { border-color: var(--ad-border); background: var(--ad-tint-yellow); color: var(--ink); }
+  .banner p { margin: 0; flex: 1 1 260px; min-width: 0; }
+  .error-card { text-align: center; padding: 40px 28px; }
+  .error-card .big-emoji { font-size: 44px; line-height: 1; }
+  .error-card h2 { margin: 12px 0 8px; }
+  .error-card .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; margin-top: 20px; }
+  .loading { display: inline-flex; align-items: center; gap: 10px; color: var(--muted); }
+  .spinner {
+    width: 18px; height: 18px; border-radius: 50%;
+    border: 3px solid var(--line); border-top-color: var(--pink);
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ---------- Changelog ---------- */
+  .changelog { margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; }
+  .changelog li {
+    position: relative; padding: 10px 14px 10px 40px;
+    border-radius: 14px; background: var(--ad-surface-soft); border: 2px solid var(--line);
+    line-height: 1.7; min-width: 0; overflow-wrap: anywhere;
+  }
+  .changelog li::before {
+    content: ""; position: absolute; left: 14px; top: 16px;
+    width: 12px; height: 12px; border-radius: 50%;
+    background: var(--pink); border: 2px solid var(--ad-candy-border);
+  }
+  .changelog li:nth-child(5n+2)::before { background: var(--mint); }
+  .changelog li:nth-child(5n+3)::before { background: var(--sky); }
+  .changelog li:nth-child(5n+4)::before { background: var(--yellow); }
+  .changelog li:nth-child(5n+5)::before { background: var(--lavender); }
+  .changelog.compact li { padding: 4px 0 4px 20px; border: 0; background: none; font-size: 13px; color: var(--muted); }
+  .changelog.compact li::before { left: 2px; top: 11px; width: 9px; height: 9px; }
+
+  /* ---------- Firmware ---------- */
+  .fw-note { margin-bottom: 18px; }
+  .fw-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px; }
+  .fw-card { display: flex; flex-direction: column; gap: 16px; }
+  .fw-card::before {
+    content: ""; position: absolute; left: 28px; right: 28px; top: -2px; height: 8px;
+    border: 2px solid var(--ad-candy-border); border-top: 0; border-radius: 0 0 10px 10px;
+    background: var(--fw-color, var(--sky));
+  }
+  .fw-card[data-target="curva-zero"] { --fw-color: var(--sky); }
+  .fw-card[data-target="prime-keys"] { --fw-color: var(--lavender); }
+  .fw-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 6px; }
+  .fw-head p { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
+  .fw-list { display: grid; gap: 14px; margin: 0; padding: 0; list-style: none; }
+  .fw-item {
+    min-width: 0; padding: 14px 16px; border-radius: 16px;
+    border: 2px solid var(--ad-border); background: var(--ad-surface-soft);
+  }
+  .fw-item.latest { background: var(--ad-tint-yellow); }
+  .fw-item + .fw-item:not(.latest) { border-style: dashed; }
+  .fw-row { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+  .fw-version { font: 600 22px/1.2 var(--font-latin); white-space: nowrap; }
+  .fw-size { font: 500 12.5px/1.5 var(--font-mono); color: var(--muted); white-space: nowrap; }
+  .fw-row .btn { margin-left: auto; }
+  .fw-sha { margin-top: 8px; display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .fw-sha code { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 500 12px/1.5 var(--font-mono); color: var(--muted); }
+  .fw-min { margin: 6px 0 0; font-size: 12.5px; color: var(--muted); }
+  .fw-empty { padding: 18px; text-align: center; color: var(--muted); border: 2px dashed var(--line); border-radius: 16px; }
+  details.fw-history > summary {
+    cursor: pointer; font-weight: 700; font-size: 14px; list-style: none;
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+  details.fw-history > summary::-webkit-details-marker { display: none; }
+  details.fw-history > summary::after { content: "▼"; font-size: 10px; color: var(--muted); }
+  details.fw-history[open] > summary { margin-bottom: 14px; }
+
+  /* ---------- Features ---------- */
+  .feature-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px; }
+  .feature { padding: 22px; display: flex; flex-direction: column; gap: 10px; }
+  .feature .badge {
+    width: 52px; height: 52px; border-radius: 16px; display: grid; place-items: center;
+    border: 2px solid var(--ad-candy-border); box-shadow: 3px 3px 0 var(--ad-shadow);
+    font-size: 26px; background: var(--c, var(--pink)); color: var(--ad-on-candy);
+  }
+  .feature h3 { font-size: 20px; }
+  .feature p { margin: 0; font-size: 13px; line-height: 1.8; color: var(--muted); }
+
+  /* ---------- Footer ---------- */
+  footer { border-top: 2px dashed var(--line); padding: 22px 0 36px; color: var(--muted); font-size: 12.5px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 20px; justify-content: space-between; }
+  footer .mono { font-family: var(--font-mono); }
+
+  /* ---------- Toast ---------- */
+  #toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 0); z-index: 50;
+    max-width: min(760px, calc(100vw - 32px));
+    padding: 12px 20px; border-radius: 14px; font-size: 13px; font-weight: 700;
+    border: 2px solid var(--ad-ok-border); background: var(--ad-ok-bg); color: var(--ad-ok-ink);
+    box-shadow: 4px 4px 0 var(--ad-shadow);
+    transition: opacity 0.15s, transform 0.15s;
+  }
+  #toast.error { border-color: var(--ad-warn-border); background: var(--ad-warn-bg); color: var(--ad-warn-ink); }
+  #toast.hide { opacity: 0; transform: translate(-50%, 12px); pointer-events: none; }
+
+  /* ---------- Responsive ---------- */
+  @media (max-width: 980px) {
+    .feature-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .hero { grid-template-columns: 1fr; padding: 28px; }
+    .hero-art { order: -1; }
+    .hero-art svg { width: min(70%, 260px); }
+  }
+  @media (max-width: 760px) {
+    .wrap { width: min(1120px, 100% - 28px); }
+    .site-nav { display: none; }
+    .theme-box { margin-left: auto; }
+    main { padding-top: 20px; gap: 24px; }
+    .card { padding: 20px; border-radius: 20px; box-shadow: 4px 4px 0 var(--ad-shadow); }
+    .hero { padding: 22px; }
+    .hero h1 { font-size: 38px; }
+    .fw-grid { grid-template-columns: 1fr; gap: 24px; }
+    .fw-card::before { left: 20px; right: 20px; }
+    .btn.big { width: 100%; }
+    .hero-actions > .btn:not(.big) { flex: 1 1 auto; }
+    .hash-box { grid-template-columns: minmax(0, 1fr) auto; }
+    .hash-box .label { grid-column: 1 / -1; }
+  }
+  @media (max-width: 480px) {
+    .feature-grid { grid-template-columns: 1fr; }
+    .hero h1 { font-size: 32px; }
+    h2 { font-size: 22px; }
+    .fw-row .btn { margin-left: 0; width: 100%; }
+    .brand-name small { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+    .btn:hover:not(:disabled) { transform: none; }
+  }
+</style>
+</head>
+<body>
+<a class="sr-only" href="#main">跳到正文</a>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="#top" aria-label="ArcDeck Studio 首页">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">ArcDeck<small>update.baka.moe</small></span>
+    </a>
+    <nav class="site-nav" aria-label="页面导航">
+      <a href="#download">下载</a>
+      <a href="#changelog">更新日志</a>
+      <a href="#firmware">固件中心</a>
+      <a href="#features">特性</a>
+    </nav>
+    <div class="theme-box">
+      <button id="theme-auto" class="theme-auto" type="button" hidden title="清除手动选择，跟随系统亮 / 暗模式">↺ 跟随系统</button>
+      <button id="theme-toggle" class="btn icon" type="button" aria-pressed="false" title="切换暗黑模式" aria-label="切换暗黑模式">🌙</button>
+    </div>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <span id="top"></span>
+
+  <!-- Loading -->
+  <section id="state-loading" class="card error-card" aria-live="polite">
+    <span class="loading"><span class="spinner" aria-hidden="true"></span>正在读取最新版本清单…</span>
+  </section>
+
+  <!-- Failure -->
+  <section id="state-error" class="card error-card" hidden aria-live="assertive">
+    <div class="big-emoji" aria-hidden="true">🍬💦</div>
+    <h2>暂时拿不到版本清单</h2>
+    <p class="lead" id="error-detail">网络开小差了，稍后再试，或从 GitHub 备用入口下载。</p>
+    <div class="actions">
+      <button id="retry" class="btn primary" type="button">↻ 重新加载</button>
+      <a class="btn" href="https://github.com/kirisamesusi/arcdeck-studio/releases" target="_blank" rel="noopener">GitHub Releases</a>
+      <a class="btn" href="https://github.com/kirisamesusi/arcdeck-update/tree/main" target="_blank" rel="noopener">GitHub 镜像仓库</a>
+    </div>
+  </section>
+
+  <div id="content" hidden>
+    <div id="notice-wrap" style="display:grid;gap:14px;margin-bottom:28px" hidden></div>
+
+    <!-- Hero / Download -->
+    <section id="download" class="card hero" aria-labelledby="hero-title">
+      <div>
+        <h1 id="hero-title">ArcDeck <span>Studio</span></h1>
+        <p class="lead">Curva Zero 与 Prime 系列手台的一站式上位机：触摸灵敏度、按键灯光、读卡器、COM 口与固件在线更新，一个窗口全搞定。</p>
+        <div class="hero-meta">
+          <span class="pill pink" id="studio-version">v—</span>
+          <span class="pill ghost" id="studio-size">—</span>
+          <span class="pill ghost">Windows x64</span>
+          <span class="pill ghost" id="sig-status" title="浏览器本地 Ed25519 验签结果">验签中…</span>
+        </div>
+        <div class="hero-actions">
+          <a id="studio-download" class="btn primary big" data-dl="" aria-disabled="true" tabindex="-1" download>
+            <span aria-hidden="true">⬇</span>
+            <span class="btn-stack"><span id="studio-download-label">下载 Setup.exe</span><small id="studio-file">—</small></span>
+          </a>
+        </div>
+        <div class="hash-box">
+          <span class="label">SHA-256</span>
+          <code id="studio-sha" title="">—</code>
+          <button class="btn small" type="button" data-copy-target="studio-sha" aria-label="复制安装包 SHA-256">复制</button>
+        </div>
+        <p class="hint">下载后可在 PowerShell 校验：<code id="hash-cmd">Get-FileHash .\ArcDeckStudio-Setup.exe -Algorithm SHA256</code></p>
+        <div class="mirror">
+          <a id="studio-mirror" class="text-link" data-dl="" aria-disabled="true" tabindex="-1" target="_blank" rel="noopener">GitHub 备用镜像下载</a>
+          <a class="text-link" href="https://github.com/kirisamesusi/arcdeck-studio/releases" target="_blank" rel="noopener">GitHub Releases</a>
+          <a class="text-link" href="./manifest.json" target="_blank" rel="noopener">查看签名清单 manifest.json</a>
+        </div>
+      </div>
+      <div class="hero-art" aria-hidden="true">
+        <svg viewBox="0 0 320 320" role="presentation">
+          <circle class="shadow" cx="166" cy="166" r="138"/>
+          <circle class="ring-face stroke" cx="160" cy="160" r="138" stroke-width="5"/>
+          <circle cx="160" cy="160" r="96" fill="none" class="stroke" stroke-width="3" stroke-dasharray="6 9" opacity="0.45"/>
+          <circle cx="160" cy="160" r="46" fill="#ffe07a" class="stroke" stroke-width="4"/>
+          <path d="M146 160 l10 10 l18 -22" fill="none" class="stroke" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+          <g class="key"><circle cx="160" cy="22" r="18" fill="#ff8fb8" class="stroke" stroke-width="4"/></g>
+          <g class="key"><circle cx="257.6" cy="62.4" r="18" fill="#7ce3c6" class="stroke" stroke-width="4"/></g>
+          <g class="key"><circle cx="298" cy="160" r="18" fill="#8ccbff" class="stroke" stroke-width="4"/></g>
+          <g class="key"><circle cx="257.6" cy="257.6" r="18" fill="#c3b0ff" class="stroke" stroke-width="4"/></g>
+          <g class="key"><circle cx="160" cy="298" r="18" fill="#ffe07a" class="stroke" stroke-width="4"/></g>
+          <g class="key"><circle cx="62.4" cy="257.6" r="18" fill="#ffb894" class="stroke" stroke-width="4"/></g>
+          <g class="key"><circle cx="22" cy="160" r="18" fill="#ff8fb8" class="stroke" stroke-width="4"/></g>
+          <g class="key"><circle cx="62.4" cy="62.4" r="18" fill="#7ce3c6" class="stroke" stroke-width="4"/></g>
+        </svg>
+      </div>
+    </section>
+
+    <!-- Changelog -->
+    <section id="changelog" class="card" aria-labelledby="changelog-title" style="margin-top:32px">
+      <div class="section-head">
+        <h2 id="changelog-title">更新日志</h2>
+        <p id="changelog-meta">—</p>
+      </div>
+      <ul class="changelog" id="changelog-list"></ul>
+    </section>
+
+    <!-- Firmware -->
+    <section id="firmware" aria-labelledby="firmware-title" style="margin-top:36px">
+      <div class="section-head">
+        <h2 id="firmware-title">固件中心</h2>
+        <p>RP2040 UF2 固件 · 内嵌目标自识别，跨硬件写入会被拒绝</p>
+      </div>
+      <div class="banner info fw-note" role="note">
+        <span aria-hidden="true">✨</span>
+        <p><strong>推荐使用 ArcDeck Studio 内置「免拖 UF2 在线自动更新」</strong>：连接设备后到「固件与更新」页一键升级，自动进 BOOTSEL、校验 SHA-256 并写入，无需手动拖拽文件。下方 UF2 仅供离线 / 手动刷写备用。</p>
+      </div>
+      <div class="fw-grid">
+        <article class="card fw-card" data-target="curva-zero" aria-labelledby="fw-curva-title">
+          <div class="fw-head">
+            <div>
+              <h3 id="fw-curva-title">Curva Zero</h3>
+              <p>Curva 主控 RP2040 · target_kind 1</p>
+            </div>
+            <span class="pill sky" id="fw-curva-zero-latest">—</span>
+          </div>
+          <div id="fw-curva-zero-body"></div>
+        </article>
+        <article class="card fw-card" data-target="prime-keys" aria-labelledby="fw-prime-title">
+          <div class="fw-head">
+            <div>
+              <h3 id="fw-prime-title">Prime Keys</h3>
+              <p>Prime Zero Keys 按键板 RP2040 · target_kind 2</p>
+            </div>
+            <span class="pill lavender" id="fw-prime-keys-latest">—</span>
+          </div>
+          <div id="fw-prime-keys-body"></div>
+        </article>
+      </div>
+    </section>
+  </div>
+
+  <!-- Features (static, shown even when manifest fails) -->
+  <section id="features" aria-labelledby="features-title">
+    <div class="section-head">
+      <h2 id="features-title">为什么选 ArcDeck</h2>
+      <p>糖果外观，硬核内功</p>
+    </div>
+    <div class="feature-grid">
+      <article class="card feature" style="--c: var(--sky)">
+        <span class="badge" aria-hidden="true">⭐</span>
+        <h3>ITO 稳星</h3>
+        <p>Curva Zero ITO 触摸稳定算法，300 Hz 实时推流、零漂与浮地诊断，灵敏度统一 1～999 刻度，分区可独立禁用。</p>
+      </article>
+      <article class="card feature" style="--c: var(--mint)">
+        <span class="badge" aria-hidden="true">⚡</span>
+        <h3>免拖 UF2 在线刷写</h3>
+        <p>Studio 内一键检查并升级固件，自动进入 BOOTSEL、校验目标身份与 SHA-256 后写入，不用再找盘符拖文件。</p>
+      </article>
+      <article class="card feature" style="--c: var(--yellow)">
+        <span class="badge" aria-hidden="true">📱</span>
+        <h3>9:16 机台竖屏</h3>
+        <p>竖屏机台模式：触摸圆盘与物理圆盘对齐，信息框避开中段挡板，位置可逐像素微调并按机台保存。</p>
+      </article>
+      <article class="card feature" style="--c: var(--lavender)">
+        <span class="badge" aria-hidden="true">🔏</span>
+        <h3>Ed25519 离线验签</h3>
+        <p>版本清单由离线私钥签名，Studio 内置公钥强制验签，序号单调递增防回滚，被篡改的安装包与固件一律拒收。</p>
+      </article>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>© ArcDeck · update.baka.moe</span>
+    <span id="footer-meta" class="mono">manifest keyId primary-2026</span>
+  </div>
+</footer>
+
+<div id="toast" class="hide" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+  var MANIFEST_SOURCES = [
+    { name: "primary", url: "./manifest.json", base: "./" },
+    { name: "github", url: "https://raw.githubusercontent.com/kirisamesusi/arcdeck-update/main/manifest.json",
+      base: "https://raw.githubusercontent.com/kirisamesusi/arcdeck-update/main/" }
+  ];
+  var MIRROR_BASE = "https://raw.githubusercontent.com/kirisamesusi/arcdeck-update/main/";
+  var PUBLIC_KEY_HEX = "3b4c0797cb914632c59a9a153dc9f06e41bf3eeee9ac7f639db59e0021776260";
+  var KEY_ID = "primary-2026";
+  var FW_TARGETS = ["curva-zero", "prime-keys"];
+  var $ = function (id) { return document.getElementById(id); };
+
+  /* ---------------- Theme ---------------- */
+  var THEME_KEY = "arcdeck.theme";
+  var media = window.matchMedia ? matchMedia("(prefers-color-scheme: dark)") : null;
+  function storedTheme() {
+    try { var t = localStorage.getItem(THEME_KEY); return t === "dark" || t === "light" ? t : null; }
+    catch (e) { return null; }
+  }
+  function applyTheme(theme) {
+    var dark = theme === "dark";
+    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    var btn = $("theme-toggle");
+    var label = dark ? "切换浅色模式" : "切换暗黑模式";
+    btn.setAttribute("aria-pressed", String(dark));
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.textContent = dark ? "☀️" : "🌙";
+    $("theme-auto").hidden = storedTheme() === null;
+  }
+  function systemTheme() { return media && media.matches ? "dark" : "light"; }
+  applyTheme(storedTheme() || systemTheme());
+  $("theme-toggle").addEventListener("click", function () {
+    var next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
+    applyTheme(next);
+  });
+  $("theme-auto").addEventListener("click", function () {
+    try { localStorage.removeItem(THEME_KEY); } catch (e) {}
+    applyTheme(systemTheme());
+    toast("已改为跟随系统亮 / 暗模式");
+  });
+  if (media) {
+    var onSystem = function () { if (!storedTheme()) applyTheme(systemTheme()); };
+    if (media.addEventListener) media.addEventListener("change", onSystem);
+    else if (media.addListener) media.addListener(onSystem);
+  }
+
+  /* ---------------- Toast ---------------- */
+  var toastTimer = 0;
+  function toast(message, error) {
+    var el = $("toast");
+    el.textContent = message;
+    el.className = error ? "error" : "";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.className = (error ? "error " : "") + "hide"; }, 4000);
+  }
+
+  /* ---------------- Helpers ---------------- */
+  function el(tag, attrs, children) {
+    var node = document.createElement(tag);
+    if (attrs) for (var k in attrs) {
+      if (!Object.prototype.hasOwnProperty.call(attrs, k) || attrs[k] == null) continue;
+      if (k === "text") node.textContent = attrs[k];
+      else if (k === "className") node.className = attrs[k];
+      else node.setAttribute(k, attrs[k]);
+    }
+    (children || []).forEach(function (c) { if (c) node.appendChild(typeof c === "string" ? document.createTextNode(c) : c); });
+    return node;
+  }
+  function str(v) { return typeof v === "string" ? v : ""; }
+  // Same rule as the client (update_manifest.cpp valid_update_path): relative,
+  // no "..", only [0-9A-Za-z._+-] segments. Anything else is never linked.
+  function safePath(p) {
+    if (typeof p !== "string" || !p || p.length > 512 || p.indexOf("..") !== -1) return null;
+    return /^[0-9A-Za-z._+\-]+(\/[0-9A-Za-z._+\-]+)*$/.test(p) ? p : null;
+  }
+  function isSha(s) { return typeof s === "string" && /^[0-9a-f]{64}$/.test(s); }
+  function fmtBytes(n) {
+    if (typeof n !== "number" || !isFinite(n) || n <= 0) return "—";
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+    if (n >= 1024) return (n / 1024).toFixed(n >= 102400 ? 0 : 1) + " KB";
+    return n + " B";
+  }
+  function fileName(p) { return p ? p.split("/").pop() : ""; }
+  function parseVersion(v) {
+    var m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(str(v));
+    return m ? { main: [+m[1], +m[2], +m[3]], pre: m[4] ? m[4].split(".") : [] } : null;
+  }
+  function compareVersions(a, b) {
+    var x = parseVersion(a), y = parseVersion(b);
+    if (!x || !y) return x ? 1 : y ? -1 : 0;
+    for (var i = 0; i < 3; i++) if (x.main[i] !== y.main[i]) return x.main[i] < y.main[i] ? -1 : 1;
+    if (!x.pre.length !== !y.pre.length) return x.pre.length ? -1 : 1;
+    for (var j = 0; j < Math.min(x.pre.length, y.pre.length); j++) {
+      var p = x.pre[j], q = y.pre[j], pn = /^\d+$/.test(p), qn = /^\d+$/.test(q);
+      if (pn && qn) { if (+p !== +q) return +p < +q ? -1 : 1; }
+      else if (pn !== qn) return pn ? -1 : 1;
+      else if (p !== q) return p < q ? -1 : 1;
+    }
+    return x.pre.length - y.pre.length;
+  }
+  function versionLabel(v) { return v ? "v" + String(v).replace(/^v/, "") : "v—"; }
+
+  /* ---------------- Clipboard ---------------- */
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext)
+      return navigator.clipboard.writeText(text);
+    return new Promise(function (resolve, reject) {
+      var ta = el("textarea", { readonly: "", style: "position:fixed;left:-9999px;top:0;opacity:0" });
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) {}
+      ta.remove();
+      ok ? resolve() : reject(new Error("copy failed"));
+    });
+  }
+  document.addEventListener("click", function (e) {
+    var btn = e.target.closest && e.target.closest("[data-copy]");
+    var target = e.target.closest && e.target.closest("[data-copy-target]");
+    var text = btn ? btn.getAttribute("data-copy")
+      : target ? ($(target.getAttribute("data-copy-target")) || {}).title : "";
+    if (!btn && !target) return;
+    if (!text || !isSha(text)) { toast("还没有可复制的 SHA-256，请等待清单加载完成", true); return; }
+    copyText(text).then(
+      function () { toast("已复制 SHA-256：" + text.slice(0, 12) + "…"); },
+      function () { toast("复制失败：浏览器拒绝了剪贴板访问，请手动选中哈希复制", true); }
+    );
+  });
+
+  /* ---------------- Signature (Ed25519, WebCrypto) ---------------- */
+  // Same canonical form as scripts/sign-release.mjs: keys sorted by UTF-16
+  // code unit, compact, undefined members dropped.
+  function canonicalJson(v) {
+    if (v === null || typeof v !== "object") return JSON.stringify(v);
+    if (Array.isArray(v)) return "[" + v.map(function (x) { return x === undefined ? "null" : canonicalJson(x); }).join(",") + "]";
+    return "{" + Object.keys(v).filter(function (k) { return v[k] !== undefined; }).sort()
+      .map(function (k) { return JSON.stringify(k) + ":" + canonicalJson(v[k]); }).join(",") + "}";
+  }
+  function hexBytes(hex) {
+    var out = new Uint8Array(hex.length / 2);
+    for (var i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+    return out;
+  }
+  function b64Bytes(b64) {
+    var bin = atob(b64), out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  // -> Promise<"ok" | "bad" | "unsupported">
+  function verifySignature(manifest) {
+    var subtle = window.crypto && window.crypto.subtle;
+    if (!subtle || !window.isSecureContext) return Promise.resolve("unsupported");
+    if (manifest.keyId !== KEY_ID || typeof manifest.sig !== "string") return Promise.resolve("bad");
+    var sig, data;
+    try { sig = b64Bytes(manifest.sig); data = new TextEncoder().encode(canonicalJson(manifest.payload)); }
+    catch (e) { return Promise.resolve("bad"); }
+    if (sig.length !== 64) return Promise.resolve("bad");
+    return subtle.importKey("raw", hexBytes(PUBLIC_KEY_HEX), { name: "Ed25519" }, false, ["verify"])
+      .then(function (key) {
+        return subtle.verify({ name: "Ed25519" }, key, sig, data).then(function (ok) { return ok ? "ok" : "bad"; });
+      }, function () { return "unsupported"; })
+      .catch(function () { return "unsupported"; });
+  }
+
+  /* ---------------- Fetch ---------------- */
+  function fetchJson(url, timeoutMs) {
+    var ctrl = window.AbortController ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs) : 0;
+    return fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .finally(function () { clearTimeout(timer); });
+  }
+  function validManifest(m) {
+    return m && typeof m === "object" && m.payload && typeof m.payload === "object" &&
+      m.payload.studio && Array.isArray(m.payload.studio.releases);
+  }
+  function loadManifest() {
+    var errors = [];
+    var i = 0;
+    function next() {
+      if (i >= MANIFEST_SOURCES.length) return Promise.reject(errors);
+      var src = MANIFEST_SOURCES[i++];
+      return fetchJson(src.url, src.name === "primary" ? 8000 : 10000).then(function (m) {
+        if (!validManifest(m)) throw new Error("清单格式无效");
+        return { manifest: m, source: src };
+      }).catch(function (e) {
+        errors.push((src.name === "primary" ? "主站" : "GitHub 镜像") + "：" + (e && e.name === "AbortError" ? "超时" : (e && e.message) || "失败"));
+        return next();
+      });
+    }
+    return next();
+  }
+
+  /* ---------------- Render ---------------- */
+  function setState(state) {
+    $("state-loading").hidden = state !== "loading";
+    $("state-error").hidden = state !== "error";
+    $("content").hidden = state !== "ready";
+  }
+  function addNotice(text, kind) {
+    var wrap = $("notice-wrap");
+    wrap.hidden = false;
+    wrap.appendChild(el("div", { className: "banner" + (kind === "info" ? " info" : ""), role: kind === "info" ? "note" : "alert" }, [
+      el("span", { "aria-hidden": "true", text: kind === "info" ? "ℹ️" : "⚠️" }),
+      el("p", { text: text })
+    ]));
+  }
+  // Every download link carries its target in data-dl and only gets a real
+  // href while enabled; missing / unverified manifests never expose a link.
+  function setDownloads(enabled) {
+    var links = document.querySelectorAll("a[data-dl]");
+    for (var i = 0; i < links.length; i++) {
+      var a = links[i], url = a.getAttribute("data-dl");
+      if (enabled && url) {
+        a.href = url;
+        a.removeAttribute("aria-disabled");
+        a.removeAttribute("tabindex");
+      } else {
+        a.removeAttribute("href");
+        a.setAttribute("aria-disabled", "true");
+        a.setAttribute("tabindex", "-1");
+      }
+    }
+  }
+  function setSigPill(state, payload) {
+    var pill = $("sig-status");
+    var seq = payload && typeof payload.seq === "number" ? " · seq " + payload.seq : "";
+    if (state === "ok") { pill.className = "pill ok"; pill.textContent = "✔ Ed25519 签名有效" + seq; }
+    else if (state === "bad") { pill.className = "pill warn"; pill.textContent = "⚠ 签名校验未通过"; }
+    else { pill.className = "pill ghost"; pill.textContent = "🔏 Ed25519 签名" + seq; pill.title = "当前浏览器不支持本地验签；Studio 内置公钥会强制验签"; }
+  }
+
+  function renderStudio(payload, base) {
+    var studio = payload.studio;
+    var releases = studio.releases.filter(function (r) { return r && typeof r === "object"; });
+    var latest = releases.filter(function (r) { return r.version === studio.latest; })[0] ||
+      releases.slice().sort(function (a, b) { return compareVersions(b.version, a.version); })[0];
+    if (!latest) throw new Error("清单中没有 Studio 版本");
+    var p = safePath(latest.path);
+    var name = fileName(p) || "ArcDeckStudio-Setup.exe";
+    var isExe = /\.exe$/i.test(name);
+
+    $("studio-version").textContent = versionLabel(latest.version);
+    $("studio-size").textContent = fmtBytes(latest.bytes);
+    $("studio-download-label").textContent = isExe ? "下载 Setup.exe" : "下载绿色版 ZIP";
+    $("studio-file").textContent = name + " · " + fmtBytes(latest.bytes);
+    // Links are only armed by setDownloads(true) after the signature check.
+    $("studio-download").setAttribute("data-dl", p ? base + p : "");
+    $("studio-mirror").setAttribute("data-dl", p ? MIRROR_BASE + p : "");
+    $("studio-mirror").hidden = !p;
+    var sha = isSha(latest.sha256) ? latest.sha256 : "";
+    $("studio-sha").textContent = sha || "—";
+    $("studio-sha").title = sha;
+    $("hash-cmd").textContent = "Get-FileHash .\\" + name + " -Algorithm SHA256";
+
+    var list = $("changelog-list");
+    list.textContent = "";
+    var log = Array.isArray(latest.changelog) ? latest.changelog.filter(function (s) { return typeof s === "string" && s.trim(); }) : [];
+    if (!log.length) log = ["本版本暂无更新说明。"];
+    log.forEach(function (line) { list.appendChild(el("li", { text: line })); });
+    var meta = [versionLabel(latest.version)];
+    if (latest.forced === true) meta.push("强制更新");
+    if (typeof payload.seq === "number") meta.push("清单 #" + payload.seq);
+    $("changelog-meta").textContent = meta.join(" · ");
+  }
+
+  function fwItem(r, isLatest, base) {
+    var p = safePath(r.path);
+    var item = el("li", { className: "fw-item" + (isLatest ? " latest" : "") });
+    var row = el("div", { className: "fw-row" }, [
+      el("span", { className: "fw-version", text: versionLabel(r.version) }),
+      r.recommended === true ? el("span", { className: "pill pink", text: "★ 推荐" }) : (isLatest ? el("span", { className: "pill", text: "最新" }) : el("span", { className: "pill ghost", text: "历史" })),
+      el("span", { className: "fw-size", text: fmtBytes(r.bytes) })
+    ]);
+    if (p) row.appendChild(el("a", {
+      className: "btn small" + (isLatest ? " candy yellow" : ""), "data-dl": base + p, download: fileName(p),
+      "aria-disabled": "true", tabindex: "-1",
+      "aria-label": "下载 " + fileName(p), text: "⬇ 下载 UF2"
+    }));
+    item.appendChild(row);
+    var log = Array.isArray(r.changelog) ? r.changelog.filter(function (s) { return typeof s === "string" && s.trim(); }) : [];
+    if (log.length) {
+      var ul = el("ul", { className: "changelog compact" });
+      log.forEach(function (line) { ul.appendChild(el("li", { text: line })); });
+      item.appendChild(ul);
+    }
+    if (str(r.minStudioVersion)) item.appendChild(el("p", { className: "fw-min", text: "需 ArcDeck Studio " + versionLabel(r.minStudioVersion) + " 及以上在线刷写" }));
+    if (isSha(r.sha256)) {
+      item.appendChild(el("div", { className: "fw-sha" }, [
+        el("code", { title: r.sha256, text: "SHA-256 " + r.sha256 }),
+        el("button", { className: "btn small", type: "button", "data-copy": r.sha256, "aria-label": "复制 " + fileName(p) + " 的 SHA-256", text: "复制" })
+      ]));
+    }
+    return item;
+  }
+
+  function renderFirmware(payload, base) {
+    var fw = payload.firmware && typeof payload.firmware === "object" ? payload.firmware : {};
+    FW_TARGETS.forEach(function (target) {
+      var body = $("fw-" + target + "-body");
+      var pill = $("fw-" + target + "-latest");
+      body.textContent = "";
+      var list = (Array.isArray(fw[target]) ? fw[target] : []).filter(function (r) { return r && typeof r.version === "string"; })
+        .sort(function (a, b) { return compareVersions(b.version, a.version); });
+      if (!list.length) {
+        pill.textContent = "暂无";
+        body.appendChild(el("div", { className: "fw-empty", text: "暂未发布在线固件。" }));
+        return;
+      }
+      var latest = list.filter(function (r) { return r.recommended === true; })[0] || list[0];
+      var history = list.filter(function (r) { return r !== latest; });
+      pill.textContent = versionLabel(latest.version);
+      var ul = el("ul", { className: "fw-list" }, [fwItem(latest, true, base)]);
+      body.appendChild(ul);
+      if (history.length) {
+        var hl = el("ul", { className: "fw-list" });
+        history.forEach(function (r) { hl.appendChild(fwItem(r, false, base)); });
+        var det = el("details", { className: "fw-history" }, [
+          el("summary", { text: "历史版本（" + history.length + "）" }), hl
+        ]);
+        det.style.marginTop = "14px";
+        body.appendChild(det);
+      }
+    });
+  }
+
+  var renderGen = 0;
+  function render(result) {
+    var m = result.manifest, payload = m.payload;
+    var base = result.source.base;
+    var gen = ++renderGen;
+    setDownloads(false);
+    $("notice-wrap").textContent = "";
+    $("notice-wrap").hidden = true;
+    renderStudio(payload, base);
+    renderFirmware(payload, base);
+    if (result.source.name !== "primary")
+      addNotice("主站暂时无法访问，当前展示与下载均来自 GitHub 镜像（国内网络可能较慢）。", "info");
+    var exp = Date.parse(str(payload.expires));
+    if (isFinite(exp) && exp <= Date.now())
+      addNotice("该版本清单已过期，Studio 会拒绝它；请稍后刷新，或联系维护者重新签发。");
+    var footer = ["manifest keyId " + str(m.keyId || KEY_ID)];
+    if (typeof payload.seq === "number") footer.push("seq " + payload.seq);
+    if (isFinite(exp)) footer.push("有效期至 " + new Date(exp).toISOString().slice(0, 10));
+    $("footer-meta").textContent = footer.join(" · ");
+    setSigPill("pending", payload);
+    $("sig-status").textContent = "验签中…";
+    setState("ready");
+    verifySignature(m).then(function (state) {
+      if (gen !== renderGen) return;
+      setSigPill(state, payload);
+      // "unsupported" (no WebCrypto Ed25519) stays downloadable: Studio
+      // enforces the signature itself and the SHA-256 is shown for checking.
+      if (state === "bad") {
+        setDownloads(false);
+        addNotice("浏览器本地 Ed25519 验签未通过：清单可能被篡改或传输损坏，已禁用全部下载。请换用 GitHub 镜像或稍后重试。");
+      } else {
+        setDownloads(true);
+      }
+    });
+  }
+
+  var loading = false;
+  function start() {
+    if (loading) return;
+    loading = true;
+    renderGen++;
+    setDownloads(false);
+    setState("loading");
+    $("retry").disabled = true;
+    loadManifest().then(render).catch(function (errs) {
+      var detail = Array.isArray(errs) ? errs.join("；") : (errs && errs.message) || "未知错误";
+      $("error-detail").textContent = "读取 manifest.json 失败（" + detail + "）。请点「重新加载」，或从 GitHub 备用入口下载。";
+      setState("error");
+    }).then(function () {
+      loading = false;
+      $("retry").disabled = false;
+    });
+  }
+  $("retry").addEventListener("click", start);
+  start();
+})();
+</script>
+</body>
+</html>

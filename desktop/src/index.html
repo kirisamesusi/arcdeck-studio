@@ -35,7 +35,9 @@
             <path d="M17.5 5.2v3.2M15.9 6.8h3.2" />
           </svg>
         </button>
-        <div>ArcDeck Studio<span>触摸与按键控制台</span></div>
+        <div id="brand-logo" class="brand-logo">
+          ArcDeck Studio<span>触摸与按键控制台</span>
+        </div>
       </div>
       <nav aria-label="主导航">
         <button data-page="overview" class="selected" aria-current="page">
@@ -49,11 +51,15 @@
       </nav>
       <div class="header-actions">
         <!-- DEV_PREVIEW_START -->
+        <!-- Hidden for players; shown with ?dev=1, ?transport=mock or
+             localStorage["arcdeck-dev-preview"] = "1" (5 taps on the logo
+             toggle it at runtime). -->
         <div
           id="dev-preview-bar"
           class="dev-preview-bar"
           role="group"
           aria-label="临时测试预览切换"
+          hidden
         >
           <span class="dev-preview-label">预览</span>
           <button data-preview="real" aria-pressed="true">真实设备</button>
@@ -75,6 +81,7 @@
           aria-pressed="false"
           title="仅模拟预览：切换「有新版本」演练（不写设备）"
           disabled
+          hidden
         >
           演练更新
         </button>
@@ -107,6 +114,17 @@
             <span class="update-refresh-icon" aria-hidden="true">⟳</span>
           </button>
         </div>
+        <button
+          id="help-guide-btn"
+          type="button"
+          class="icon-button help-guide-btn"
+          title="上手手册与故障自查"
+          aria-label="上手手册与故障自查"
+          aria-haspopup="dialog"
+          aria-controls="help-guide-dialog"
+        >
+          <span class="help-guide-icon" aria-hidden="true">?</span>
+        </button>
       </div>
       <!-- Launch notice: slides out under the header without pushing the
            page (portrait: inside --portrait-visible-h). Auto-collapses to the
@@ -295,6 +313,17 @@
                   Level）。回车或取消焦点后自动保存生效；死区与增益在“参数与映射”。
                 </p>
               </div>
+              <button
+                id="field-check-open"
+                type="button"
+                class="field-check-entry"
+                aria-haspopup="dialog"
+                aria-controls="field-check-dialog"
+                title="滑星轨迹 + 毫秒延迟瀑布图，一眼看出断星、串扰与鬼触"
+              >
+                <span class="field-check-entry-icon" aria-hidden="true">✦</span
+                >实战体检
+              </button>
             </div>
             <div class="touch-action-row">
               <div
@@ -1387,6 +1416,29 @@
         </div>
       </section>
       <section id="page-advanced" class="page">
+        <article
+          id="field-check-card"
+          class="card field-check-card"
+          aria-labelledby="field-check-card-title"
+        >
+          <span class="field-check-card-icon" aria-hidden="true">✦</span>
+          <div class="field-check-card-copy">
+            <h2 id="field-check-card-title">舞萌实战体检</h2>
+            <p class="hint">
+              实时画出滑星轨迹与 34 区 + 8 键的毫秒瀑布图：断星、串扰、鬼触一眼可见，并估算按键与
+              A 区的同步差。
+            </p>
+          </div>
+          <button
+            id="field-check-open-adv"
+            type="button"
+            class="primary"
+            aria-haspopup="dialog"
+            aria-controls="field-check-dialog"
+          >
+            打开实战体检
+          </button>
+        </article>
         <div
           id="advanced-diagnostics"
           class="advanced-diagnostics"
@@ -2896,6 +2948,467 @@
       <h2 id="fw-flash-lock-title">请勿拔线</h2>
       <p id="fw-flash-lock-text">正在写入固件，完成重连验证前请不要拔线、断电或关闭 Studio。</p>
       <ol id="fw-flash-lock-stages" class="update-stages is-compact" aria-label="更新进度"></ol>
+    </dialog>
+    <!-- 舞萌实战体检: slide trail canvas + 3 s millisecond waterfall. Portrait:
+         stays inside --portrait-visible-h with a clear backdrop so the
+         physical touch circle below remains visible. -->
+    <dialog
+      id="field-check-dialog"
+      class="studio-dialog field-check-dialog"
+      aria-labelledby="field-check-title"
+      aria-describedby="field-check-desc"
+    >
+      <div class="card-heading fc-heading">
+        <div class="fc-title">
+          <span class="page-badge">实战体检</span>
+          <h2 id="field-check-title">滑星轨迹 &amp; 延迟瀑布图</h2>
+        </div>
+        <span id="fc-source" class="pill fc-source" data-tone="idle">等待数据</span>
+      </div>
+      <p id="field-check-desc" class="fc-desc">
+        像打歌一样拍、滑圆盘再按按键：左边看轨迹是否连贯、有没有莫名亮起的区；右边按毫秒排出最近
+        3 秒每一次按下与抬手。
+      </p>
+      <dl class="fc-stats">
+        <div class="fc-stat">
+          <dt>最短有效触发</dt>
+          <dd id="fc-stat-min">—</dd>
+        </div>
+        <div class="fc-stat">
+          <dt>按键 vs A 区同步差</dt>
+          <dd id="fc-stat-sync">—</dd>
+        </div>
+        <div class="fc-stat">
+          <dt>多区并发峰值</dt>
+          <dd id="fc-stat-peak">—</dd>
+        </div>
+        <div class="fc-stat">
+          <dt>疑似鬼触 / 抖动</dt>
+          <dd id="fc-stat-ghost">—</dd>
+        </div>
+      </dl>
+      <div class="fc-stage">
+        <figure class="fc-pane fc-trail-pane">
+          <figcaption>滑星轨迹 · 残影 1.5 s</figcaption>
+          <div class="fc-trail-wrap">
+            <canvas
+              id="fc-trail"
+              class="fc-canvas"
+              role="img"
+              aria-label="34 区滑星轨迹与触发热力"
+            ></canvas>
+          </div>
+        </figure>
+        <figure class="fc-pane fc-wf-pane">
+          <figcaption>事件瀑布 · 最近 3 s（毫秒刻度）</figcaption>
+          <div class="fc-wf-wrap">
+            <canvas
+              id="fc-waterfall"
+              class="fc-canvas"
+              role="img"
+              aria-label="34 区触摸与 8 键按下抬手时间条"
+            ></canvas>
+          </div>
+        </figure>
+      </div>
+      <p id="fc-hint" class="hint fc-hint" role="status">
+        连接设备后，在圆盘上拍、滑即可实时显示。
+      </p>
+      <div class="dialog-actions fc-actions">
+        <button id="fc-drill" type="button" aria-pressed="false" hidden>
+          自动演练
+        </button
+        ><button id="fc-reset" type="button">重置清空</button
+        ><button id="fc-close" type="button" class="primary">完成</button>
+      </div>
+    </dialog>
+    <!-- Candy Pop 图文上手手册 + 故障自查卡 (header "？" button). -->
+    <dialog
+      id="help-guide-dialog"
+      class="studio-dialog help-guide-dialog"
+      aria-labelledby="help-guide-title"
+    >
+      <div class="card-heading help-heading">
+        <div>
+          <span class="page-badge">上手手册</span>
+          <h2 id="help-guide-title">图文上手 &amp; 故障自查卡</h2>
+        </div>
+        <button
+          id="help-guide-x"
+          type="button"
+          class="icon-button help-guide-x"
+          title="关闭手册"
+          aria-label="关闭手册"
+        >
+          <span aria-hidden="true">×</span>
+        </button>
+      </div>
+      <div id="help-guide-tabs" class="help-tabs" role="tablist" aria-label="手册章节">
+        <button
+          id="help-tab-quick"
+          type="button"
+          role="tab"
+          data-help-tab="quick"
+          aria-selected="true"
+          aria-controls="help-panel-quick"
+        >
+          ① 快速上手</button
+        ><button
+          id="help-tab-ito"
+          type="button"
+          role="tab"
+          data-help-tab="ito"
+          aria-selected="false"
+          aria-controls="help-panel-ito"
+          tabindex="-1"
+        >
+          ② ITO 稳星与三模式</button
+        ><button
+          id="help-tab-calibrate"
+          type="button"
+          role="tab"
+          data-help-tab="calibrate"
+          aria-selected="false"
+          aria-controls="help-panel-calibrate"
+          tabindex="-1"
+        >
+          ③ 一键校准与零漂复位</button
+        ><button
+          id="help-tab-led"
+          type="button"
+          role="tab"
+          data-help-tab="led"
+          aria-selected="false"
+          aria-controls="help-panel-led"
+          tabindex="-1"
+        >
+          ④ LED 呼吸灯与故障色指南</button
+        ><button
+          id="help-tab-float"
+          type="button"
+          role="tab"
+          data-help-tab="float"
+          aria-selected="false"
+          aria-controls="help-panel-float"
+          tabindex="-1"
+        >
+          ⑤ 浮地 50Hz 与常见故障自查</button
+        ><button
+          id="help-tab-reader"
+          type="button"
+          role="tab"
+          data-help-tab="reader"
+          aria-selected="false"
+          aria-controls="help-panel-reader"
+          tabindex="-1"
+        >
+          ⑥ 读卡器与 1P/2P 绑定
+        </button>
+      </div>
+      <section
+        id="help-panel-quick"
+        class="help-panel"
+        role="tabpanel"
+        aria-labelledby="help-tab-quick"
+        tabindex="0"
+      >
+        <p class="help-lead">五步走完，就能开打。每一步都只点一个按钮。</p>
+        <ol class="help-cards">
+          <li class="help-card" data-tone="pink">
+            <span class="help-badge">1</span>
+            <div>
+              <strong>插线 · 连接</strong>
+              <p>
+                USB 插好手台，在右上角下拉框选管理接口，点「连接」。左侧胶囊变成「已连接」就成功了。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="mint">
+            <span class="help-badge">2</span>
+            <div>
+              <strong>看懂圆盘</strong>
+              <p>
+                「设备概览」的圆盘就是你的 34 个触摸区：手放上去哪块亮，就是哪块被识别。点一下某个区，可以直接改它的灵敏度（1～999，数字越小越容易触发）。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="sky">
+            <span class="help-badge">3</span>
+            <div>
+              <strong>一键适配 COM 口</strong>
+              <p>
+                「基础设置」→「一键适配舞萌 COM 口」：1P 触摸 COM3、灯光 COM21；2P 触摸 COM4、灯光
+                COM22。先关游戏再点。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="yellow">
+            <span class="help-badge">4</span>
+            <div>
+              <strong>应用 ≠ 保存</strong>
+              <p>
+                「应用」只是临时生效（写 RAM），重启就没了；确认手感后一定要点「保存」写进设备，断电才不丢。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="lavender">
+            <span class="help-badge">5</span>
+            <div>
+              <strong>开打前做个实战体检</strong>
+              <p>
+                概览右上角「实战体检」：拍一拍、滑一圈，轨迹连贯、没有乱亮的区，就可以放心上机了。
+              </p>
+            </div>
+          </li>
+        </ol>
+      </section>
+      <section
+        id="help-panel-ito"
+        class="help-panel"
+        role="tabpanel"
+        aria-labelledby="help-tab-ito"
+        tabindex="0"
+        hidden
+      >
+        <p class="help-lead">
+          Curva 手台在概览标题旁的下拉框里切换触摸模式。不知道选哪个？就用默认的「ITO 稳星」。
+        </p>
+        <ul class="help-cards">
+          <li class="help-card" data-tone="yellow">
+            <span class="help-badge">★</span>
+            <div>
+              <strong>ITO 稳星（推荐 · 出厂默认）</strong>
+              <p>
+                按下当帧立刻触发、零额外延迟；按住期间基线冻结，十几秒的长 Hold 也不会断；松手后干脆释放，不吃纵连。专治断星星、长按断条和静置自亮。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="sky">
+            <span class="help-badge">1.7</span>
+            <div>
+              <strong>经典增强 v1.7+1.8</strong>
+              <p>
+                原版框架 + 外圈 A/D 防回弹连点锁 + 空闲慢跟。习惯原版手感、想平滑过渡时用。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="mint">
+            <span class="help-badge">1.6</span>
+            <div>
+              <strong>经典 v1.6.1</strong>
+              <p>和原版固件完全一致。用来对比手感，或排查「是不是新算法的问题」。</p>
+            </div>
+          </li>
+        </ul>
+        <p class="help-tip">
+          <span class="help-tip-badge">小贴士</span>切换模式会即时生效；换完记得在实战体检里滑几圈，确认手感再保存。
+        </p>
+      </section>
+      <section
+        id="help-panel-calibrate"
+        class="help-panel"
+        role="tabpanel"
+        aria-labelledby="help-tab-calibrate"
+        tabindex="0"
+        hidden
+      >
+        <p class="help-lead">两个按钮解决九成「不灵 / 乱亮」：校准管灵敏度，零漂复位管基线。</p>
+        <ul class="help-cards">
+          <li class="help-card" data-tone="pink">
+            <span class="help-badge">校</span>
+            <div>
+              <strong>一键自动校准</strong>
+              <p>
+                概览「一键自动校准」：先双手离开面板让它测底噪，再按提示逐区按压。完成后只改测到的区，禁用的区保持不变。新机到手、换了贴膜或手套时做一次。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="mint">
+            <span class="help-badge">0</span>
+            <div>
+              <strong>零漂复位</strong>
+              <p>
+                某些区没人碰却一直亮、或明显变迟钝？点「零漂复位」，3 秒倒计时内双手离开面板，设备会在确认空载的 16 帧里重新取基线。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="lavender">
+            <span class="help-badge">±</span>
+            <div>
+              <strong>全局灵敏度糖果条</strong>
+              <p>
+                整体偏硬或偏软，用概览的「低 ←→ 高」糖果条一档一档调，比逐区改更快；单独改过某个区后糖果条会回到 0 档重新计。
+              </p>
+            </div>
+          </li>
+        </ul>
+        <p class="help-tip">
+          <span class="help-tip-badge">注意</span>校准和零漂复位期间手不要放在面板上，也不要在游戏运行中操作。
+        </p>
+      </section>
+      <section
+        id="help-panel-led"
+        class="help-panel"
+        role="tabpanel"
+        aria-labelledby="help-tab-led"
+        tabindex="0"
+        hidden
+      >
+        <p class="help-lead">开机或校准时看手台灯环的颜色，就知道它在干嘛。</p>
+        <ul class="help-cards help-led-cards">
+          <li class="help-card">
+            <span class="help-led" data-led="white" aria-hidden="true"></span>
+            <div>
+              <strong>白色慢呼吸 · 正在校准</strong>
+              <p>设备在测空载基线，请把手拿开，等它自己结束。</p>
+            </div>
+          </li>
+          <li class="help-card">
+            <span class="help-led" data-led="green" aria-hidden="true"></span>
+            <div>
+              <strong>绿色亮 2.5 秒 · 就绪</strong>
+              <p>校准成功，灯光随后交还给游戏，可以直接开打。</p>
+            </div>
+          </li>
+          <li class="help-card">
+            <span class="help-led" data-led="amber" aria-hidden="true"></span>
+            <div>
+              <strong>琥珀色双闪 · 故障区</strong>
+              <p>
+                闪的那几个灯位对应的区不稳定，设备正在自动重试。多半是手没拿开、线松或浮地，见 ⑤ 自查。
+              </p>
+            </div>
+          </li>
+          <li class="help-card">
+            <span class="help-led" data-led="red" aria-hidden="true"></span>
+            <div>
+              <strong>红色呼吸 · 无参考</strong>
+              <p>
+                设备里还没有可信的空载参考，而且这次校准没成功，触摸暂时停用。松手后在概览点「零漂复位」重新校准即可。
+              </p>
+            </div>
+          </li>
+        </ul>
+      </section>
+      <section
+        id="help-panel-float"
+        class="help-panel"
+        role="tabpanel"
+        aria-labelledby="help-tab-float"
+        tabindex="0"
+        hidden
+      >
+        <p class="help-lead">
+          对照症状找原因。大部分问题在「高级设置 → ITO 健康状态」做一次 10 秒空载体检就能定位。
+        </p>
+        <ul class="help-cards help-faq">
+          <li class="help-card" data-tone="yellow">
+            <span class="help-badge">⚡</span>
+            <div>
+              <strong>很多区一起乱跳 → 浮地 50Hz</strong>
+              <p>
+                电脑或机台用了两脚插头、没接地线，市电 50Hz 干扰串进触摸。换三孔接地插座，或把机壳 / 电脑外壳接地即可。健康卡会直接提示「浮地」。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="pink">
+            <span class="help-badge">✂</span>
+            <div>
+              <strong>滑星中间断一截 → 断星</strong>
+              <p>
+                实战体检里轨迹线在某个区断开：把那个区的灵敏度数字调小一点，或做一次一键校准；仍然断就检查该区导电布与焊点。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="lavender">
+            <span class="help-badge">⇄</span>
+            <div>
+              <strong>按 A 区，隔壁也亮 → 串扰</strong>
+              <p>
+                健康卡的「串扰箭头」超过 70% 就要理线：排线别和电源线并行，飞线尽量短。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="mint">
+            <span class="help-badge">👻</span>
+            <div>
+              <strong>没人碰却闪一下 → 鬼触</strong>
+              <p>
+                瀑布图里出现极短的琥珀色细条：先做零漂复位，再检查是否有金属物件、潮湿或线材贴着面板。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="sky">
+            <span class="help-badge">⏱</span>
+            <div>
+              <strong>按键和触摸不同步</strong>
+              <p>
+                实战体检的「按键 vs A 区同步差」长期超过 ±10 ms，可到「基础设置 → 输入延迟」用节拍器自测一键套用推荐值。
+              </p>
+            </div>
+          </li>
+        </ul>
+      </section>
+      <section
+        id="help-panel-reader"
+        class="help-panel"
+        role="tabpanel"
+        aria-labelledby="help-tab-reader"
+        tabindex="0"
+        hidden
+      >
+        <p class="help-lead">两台手台一起用时，先分清 1P / 2P，再适配端口，游戏才不会认错。</p>
+        <ul class="help-cards">
+          <li class="help-card" data-tone="pink">
+            <span class="help-badge">P</span>
+            <div>
+              <strong>设定 1P / 2P</strong>
+              <p>
+                「参数与映射」→「玩家角色」选 1P 或 2P，保存后重启手台生效。两台都是 1P 时，概览会弹出「一键切换 2P 向导」，拍一下要做 2P 的那台即可。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="sky">
+            <span class="help-badge">C</span>
+            <div>
+              <strong>适配端口</strong>
+              <p>
+                角色定好后到「基础设置」点「应用适配」。读卡器：1P → COM1，2P → COM2；被电脑自带串口占用时会自动让位到 COM30 以上。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="yellow">
+            <span class="help-badge">卡</span>
+            <div>
+              <strong>测试读卡</strong>
+              <p>
+                「读卡器」页把卡放到读卡区，就能看到卡片类型与卡号（只显示部分）。刷卡记录只留在本次打开的 Studio 里，不会保存。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="mint">
+            <span class="help-badge">⇆</span>
+            <div>
+              <strong>Aime 模式 / 串口直通</strong>
+              <p>
+                平时用「Aime 读卡器模式」；要用写卡工具时切「PN532 串口直通」。重启手台会自动回到 Aime 模式。
+              </p>
+            </div>
+          </li>
+          <li class="help-card" data-tone="lavender">
+            <span class="help-badge">⛓</span>
+            <div>
+              <strong>PRIME 散件绑定</strong>
+              <p>
+                PRIME 触摸板和按键主控是分开的板子时，按「基础设置」里的配对引导摸一下面板，把两块板绑成同一台手台。
+              </p>
+            </div>
+          </li>
+        </ul>
+      </section>
+      <div class="dialog-actions">
+        <button id="help-guide-close" type="button" class="primary">知道了</button>
+      </div>
     </dialog>
     <script src="ui-model.js"></script>
     <script src="color-model.js"></script>

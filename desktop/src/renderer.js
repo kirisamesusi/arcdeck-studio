@@ -529,7 +529,9 @@ function updateControls() {
   /* DEV_PREVIEW_START */
   document
     .querySelectorAll("#dev-preview-bar button")
-    .forEach((b) => (b.disabled = busy || primeFlashing || !!onlineUpdate.active));
+    .forEach(
+      (b) => (b.disabled = busy || primeFlashing || !!onlineUpdate.active || devPreviewLocked()),
+    );
   /* DEV_PREVIEW_END */
   renderReader();
   renderOnlineUpdate();
@@ -582,6 +584,7 @@ function updatePrimeStream(forceStop = false) {
     !last?.game &&
     !document.hidden &&
     (!!primeTest ||
+      fieldCheckActive() ||
       ((page === "overview" || page === "config" || meter.active) &&
         (meter.active || Date.now() - lastInteraction < PRIME_IDLE_MS))) &&
     Date.now() - primeStreamFailed > PRIME_RETRY_MS;
@@ -2711,6 +2714,7 @@ function onPrimeLevels(frame) {
     const aDown = !!frame.active?.slice(0, 8).some(Boolean);
     onMeterTouchFrame(aDown, performance.now());
   }
+  if (fieldCheckActive()) fieldCheckFromPrime(frame);
   if (!wasFresh) renderDeck();
 }
 function renderPrimeLevels() {
@@ -5286,21 +5290,24 @@ function render(s) {
 // tap window is cut at the real seq break, not at the start of the batch. A
 // break with no frame to carry it (stream lost, empty batch) marks the next
 // collected frame.
+// Returns the ingest result ({ frames (new, seq-deduped), available }) so the
+// 实战体检 can sample the same 20 ms windows.
 function ingestCurvaStream(stream) {
   const r = M.curvaStreamIngest(curvaStreamState, stream);
   curvaStreamState = r.state;
   const sink = curvaStreamSink;
-  if (!sink) return;
+  if (!sink) return r;
   const lost = sink.available && !r.available;
   if (r.reset || lost) sink.breaks++;
   if (lost || (r.reset && !r.frames.some((f) => f.gapBefore))) sink.pendingBreak = true;
   sink.available = r.available;
-  if (sink.frames.length >= 30000 || !r.frames.length) return;
+  if (sink.frames.length >= 30000 || !r.frames.length) return r;
   if (sink.pendingBreak) {
     r.frames[0].gapBefore = true;
     sink.pendingBreak = false;
   }
   sink.frames.push(...r.frames);
+  return r;
 }
 // Take the stream frames collected since the last call; `reset` reports a
 // break (gap / reconnect / stream lost) in between. A break still pending
@@ -5325,7 +5332,7 @@ function snapshot(s) {
   received = Date.now();
   last = s;
   render(s);
-  if (backend === "curva") ingestCurvaStream(s.curvaStream);
+  const curvaStreamBatch = backend === "curva" ? ingestCurvaStream(s.curvaStream) : null;
   if (primeTest?.curva) renderCurvaTestLevels();
   renderDeck();
   if (meter.active) {
@@ -5336,6 +5343,7 @@ function snapshot(s) {
     }
     onMeterButtonFrame(!!(s.buttons & 0xff), nowMs);
   }
+  if (fieldCheckActive()) fieldCheckFromSnapshot(s, curvaStreamBatch);
   if (curvaFrameWaiter) {
     const w = curvaFrameWaiter;
     curvaFrameWaiter = null;
@@ -6373,7 +6381,9 @@ document
     btn.addEventListener("click", () => choosePage(btn.dataset.page)),
   );
 /* DEV_PREVIEW_START */
-let previewMode = "real";
+// `?transport=mock` pins a simulated backend: the bar highlights that one
+// (not 真实设备) and its buttons stay locked.
+let previewMode = M.devPreviewLockedMode(window.location.search) ?? "real";
 let drillOffers = ["update-available", "update-verify-fail", "update-reconnect-timeout"]
   .includes(new URLSearchParams(window.location.search).get("scenario"));
 function resetPreviewUpdates() {
@@ -6466,17 +6476,557 @@ $("dev-update-drill").addEventListener("click", () => {
   void checkOnlineUpdate();
 });
 renderPreviewBar();
-if (new URLSearchParams(window.location.search).get("transport") === "mock") {
-  $("dev-preview-bar").hidden = true;
-} else {
-  document.querySelectorAll("#dev-preview-bar button").forEach((btn) =>
-    btn.addEventListener("click", () => {
-      if (busy || btn.dataset.preview === previewMode) return;
-      run(() => switchPreview(btn.dataset.preview));
-    }),
-  );
+// `?transport=mock` pins the backend in the URL: the bar (and 演练更新) is
+// shown, but its mode buttons stay disabled (see controls()).
+function devPreviewLocked() {
+  return new URLSearchParams(window.location.search).get("transport") === "mock";
 }
+document.querySelectorAll("#dev-preview-bar button").forEach((btn) =>
+  btn.addEventListener("click", () => {
+    if (busy || devPreviewLocked() || btn.dataset.preview === previewMode) return;
+    run(() => switchPreview(btn.dataset.preview));
+  }),
+);
+if (devPreviewLocked())
+  document
+    .querySelectorAll("#dev-preview-bar button")
+    .forEach((b) => (b.title = "地址栏已固定 transport=mock，去掉该参数后才能切换预览"));
+// Players never see the bar: only `?dev=1`, `?transport=mock` or
+// localStorage["arcdeck-dev-preview"] = "1"; five quick taps on the header
+// logo toggle it (and persist the choice).
+let devPreviewShown = false,
+  devLogoTaps = [];
+function readDevPreviewFlag() {
+  try {
+    return localStorage.getItem(M.DEV_PREVIEW_KEY);
+  } catch {
+    return null;
+  }
+}
+function applyDevPreview() {
+  $("dev-preview-bar").hidden = !devPreviewShown;
+  $("dev-update-drill").hidden = !devPreviewShown;
+}
+devPreviewShown = M.devPreviewWanted(window.location.search, readDevPreviewFlag());
+applyDevPreview();
+function setDevPreviewShown(on) {
+  devPreviewShown = on;
+  try {
+    if (on) localStorage.setItem(M.DEV_PREVIEW_KEY, "1");
+    else localStorage.removeItem(M.DEV_PREVIEW_KEY);
+  } catch {}
+  applyDevPreview();
+  toast(on ? "已显示开发预览条（再连点 5 次 Logo 隐藏）" : "已隐藏开发预览条");
+}
+$("brand-logo").addEventListener("click", () => {
+  const tap = M.devPreviewTap(devLogoTaps, performance.now());
+  devLogoTaps = tap.taps;
+  if (!tap.fire) return;
+  // Never strand a player inside a simulated device with no switch visible:
+  // hiding from a simulated preview first switches back to the real device,
+  // and only hides the bar once that switch succeeded. While busy (run()
+  // would refuse) the bar stays and the player is told to retry.
+  if (devPreviewShown && previewMode !== "real" && !devPreviewLocked()) {
+    if (busy || onlineUpdate.active || primeFlashing) {
+      toast("正在操作中，预览条暂不隐藏：请等当前操作完成后再连点 5 次 Logo", true);
+      return;
+    }
+    run(async () => {
+      await switchPreview("real");
+      setDevPreviewShown(false);
+    });
+    return;
+  }
+  setDevPreviewShown(!devPreviewShown);
+});
 /* DEV_PREVIEW_END */
+
+/* ---------- 舞萌实战体检: slide trails + 3 s millisecond waterfall ---------- */
+// Pure bookkeeping lives in ui-model (fieldCheck*); this block only feeds
+// frames (Curva snapshot.active / PRIME 0xC1 active[] / snapshot.buttons),
+// plays the mock-only drill and paints two canvases at display refresh.
+const FIELD_CHECK_STALE_MS = 600;
+const fieldCheck = {
+  state: M.fieldCheckCreate(),
+  raf: 0,
+  drill: null, // { script, t0, pos } while the built-in drill plays
+  // performance.now() of the last real touch / key frame — two separate
+  // clocks, so a stalled touch stream is released at its own last frame.
+  touchAt: 0,
+  keysAt: 0,
+  // Curva 300 Hz stream → touch (M.fieldCheckStream*); streamAt = last
+  // snapshot whose 20 ms windows were sampled (drives the 采样口径 label).
+  stream: M.fieldCheckStreamCreate(),
+  streamAt: -Infinity,
+  paths: null, // Path2D per zone in the 900×900 topology space
+  palette: null,
+  paletteTheme: "",
+  uiAt: 0,
+  sourceKey: "",
+};
+// Hoisted: updatePrimeStream / snapshot hooks may ask before this block runs.
+function fieldCheckActive() {
+  return !!document.getElementById("field-check-dialog")?.open;
+}
+function fieldCheckFeed(frame, now = performance.now()) {
+  if (fieldCheck.drill) return;
+  M.fieldCheckIngest(fieldCheck.state, frame, now);
+  if (frame.touch) fieldCheck.touchAt = now;
+  if (frame.keys !== undefined) fieldCheck.keysAt = now;
+}
+// Raw Curva trigger thresholds of the running config (null = not read yet).
+function fieldCheckThresholds() {
+  const t = config?.threshold;
+  return Array.isArray(t) && t.length === M.FIELD_CHECK_TOUCH ? t : null;
+}
+// P1: with the 300 Hz stream, every 20 ms window since the last snapshot is
+// fed first (short taps that fall between two ~65 ms snapshots still count),
+// then the snapshot frame (active[] OR stream-raised zones) at `now`.
+function fieldCheckFromSnapshot(s, stream = null) {
+  if (fieldCheck.drill) return;
+  const now = performance.now(),
+    frame = {};
+  if (caps.has("touch-curva") && Array.isArray(s.active)) {
+    const thresholds = fieldCheckThresholds();
+    if (stream?.available && thresholds) {
+      fieldCheck.streamAt = now;
+      for (const w of M.fieldCheckStreamFrames(
+        fieldCheck.stream,
+        fieldCheck.state.touch,
+        stream.frames,
+        thresholds,
+        now,
+      ))
+        M.fieldCheckIngest(fieldCheck.state, { touch: w.touch }, w.t);
+      frame.touch = M.fieldCheckStreamMerge(fieldCheck.stream, s.active);
+    } else {
+      fieldCheck.stream = M.fieldCheckStreamCreate();
+      frame.touch = s.active;
+    }
+  }
+  if (!caps.has("no-keys") && Number.isInteger(s.buttons)) frame.keys = s.buttons & 0xff;
+  if (frame.touch || frame.keys !== undefined) fieldCheckFeed(frame, now);
+}
+function fieldCheckFromPrime(frame) {
+  if (Array.isArray(frame?.active)) fieldCheckFeed({ touch: frame.active });
+}
+// A stream that stops (unplug, game takes the board, PRIME idle) must not
+// leave presses "held" forever: release them at the last time they were seen.
+// Touch and keys each use their own last-arrival time (and the model clamps
+// each part separately), so key frames that keep arriving on a combo board
+// never push a stalled touch release later.
+function releaseStaleFieldCheck(now) {
+  const st = fieldCheck.state;
+  if (now - fieldCheck.touchAt > FIELD_CHECK_STALE_MS && st.touch.some(Boolean)) {
+    M.fieldCheckIngest(st, { touch: new Array(M.FIELD_CHECK_TOUCH).fill(false) }, fieldCheck.touchAt);
+    fieldCheck.stream = M.fieldCheckStreamCreate();
+  }
+  if (now - fieldCheck.keysAt > FIELD_CHECK_STALE_MS && st.keys)
+    M.fieldCheckIngest(st, { keys: 0 }, fieldCheck.keysAt);
+}
+// Replays every drill edge exactly at its scripted ms, looping forever.
+function stepFieldCheckDrill(now) {
+  const d = fieldCheck.drill,
+    loop = M.FIELD_CHECK_DRILL_MS,
+    rel = now - d.t0;
+  if (rel - d.pos > 2 * loop) {
+    // Tab was hidden (rAF paused): jump to the current loop, all released.
+    d.pos = Math.floor(rel / loop) * loop;
+    M.fieldCheckIngest(
+      fieldCheck.state,
+      { touch: new Array(M.FIELD_CHECK_TOUCH).fill(false), keys: 0 },
+      d.t0 + d.pos,
+    );
+  }
+  while (d.pos < rel) {
+    const base = Math.floor(d.pos / loop) * loop,
+      from = d.pos - base,
+      to = Math.min(rel - base, loop);
+    for (const edge of M.fieldCheckDrillEdges(d.script, from, to))
+      M.fieldCheckIngest(fieldCheck.state, M.fieldCheckDrillFrame(d.script, edge), d.t0 + base + edge);
+    d.pos = base + to;
+  }
+}
+function resetFieldCheck() {
+  fieldCheck.state = M.fieldCheckCreate();
+  fieldCheck.stream = M.fieldCheckStreamCreate();
+  fieldCheck.streamAt = -Infinity;
+  if (fieldCheck.drill)
+    fieldCheck.drill = { script: fieldCheck.drill.script, t0: performance.now(), pos: 0 };
+  fieldCheck.uiAt = 0;
+  fieldCheck.sourceKey = "";
+}
+function setFieldCheckDrill(on) {
+  fieldCheck.drill = on ? { script: M.fieldCheckDrillScript(), t0: performance.now(), pos: 0 } : null;
+  resetFieldCheck();
+  $("fc-drill").setAttribute("aria-pressed", String(on));
+  text("fc-drill", on ? "停止演练" : "自动演练");
+}
+// Colours come from CSS custom properties so Candy Pop / dark stay in CSS.
+function fieldCheckPalette() {
+  const theme = document.documentElement.dataset.theme || "light";
+  if (fieldCheck.palette && fieldCheck.paletteTheme === theme) return fieldCheck.palette;
+  const cs = getComputedStyle($("field-check-dialog")),
+    v = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
+  fieldCheck.paletteTheme = theme;
+  fieldCheck.palette = {
+    disc: v("--fc-disc", "#fffdf9"),
+    zone: v("--fc-zone", "#f8f3ea"),
+    zoneLine: v("--fc-zone-line", "#d9ccb6"),
+    heat: v("--fc-heat", "#ff4f93"),
+    trail: v("--fc-trail", "#7c5cff"),
+    text: v("--fc-text", "#2b2438"),
+    muted: v("--fc-muted", "#6b6280"),
+    grid: v("--fc-grid", "#e4d7c1"),
+    gridMinor: v("--fc-grid-minor", "#f3ebdd"),
+    zebra: v("--fc-zebra", "#fbf6ee"),
+    ghost: v("--fc-ghost", "#f59e0b"),
+    group: {
+      A: v("--fc-a", "#ff8fb8"),
+      B: v("--fc-b", "#c3b0ff"),
+      C: v("--fc-c", "#ffd34d"),
+      D: v("--fc-d", "#8ccbff"),
+      E: v("--fc-e", "#7ce3c6"),
+      K: v("--fc-k", "#ffb894"),
+    },
+  };
+  return fieldCheck.palette;
+}
+const fieldCheckGroup = (ch) =>
+  ch >= M.FIELD_CHECK_TOUCH ? "K" : ch < 8 ? "A" : ch < 16 ? "B" : ch < 18 ? "C" : ch < 26 ? "D" : "E";
+function fieldCheckCanvas(id) {
+  const canvas = $(id),
+    w = canvas.clientWidth,
+    h = canvas.clientHeight;
+  if (!w || !h) return null;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3),
+    pw = Math.round(w * dpr),
+    ph = Math.round(h * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) {
+    canvas.width = pw;
+    canvas.height = ph;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+const FC_FONT = '"Noto Sans SC", "Microsoft YaHei", sans-serif';
+function drawFieldCheckTrail(now) {
+  const c = fieldCheckCanvas("fc-trail");
+  if (!c) return;
+  const { ctx, w, h } = c,
+    pal = fieldCheckPalette(),
+    regions = window.ArcDeckTopology.regions,
+    size = Math.min(w, h),
+    scale = size / 900;
+  fieldCheck.paths ??= regions.map((r) => new Path2D(r.path));
+  const { heat, points, links } = M.fieldCheckTrail(fieldCheck.state, now);
+  ctx.save();
+  ctx.translate((w - size) / 2, (h - size) / 2);
+  ctx.scale(scale, scale);
+  ctx.beginPath();
+  ctx.arc(450, 450, 412, 0, Math.PI * 2);
+  ctx.fillStyle = pal.disc;
+  ctx.fill();
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = pal.zoneLine;
+  ctx.stroke();
+  fieldCheck.paths.forEach((path, i) => {
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = pal.zone;
+    ctx.fill(path);
+    if (heat[i] > 0) {
+      ctx.globalAlpha = 0.18 + 0.82 * heat[i];
+      ctx.fillStyle = pal.heat;
+      ctx.fill(path);
+    }
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = pal.zoneLine;
+    ctx.stroke(path);
+  });
+  ctx.lineCap = "round";
+  ctx.strokeStyle = pal.trail;
+  for (const link of links) {
+    const [x0, y0] = regions[link.from].label,
+      [x1, y1] = regions[link.to].label;
+    ctx.globalAlpha = link.alpha;
+    ctx.lineWidth = 8 + 16 * link.alpha;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+  }
+  ctx.fillStyle = pal.trail;
+  for (const p of points) {
+    const [x, y] = regions[p.zone].label;
+    ctx.globalAlpha = p.alpha;
+    ctx.beginPath();
+    ctx.arc(x, y, 10 + 14 * p.alpha, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = pal.text;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `600 30px Fredoka, ${FC_FONT}`;
+  for (const r of regions) ctx.fillText(r.name, r.label[0], r.label[1]);
+  ctx.restore();
+}
+function drawFieldCheckWaterfall(now) {
+  const c = fieldCheckCanvas("fc-waterfall");
+  if (!c) return;
+  const { ctx, w, h } = c,
+    pal = fieldCheckPalette(),
+    win = M.FIELD_CHECK_WINDOW_MS,
+    rows = M.FIELD_CHECK_CHANNELS,
+    labelW = 30,
+    axisH = 18,
+    plotW = Math.max(1, w - labelW - 6),
+    rowH = (h - axisH) / rows,
+    x = (age) => labelW + plotW * (1 - age / win);
+  for (let ch = 1; ch < rows; ch += 2) {
+    ctx.fillStyle = pal.zebra;
+    ctx.fillRect(labelW, ch * rowH, plotW, rowH);
+  }
+  // Time grid: 100 ms minor, 500 ms major with labels ("现在" = right edge).
+  ctx.font = `500 10px "DM Mono", ${FC_FONT}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (let age = 0; age <= win; age += 100) {
+    const gx = Math.round(x(age)) + 0.5,
+      major = age % 500 === 0;
+    ctx.strokeStyle = major ? pal.grid : pal.gridMinor;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(gx, 0);
+    ctx.lineTo(gx, h - axisH);
+    ctx.stroke();
+    if (major) {
+      ctx.fillStyle = pal.muted;
+      const label = age ? `-${(age / 1000).toFixed(1)}s` : "现在";
+      ctx.textAlign = age === 0 ? "right" : age === win ? "left" : "center";
+      ctx.fillText(label, age === 0 ? gx + 4 : gx, h - axisH / 2);
+    }
+  }
+  // Group separators between A | B | C | D | E | keys.
+  ctx.strokeStyle = pal.grid;
+  for (const ch of [8, 16, 18, 26, 34]) {
+    const gy = Math.round(ch * rowH) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, gy);
+    ctx.lineTo(labelW + plotW, gy);
+    ctx.stroke();
+  }
+  const fs = Math.max(7, Math.min(10, rowH - 1)),
+    every = rowH >= 7 ? 1 : 2;
+  ctx.font = `600 ${fs}px "DM Mono", ${FC_FONT}`;
+  ctx.textAlign = "right";
+  for (let ch = 0; ch < rows; ch += every) {
+    ctx.fillStyle = ch >= M.FIELD_CHECK_TOUCH ? pal.text : pal.muted;
+    ctx.fillText(M.fieldCheckChannelName(ch, names), labelW - 4, ch * rowH + rowH / 2);
+  }
+  ctx.textAlign = "left";
+  for (const bar of M.fieldCheckBars(fieldCheck.state, now)) {
+    const x0 = x(bar.startAge),
+      x1 = x(bar.endAge),
+      bw = Math.max(2, x1 - x0),
+      y = bar.ch * rowH;
+    if (bar.ghost) {
+      ctx.fillStyle = pal.ghost;
+      ctx.fillRect(x0 - 1, y, Math.max(3, bw), rowH);
+      continue;
+    }
+    ctx.fillStyle = pal.group[fieldCheckGroup(bar.ch)];
+    ctx.globalAlpha = bar.live ? 1 : 0.85;
+    ctx.fillRect(x0, y + 1, bw, Math.max(1, rowH - 2));
+    ctx.globalAlpha = 1;
+    if (bar.live) {
+      ctx.fillStyle = pal.text;
+      ctx.fillRect(x1 - 2, y + 1, 2, Math.max(1, rowH - 2));
+    }
+    if (bw > 38 && rowH >= 8) {
+      ctx.fillStyle = pal.text;
+      ctx.fillText(bar.durationMs + "ms", x0 + 3, y + rowH / 2);
+    }
+  }
+}
+function renderFieldCheckStats() {
+  const st = M.fieldCheckStats(fieldCheck.state),
+    any = st.touches + st.keyPresses > 0;
+  const min = [
+    st.minTouchMs !== null && `触摸 ${st.minTouchMs} ms`,
+    st.minKeyMs !== null && `按键 ${st.minKeyMs} ms`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  text("fc-stat-min", min || "—");
+  text(
+    "fc-stat-sync",
+    st.syncPairs ? `${M.fieldCheckSyncText(st.syncMs)} · ${st.syncPairs} 对` : "—",
+  );
+  text("fc-stat-peak", any ? `${st.peakConcurrent} 区（当前 ${st.concurrent}）` : "—");
+  text("fc-stat-ghost", any ? `${st.ghostCount} 次` : "—");
+  $("fc-stat-sync").parentElement.dataset.warn = String(
+    st.syncMs !== null && Math.abs(st.syncMs) > 10,
+  );
+  $("fc-stat-ghost").parentElement.dataset.warn = String(st.ghostCount > 0);
+}
+function renderFieldCheckSource(now) {
+  let tone, label, hint;
+  if (fieldCheck.drill) {
+    tone = "drill";
+    label = "模拟演练";
+    hint = "演练循环：外圈滑星 → 按键 / A 区同步 → 穿心滑 → 四区齐按 → 一次 10 ms 鬼触。";
+  } else if (!connected) {
+    tone = "off";
+    label = "未连接";
+    hint =
+      "连接设备后，在圆盘上拍、滑即可实时显示。" +
+      (api.kind === "mock" ? "也可以先点「自动演练」看看效果。" : "");
+  } else if (last?.game) {
+    tone = "idle";
+    label = "游戏运行中";
+    hint = "游戏正在使用手台，退出游戏后再体检。";
+  } else if (now - Math.max(fieldCheck.touchAt, fieldCheck.keysAt) < FIELD_CHECK_STALE_MS) {
+    // 采样口径 is spelled out: 20 ms firmware windows vs ~65 ms snapshots.
+    const streamed = backend === "curva" && now - fieldCheck.streamAt < FIELD_CHECK_STALE_MS;
+    tone = "live";
+    label =
+      "实时 · " +
+      (Caps.LABELS[backend] || backend) +
+      (streamed ? " · 20 ms 窗口" : backend === "curva" ? " · 快照约 65 ms" : "");
+    hint =
+      "像打歌一样拍、滑：轨迹残影 1.5 秒，瀑布图保留最近 3 秒；琥珀色细条 = 疑似鬼触。" +
+      (streamed
+        ? "采样口径：触摸按固件 300Hz 流的 20 ms 窗口峰值（达到触发阈值即记一次，快照之间的短触也不漏），时长精度 20 ms；按键按约 65 ms 快照。"
+        : backend === "curva"
+          ? "采样口径：按约 65 ms 状态快照，短于一帧的轻触可能漏记（固件未带 300Hz 流或尚未读到阈值）。"
+          : "采样口径：按设备上报的实时帧逐帧记录。");
+  } else {
+    tone = "idle";
+    label = "等待数据";
+    hint = "还没收到实时帧：确认已连接触摸，或稍等片刻。";
+  }
+  const key = tone + label + hint;
+  if (key === fieldCheck.sourceKey) return;
+  fieldCheck.sourceKey = key;
+  $("fc-source").dataset.tone = tone;
+  text("fc-source", label);
+  text("fc-hint", hint);
+}
+function fieldCheckFrame() {
+  fieldCheck.raf = 0;
+  if (!fieldCheckActive()) return;
+  const now = performance.now();
+  if (fieldCheck.drill) stepFieldCheckDrill(now);
+  else releaseStaleFieldCheck(now);
+  drawFieldCheckTrail(now);
+  drawFieldCheckWaterfall(now);
+  if (now - fieldCheck.uiAt >= 120) {
+    fieldCheck.uiAt = now;
+    renderFieldCheckStats();
+    renderFieldCheckSource(now);
+  }
+  fieldCheck.raf = requestAnimationFrame(fieldCheckFrame);
+}
+function openFieldCheck() {
+  const dialog = $("field-check-dialog");
+  if (dialog.open || onlineUpdate.active) return;
+  fieldCheck.drill = null;
+  $("fc-drill").hidden = api.kind !== "mock";
+  $("fc-drill").setAttribute("aria-pressed", "false");
+  text("fc-drill", "自动演练");
+  resetFieldCheck();
+  dialog.showModal();
+  updatePrimeStream();
+  if (!fieldCheck.raf) fieldCheck.raf = requestAnimationFrame(fieldCheckFrame);
+}
+function closeFieldCheck() {
+  const dialog = $("field-check-dialog");
+  if (dialog.open) dialog.close();
+}
+for (const id of ["field-check-open", "field-check-open-adv"])
+  $(id).addEventListener("click", openFieldCheck);
+$("fc-close").addEventListener("click", closeFieldCheck);
+$("fc-reset").addEventListener("click", () => {
+  resetFieldCheck();
+  renderFieldCheckStats();
+  toast(fieldCheck.drill ? "已清空，演练从头开始" : "已清空实战体检记录");
+});
+$("fc-drill").addEventListener("click", () => {
+  if (api.kind !== "mock") return;
+  setFieldCheckDrill(!fieldCheck.drill);
+});
+$("field-check-dialog").addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  event.preventDefault();
+  closeFieldCheck();
+});
+$("field-check-dialog").addEventListener("close", () => {
+  if (fieldCheck.raf) cancelAnimationFrame(fieldCheck.raf);
+  fieldCheck.raf = 0;
+  fieldCheck.drill = null;
+  updatePrimeStream();
+});
+
+/* ---------- 图文上手手册 + 故障自查卡 (6 tabs) ---------- */
+const HELP_TAB_IDS = M.HELP_GUIDE_TABS.map((tab) => tab.id);
+const HELP_TAB_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]);
+let helpTab = HELP_TAB_IDS[0];
+function selectHelpTab(id, focus = false) {
+  helpTab = HELP_TAB_IDS.includes(id) ? id : HELP_TAB_IDS[0];
+  for (const tid of HELP_TAB_IDS) {
+    const tab = $("help-tab-" + tid),
+      on = tid === helpTab;
+    tab.setAttribute("aria-selected", String(on));
+    tab.tabIndex = on ? 0 : -1;
+    $("help-panel-" + tid).hidden = !on;
+  }
+  if (focus) $("help-tab-" + helpTab).focus();
+}
+function openHelpGuide(tab = helpTab) {
+  const dialog = $("help-guide-dialog");
+  selectHelpTab(tab);
+  if (!dialog.open) dialog.showModal();
+  $("help-tab-" + helpTab).focus();
+}
+function closeHelpGuide() {
+  const dialog = $("help-guide-dialog");
+  if (dialog.open) dialog.close();
+}
+$("help-guide-btn").addEventListener("click", () => openHelpGuide());
+for (const id of ["help-guide-x", "help-guide-close"])
+  $(id).addEventListener("click", closeHelpGuide);
+$("help-guide-tabs").addEventListener("click", (event) => {
+  const tab = event.target.closest("[data-help-tab]");
+  if (tab) selectHelpTab(tab.dataset.helpTab);
+});
+$("help-guide-tabs").addEventListener("keydown", (event) => {
+  if (!HELP_TAB_KEYS.has(event.key)) return;
+  event.preventDefault();
+  const next = M.helpGuideTabStep(HELP_TAB_IDS.indexOf(helpTab), event.key, HELP_TAB_IDS.length);
+  selectHelpTab(HELP_TAB_IDS[next], true);
+});
+$("help-guide-dialog").addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  event.preventDefault();
+  closeHelpGuide();
+});
+// A click on the dimmed backdrop (outside the dialog box) closes the guide.
+$("help-guide-dialog").addEventListener("click", (event) => {
+  const dialog = event.currentTarget;
+  if (event.target !== dialog) return;
+  const r = dialog.getBoundingClientRect();
+  if (
+    event.clientX < r.left ||
+    event.clientX > r.right ||
+    event.clientY < r.top ||
+    event.clientY > r.bottom
+  )
+    closeHelpGuide();
+});
 bind("refresh", async () => {
   await refresh();
   await refreshCurvaIto();
