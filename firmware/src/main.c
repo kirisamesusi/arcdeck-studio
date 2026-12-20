@@ -124,6 +124,13 @@ static struct {
 static volatile uint16_t head, tail;
 static volatile uint32_t uart_dropped, uart_errors;
 #endif
+static bool io_buttons_active(uint32_t now) {
+  return
+#if !ARCDECK_PRIME_KEYS
+         (heartbeat_seen && now - heartbeat_ms < HEARTBEAT_TIMEOUT_MS) ||
+#endif
+         (io_seen && now - io_last_ms < HEARTBEAT_TIMEOUT_MS);
+}
 static bool game_busy(uint32_t now) {
   return
 #if !ARCDECK_PRIME_KEYS
@@ -1809,7 +1816,10 @@ int main(void) {
       btn_delay_ring[delay_ring_pos] = cur_btn;
       uint16_t out_buttons = delayed_buttons();
       uint8_t keys[14] = {0};
-      if (!maintenance && !game_busy(now))
+      // Only mute USB HID keyboard when a dedicated button IO protocol is active
+      // (serial IO heartbeat or ArcDeck HID IO); standard COM touch/LED games
+      // still rely on USB HID keyboard for button input.
+      if (!maintenance && !io_buttons_active(now))
         for (int i = 0; i < 14; i++)
           if (out_buttons & (1 << i))
             keys[i] = config.key[i];
