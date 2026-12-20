@@ -80,7 +80,8 @@ public:
     session_.value = WinHttpOpen(L"ArcDeckStudio/OnlineUpdate", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
     if (!session_.value || !callback_->done.valid() ||
-        !WinHttpSetTimeouts(session_, 1500, manifest ? 2200 : 4500, 2500, manifest ? 2800 : 6000))
+        !WinHttpSetTimeouts(session_, manifest ? 4000 : 5000, manifest ? 6000 : 15000,
+                            manifest ? 5000 : 15000, manifest ? 8000 : 30000))
       throw HttpError("WinHTTP 初始化失败");
     connection_.value = WinHttpConnect(session_, remote.host, INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!connection_.value) throw HttpError("WinHTTP 连接初始化失败");
@@ -245,11 +246,11 @@ void write_update_atomic(const Path &path, std::string_view text) {
 
 UpdateCheck check_online_update(bool force, std::stop_token stop) {
   std::string error;
-  const auto deadline = GetTickCount64() + 12800;
+  const auto deadline = GetTickCount64() + 25000;
   for (const auto source : sources) {
     update_cancel_point(stop);
     try {
-      Request request(source, "manifest.json", std::min<ULONGLONG>(deadline, GetTickCount64() + 6200), stop, true);
+      Request request(source, "manifest.json", std::min<ULONGLONG>(deadline, GetTickCount64() + 12000), stop, true);
       const auto status = request.send(force ? L"Cache-Control: no-cache, no-store\r\nPragma: no-cache\r\n"
                                              : L"Cache-Control: no-cache\r\n");
       if (status != 200) throw HttpError("清单 HTTP " + std::to_string(status));
@@ -313,43 +314,51 @@ Bytes download_update(const UpdateOffer &offer, std::stop_token stop, const Down
     if (valid(cached)) { progress(size, size); return cached; }
   }
 
-  Bytes bytes;
-  std::wstring etag;
-  const auto deadline = GetTickCount64() + 180000;
-  for (unsigned attempt = 0; attempt < 3; ++attempt) {
-    if (attempt) for (unsigned i = 0; i < (1u << attempt); ++i) {
-      update_cancel_point(stop);
-      Sleep(125);
-    }
-    if (etag.empty() || bytes.size() >= size) bytes.clear();
-    try {
-      Request request(offer.source, path, std::min<ULONGLONG>(deadline, GetTickCount64() + 75000), stop, false);
-      const auto headers = bytes.empty() ? L"" :
-        L"Range: bytes=" + std::to_wstring(bytes.size()) + L"-\r\nIf-Range: " + etag + L"\r\n";
-      const auto status = request.send(headers);
-      if (status == 200) {
-        bytes.clear();
-        etag = request.header(WINHTTP_QUERY_ETAG);
-        if (!strong_etag(etag)) etag.clear();
-      } else if (status == 206 && !bytes.empty()) {
-        const auto expected = L"bytes " + std::to_wstring(bytes.size()) + L"-" + std::to_wstring(size - 1) +
-          L"/" + std::to_wstring(size);
-        if (request.header(WINHTTP_QUERY_CONTENT_RANGE) != expected || request.header(WINHTTP_QUERY_ETAG) != etag) {
-          etag.clear();
-          throw HttpError("断点续传响应不匹配");
-        }
-      } else throw HttpError("制品 HTTP " + std::to_string(status));
-      request.read(bytes, size, progress);
-      if (bytes.size() != size) throw HttpError("制品下载未完成");
-      if (!valid(bytes)) throw UpdateFailure("hash-mismatch", "制品 SHA-256 校验失败");
-      update_cancel_point(stop);
-      write_update_atomic(cache, bytes);
-      return bytes;
-    } catch (const HttpError &) {
-      if (attempt == 2 || GetTickCount64() >= deadline) throw;
+  const std::array<UpdateSource, 2> download_sources{
+      offer.source,
+      offer.source == UpdateSource::primary ? UpdateSource::github : UpdateSource::primary};
+  std::string last_error;
+  const auto deadline = GetTickCount64() + 600000;
+  for (size_t s = 0; s < download_sources.size(); ++s) {
+    const auto source = download_sources[s];
+    Bytes bytes;
+    std::wstring etag;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+      if (attempt) for (unsigned i = 0; i < (1u << attempt); ++i) {
+        update_cancel_point(stop);
+        Sleep(250);
+      }
+      if (etag.empty() || bytes.size() >= size) bytes.clear();
+      try {
+        Request request(source, path, std::min<ULONGLONG>(deadline, GetTickCount64() + 300000), stop, false);
+        const auto headers = bytes.empty() ? L"" :
+          L"Range: bytes=" + std::to_wstring(bytes.size()) + L"-\r\nIf-Range: " + etag + L"\r\n";
+        const auto status = request.send(headers);
+        if (status == 200) {
+          bytes.clear();
+          etag = request.header(WINHTTP_QUERY_ETAG);
+          if (!strong_etag(etag)) etag.clear();
+        } else if (status == 206 && !bytes.empty()) {
+          const auto expected = L"bytes " + std::to_wstring(bytes.size()) + L"-" + std::to_wstring(size - 1) +
+            L"/" + std::to_wstring(size);
+          if (request.header(WINHTTP_QUERY_CONTENT_RANGE) != expected || request.header(WINHTTP_QUERY_ETAG) != etag) {
+            etag.clear();
+            throw HttpError("断点续传响应不匹配");
+          }
+        } else throw HttpError("制品 HTTP " + std::to_string(status));
+        request.read(bytes, size, progress);
+        if (bytes.size() != size) throw HttpError("制品下载未完成");
+        if (!valid(bytes)) throw UpdateFailure("hash-mismatch", "制品 SHA-256 校验失败");
+        update_cancel_point(stop);
+        write_update_atomic(cache, bytes);
+        return bytes;
+      } catch (const HttpError &e) {
+        last_error = std::string(source_name(source)) + ": " + e.what();
+        if (GetTickCount64() >= deadline) throw;
+      }
     }
   }
-  throw HttpError("制品下载失败");
+  throw HttpError(last_error.empty() ? "制品下载失败" : last_error);
 }
 
 bool bad_studio_version(std::string_view version) {

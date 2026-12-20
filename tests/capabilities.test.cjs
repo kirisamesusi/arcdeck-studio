@@ -294,19 +294,19 @@ test("PRIME firmware update is hidden in the frontend while its handlers stay wi
   assert.doesNotMatch(html, /PRIME 固件更新”中写入/, "no UI path points at the hidden section");
 });
 
-test("header shows ALPHA 18 on #update-badge with #update-refresh and hides duplicate #page-title", () => {
+test("header shows ALPHA 19 on #update-badge with #update-refresh and hides duplicate #page-title", () => {
   const ub = byId("update-badge");
   assert.ok(ub, "#update-badge exists");
   assert.ok(byId("update-refresh"), "#update-refresh exists");
-  assert.match(html, /id="update-badge"[\s\S]{0,400}ALPHA 18/);
-  assert.doesNotMatch(html, /0\.1\.0-alpha\.17|ALPHA 17</, "no stale 0.1.0-alpha.17 strings in index.html");
+  assert.match(html, /id="update-badge"[\s\S]{0,400}ALPHA 19/);
+  assert.doesNotMatch(html, /0\.1\.0-alpha\.18|ALPHA 18</, "no stale 0.1.0-alpha.18 strings in index.html");
   assert.doesNotMatch(html, /ALPHA 1</);
   const badge = byId("page-title");
   assert.ok("hidden" in badge.attrs);
 });
 
-test("Studio version 0.1.0-alpha.18 is in sync across package.json, README, index.html, ui-model and mock-host", () => {
-  const V = "0.1.0-alpha.18";
+test("Studio version 0.1.0-alpha.19 is in sync across package.json, README, index.html, ui-model and mock-host", () => {
+  const V = "0.1.0-alpha.19";
   const root = path.join(__dirname, "..");
   const pkg = JSON.parse(fs.readFileSync(path.join(root, "desktop/package.json"), "utf8"));
   assert.equal(pkg.version, V);
@@ -316,7 +316,7 @@ test("Studio version 0.1.0-alpha.18 is in sync across package.json, README, inde
   assert.match(html, new RegExp(`<footer>\\s*ArcDeck Studio <span>${V.replace(/\./g, "\\.")}</span`));
   assert.match(html, new RegExp(`id="studio-update-current">${V.replace(/\./g, "\\.")}<`));
   const mock = fs.readFileSync(path.join(src, "mock-host.js"), "utf8");
-  assert.match(mock, /minStudioVersion: "0\.1\.0-alpha\.18"/);
+  assert.match(mock, /minStudioVersion: "0\.1\.0-alpha\.19"/);
   // The drill's "newer Studio" offer must stay ahead of the shipped version.
   const next = /DRILL_STUDIO_NEXT = "([^"]+)"/.exec(mock)[1];
   assert.equal(require("../desktop/src/ui-model.js").compareVersions(next, V), 1);
