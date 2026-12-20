@@ -263,6 +263,33 @@ void test_curva_telemetry() {
   assert(rejected([&] { decode_curva_telemetry(boot, map, 7); }));
   assert(rejected([&] { decode_curva_telemetry(extended, map, caps); }));
   assert(rejected([&] { decode_curva_telemetry(std::span(boot).first(492), map, caps); }));
+  constexpr auto weak_caps = caps | curva_weak_boost;
+  assert(curva_telemetry_view(0) == 0 && curva_telemetry_view(1) == 2 &&
+         curva_telemetry_view(caps) == 6 && curva_telemetry_view(weak_caps) == 14);
+  auto weak = boot;
+  weak.insert(weak.end(), {1, 0, 0, 0, 1, 0, 0, 0, 0, 2});
+  auto enhanced = decode_curva_telemetry(weak, map, weak_caps).status;
+  assert(enhanced.get("weakMask").string() == "4294967297");
+  assert(enhanced.get("weakZones").dump() == "[0,32]");
+  assert(enhanced.get("weakBoostMask").string() == "8589934592");
+  assert(enhanced.get("weakBoostZones").dump() == "[33]");
+  assert(enhanced.get("isolatedZones").dump() == "[0]");
+  assert(rejected([&] { decode_curva_telemetry(weak, map, caps); }));
+  assert(rejected([&] { decode_curva_telemetry(boot, map, weak_caps); }));
+  for (size_t pos : {492, 497, 502}) {
+    auto bad = weak;
+    bad[pos] = 4;
+    assert(rejected([&] { decode_curva_telemetry(bad, map, weak_caps); }));
+  }
+  Json toggle = Object{{"zone", 32}, {"enabled", false}};
+  assert(rejected([&] { curva_weak_request(caps, toggle); }));
+  assert(curva_weak_request(weak_caps, toggle) == Bytes({32, 0}));
+  toggle["enabled"] = true;
+  assert(curva_weak_request(weak_caps, toggle) == Bytes({32, 1}));
+  toggle["enabled"] = nullptr;
+  assert(curva_weak_request(weak_caps, toggle) == Bytes({32, 2}));
+  toggle["zone"] = 34;
+  assert(rejected([&] { curva_weak_request(weak_caps, toggle); }));
   boot[487] = 7;
   assert(rejected([&] { decode_curva_telemetry(boot, map, caps); }));
   boot[487] = 6;

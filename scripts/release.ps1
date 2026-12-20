@@ -576,10 +576,10 @@ Invoke-Step '同步版本号' {
 if ($buildFw) {
     Invoke-Step "编译固件 UF2 $newFw（curva-zero + prime-keys）" {
         $fwScript = Join-Path $PSScriptRoot 'build-firmware.ps1'
-        $fwArgs += @('-ReleaseDir', $fwOutDir)
+        $stepFwArgs = @($fwArgs) + @('-ReleaseDir', $fwOutDir)
         try {
-            Invoke-PsScript '编译 Curva Zero 固件' $fwScript ($fwArgs + @('-Variant', 'curva'))
-            Invoke-PsScript '编译 Prime Keys 固件' $fwScript ($fwArgs + @('-Variant', 'prime-keys'))
+            Invoke-PsScript '编译 Curva Zero 固件' $fwScript ($stepFwArgs + @('-Variant', 'curva'))
+            Invoke-PsScript '编译 Prime Keys 固件' $fwScript ($stepFwArgs + @('-Variant', 'prime-keys'))
         } finally {
             # 测试固件版本（x.y.z-test.N）只用于本次构建，还原 CMakeLists.txt 以免污染正式版本号
             if ($TestChannel) {

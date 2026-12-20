@@ -265,23 +265,43 @@ Array decode_curva_samples(std::span<const uint8_t> bytes, const Array &map) {
   return result;
 }
 
+bool curva_weak_supported(uint32_t capabilities) {
+  constexpr uint32_t required = curva_boot_cal | curva_weak_boost;
+  return (capabilities & required) == required;
+}
+
+uint8_t curva_telemetry_view(uint32_t capabilities) {
+  if (curva_weak_supported(capabilities)) return 14;
+  if (capabilities & curva_boot_cal) return 6;
+  return (capabilities & curva_extended_telemetry) ? 2 : 0;
+}
+
+Bytes curva_weak_request(uint32_t capabilities, const Json &arg) {
+  if (!curva_weak_supported(capabilities))
+    throw std::runtime_error("当前固件不支持逐区弱区增强");
+  const auto zone = arg.get("zone").integer(0, curva_zones - 1);
+  const auto &enabled = arg.object().at("enabled");
+  return {uint8_t(zone), uint8_t(enabled.null() ? 2 : enabled.boolean())};
+}
+
 CurvaTouchTelemetry decode_curva_telemetry(std::span<const uint8_t> bytes, const Array &map,
                                            uint32_t capabilities) {
   constexpr size_t header = 20;
   constexpr size_t legacy_size = header + 13 * curva_zones + 8;
   constexpr size_t fault_size = legacy_size + curva_zones / 2;
+  const bool weak = curva_weak_supported(capabilities);
   const bool boot = capabilities & curva_boot_cal;
   const bool extended = boot || bytes.size() == fault_size;
-  if ((boot ? bytes.size() != fault_size + 6 : (!extended && bytes.size() != legacy_size)) ||
+  if ((boot ? bytes.size() != fault_size + (weak ? 16 : 6) : (!extended && bytes.size() != legacy_size)) ||
       map.size() != curva_zones ||
       bytes[0] > 2 || bytes[1] > 1 || bytes[2] > 1 || le(bytes, 8, 4) > 3)
     throw std::runtime_error("Curva 触摸遥测格式无效");
   const uint64_t faults = le(bytes, 4, 4) | (uint64_t(le(bytes, 8, 4)) << 32);
   Json stage, isolated_mask, isolated_zones;
   if (boot) {
-    if (bytes[fault_size] > 6 || bytes.back() > 3)
+    if (bytes[fault_size] > 6 || bytes[fault_size + 5] > 3)
       throw std::runtime_error("Curva 校准阶段或隔离掩码超出范围");
-    const uint64_t mask = le(bytes, fault_size + 1, 4) | (uint64_t(bytes.back()) << 32);
+    const uint64_t mask = le(bytes, fault_size + 1, 4) | (uint64_t(bytes[fault_size + 5]) << 32);
     Array isolated;
     uint64_t seen = 0;
     for (size_t i = 0; i < curva_zones; ++i) {
@@ -304,7 +324,7 @@ CurvaTouchTelemetry decode_curva_telemetry(std::span<const uint8_t> bytes, const
       codes.emplace_back(code);
     }
   }
-  return {Object{{"mode", unsigned(bytes[0])}, {"haveBase", bool(bytes[1])},
+  Json status = Object{{"mode", unsigned(bytes[0])}, {"haveBase", bool(bytes[1])},
     {"calibrating", bool(bytes[2])}, {"faultZones", std::move(zones)},
     {"stage", std::move(stage)}, {"isolatedPhysMask", std::move(isolated_mask)},
     {"isolatedZones", std::move(isolated_zones)},
@@ -312,8 +332,22 @@ CurvaTouchTelemetry decode_curva_telemetry(std::span<const uint8_t> bytes, const
     {"gap8ms", le(bytes, 12, 4)}, {"gap100ms", le(bytes, 16, 4)},
     {"base", decode_curva_samples(bytes.subspan(header, curva_base_size), map)},
     {"d", decode_curva_samples(bytes.subspan(header + curva_base_size, curva_base_size), map)},
-    {"refBase", decode_curva_samples(bytes.subspan(header + 2 * curva_base_size, curva_base_size), map)}},
-    bool(bytes[3] & 8), bool(bytes[3] & 16), bool(bytes[3] & 32)};
+    {"refBase", decode_curva_samples(bytes.subspan(header + 2 * curva_base_size, curva_base_size), map)}};
+  if (weak) {
+    // Both masks already use logical indices. Never remap them via TouchSheet.
+    const auto add_mask = [&](size_t pos, const char *key, const char *list) {
+      if (bytes[pos + 4] > 3) throw std::runtime_error("Curva 弱区掩码超出范围");
+      const uint64_t mask = le(bytes, pos, 4) | (uint64_t(bytes[pos + 4]) << 32);
+      Array indices;
+      for (size_t i = 0; i < curva_zones; ++i)
+        if (mask & (uint64_t{1} << i)) indices.emplace_back(i);
+      status[key] = std::to_string(mask);
+      status[list] = std::move(indices);
+    };
+    add_mask(fault_size + 6, "weakMask", "weakZones");
+    add_mask(fault_size + 11, "weakBoostMask", "weakBoostZones");
+  }
+  return {std::move(status), bool(bytes[3] & 8), bool(bytes[3] & 16), bool(bytes[3] & 32)};
 }
 
 bool curva_rebuild_supported(uint32_t capabilities) {

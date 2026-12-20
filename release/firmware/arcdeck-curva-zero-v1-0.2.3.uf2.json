@@ -1,0 +1,10 @@
+{
+  "target": "arcdeck-curva-zero-v1",
+  "target_kind": 1,
+  "cap_flags": 15,
+  "family": "0xe48bff56",
+  "flashSize": 2097152,
+  "schema": 1,
+  "version": "0.2.3",
+  "sha256": "6bb5440820821ccdef0e4922426cf773a524ebfa59b9f3db629012fb589309ea"
+}

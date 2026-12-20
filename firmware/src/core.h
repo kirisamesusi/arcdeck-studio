@@ -11,6 +11,7 @@
 #define TOUCH_FAULT_SIZE ((CHANNELS + 1) / 2)
 #define TOUCH_TELEMETRY_EXT_SIZE (TOUCH_TELEMETRY_SIZE + TOUCH_FAULT_SIZE)
 #define TOUCH_TELEMETRY_BOOT_SIZE (TOUCH_TELEMETRY_EXT_SIZE + 6)
+#define TOUCH_TELEMETRY_WEAK_SIZE (TOUCH_TELEMETRY_BOOT_SIZE + 10)
 #define MGMT_REPLY_MAX MGMT_ENCODE_MAX
 #define TOUCH_SNAPSHOT_SIZE 164
 #define TOUCH_WINDOW_SIZE (7 + 4 * CHANNELS)
@@ -30,12 +31,14 @@ enum {
   MGMT_CAP_TOUCH_REBUILD = 1u << 2,
   MGMT_CAP_OPTICAL_LAB = 1u << 3,
   MGMT_CAP_BOOT_CAL = 1u << 4,
+  MGMT_CAP_WEAK_BOOST = 1u << 5,
   MGMT_CAL_REBUILD = 1,
   MGMT_CAL_WAS_REBUILD = 1u << 4,
   MGMT_CAL_INTERRUPTED = 1u << 5,
   MGMT_TOUCH_VIEW_CONFIRMED = 1u << 0,
   MGMT_TOUCH_VIEW_FAULTS = 1u << 1,
   MGMT_TOUCH_VIEW_BOOT = 1u << 2,
+  MGMT_TOUCH_VIEW_WEAK = 1u << 3,
 };
 enum {
   MGMT_TOUCH_MODE_READ = 26,
@@ -43,6 +46,7 @@ enum {
   MGMT_TOUCH_REF_SAVE = 28,
   MGMT_TOUCH_CAL_START = 29,
   MGMT_TOUCH_TELEMETRY = 30,
+  MGMT_TOUCH_WEAK_SET = 32,
 };
 typedef struct {
   int32_t ref_base[CHANNELS]; // Physical channel order, Q8.
@@ -72,26 +76,25 @@ typedef struct {
   uint8_t samples[INPUT_DELAY_SLOTS];
   uint16_t pos;
 } TouchDelay;
-typedef struct {
-  uint16_t lo[CHANNELS], hi[CHANNELS];
-  uint32_t first[CHANNELS], last[CHANNELS];
-  uint16_t tail[TOUCH_CAL_FRAMES][CHANNELS];
-} CalWindow;
 enum {
   CAL_IDLE, CAL_WARMUP, CAL_ESTIMATE, CAL_VERIFY, CAL_PASS, CAL_PARTIAL, CAL_FAILED
 };
 enum { BOOT_CAL_CAPACITY = 640 };
 // One sensor stream per board. Only the scratch space is shared between phases.
 typedef struct {
-  union {
-    uint16_t raw[CHANNELS][BOOT_CAL_CAPACITY];
-    CalWindow verify;
-  };
+  uint16_t raw[CHANNELS][BOOT_CAL_CAPACITY];
   uint16_t candidate[CHANNELS], mad[CHANNELS];
-  uint8_t fault[CHANNELS];
+  uint8_t fault[CHANNELS], invalid[CHANNELS];
+  uint32_t above_ms[CHANNELS];
+  uint64_t weak, severe, above;
   uint8_t next_zone;
-  bool estimating;
+  bool analyzing;
 } BootCal;
+typedef struct {
+  int16_t common, local;
+  uint8_t agreement;
+  bool seen;
+} TouchCorrelation;
 typedef struct {
   uint16_t raw[34], baseline[34], original[34];
   uint16_t held_frames[16], peak[16], dynamic_threshold[16];
@@ -102,6 +105,11 @@ typedef struct {
   uint16_t valley[16];
   int32_t base_q8[CHANNELS], confirmed_base[CHANNELS];
   uint8_t below[CHANNELS]; // Logical zone order.
+  uint64_t weak_mask, weak_boost_mask, boost_override, boost_on, near_on; // Logical.
+  uint64_t noisy_phys_mask;
+  uint16_t noise_floor;
+  int32_t follow_remainder[CHANNELS]; // Physical, sub-step EMA remainder.
+  TouchCorrelation correlation[CHANNELS]; // Logical.
   uint8_t mode, stage;
   uint16_t cal_n;
   bool cal_idle_lights, cal_lights_ready;
@@ -160,6 +168,7 @@ bool touch_configure_mode(Touch *t, const Config *c, const TouchSettings *s,
 void touch_apply_config(Touch *t, const Config *c, uint32_t now_ms);
 bool touch_reference_for_save(const Touch *t, const Config *c,
                               TouchSettings *next);
+uint8_t touch_weak_request(Touch *t, bool busy, const uint8_t *request, size_t len);
 void touch_start_calibration(Touch *t, uint32_t now_ms);
 void touch_idle_lights_started(Touch *t, uint32_t now_ms);
 bool touch_idle(const Touch *t);

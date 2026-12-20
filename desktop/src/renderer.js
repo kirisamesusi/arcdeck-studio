@@ -47,6 +47,11 @@ let curvaItoStatus = null,
   // { frames, breaks, available } (breaks++ on gap / generation change).
   curvaStreamState = null,
   curvaStreamSink = null,
+  // Weak-zone auto boost (高级设置 → ITO 健康 only): selected zone in the
+  // per-zone grid and this session's commands (zone → "on" | "off"), used
+  // only where the telemetry cannot tell an override from "auto".
+  curvaWeakSel = null,
+  curvaWeakOverrides = new Map(),
   // connection.capabilities of the current link (curvaZoneDisable, …).
   connCaps = {};
 let imageKind = null,
@@ -456,6 +461,7 @@ function updateControls() {
   $("curva-zd-rebuild-choice").hidden = !allowRebuild || zdRetry;
   $("curva-zd-rebuild").disabled = !allowRebuild || busy || zdRunning || !!last?.game || zdRetry;
   syncCurvaRetryControls();
+  syncCurvaWeakControls();
   $("curva-cal-track").hidden = optimiser?.mode !== "curva";
   document.querySelectorAll('input[name="curva-cal-track"]').forEach(
     (radio) =>
@@ -3671,8 +3677,9 @@ function renderOptimiserResults(run) {
     }
     ok++;
     if (isCurva) {
-      const warning = r.weak ? " · 拍打裕量偏低" :
-        r.reason === "low-snr" || r.status === "low-snr" ? " · 信噪比偏低" : "";
+      // Weak zones stay silent here (r.weak is ignored on purpose): they
+      // are listed only in 高级设置 → ITO 健康 (folded).
+      const warning = M.curvaOptimiserWarning(r);
       lines.push(
         // 1..999 scale only: no raw T_on / raw press delta on the Curva page.
         `${name}  灵敏度 ${M.curvaThresholdView(run.baseThresholds[z]).display ?? "—"} → ${M.thresholdDisplay(r.T)}  按压读数 p50 ${M.curvaDeltaDisplay(r.p50) ?? "—"}${warning}`,
@@ -6324,6 +6331,8 @@ $("curva-iso-summary").addEventListener("click", () => {
   choosePage("advanced");
   if (page !== "advanced") return; // navigation locked (online update)
   const card = $("curva-health-card");
+  // ITO 健康 is folded by default; an explicit "查看 →" opens it.
+  $("curva-health-fold").open = true;
   card.scrollIntoView({ block: "start", behavior: "smooth" });
   card.focus({ preventScroll: true });
 });
@@ -6392,6 +6401,15 @@ function resetCurvaIto() {
   curvaHealthCard = null;
   curvaIsoStale = false;
   curvaFrameFaultAt = 0;
+  curvaWeakSel = null;
+  // Session records only: the firmware may still hold overrides in RAM, so
+  // the view falls back to the effective state (never an assumed 自动).
+  curvaWeakOverrides.clear();
+  text(
+    "curva-weak-status",
+    "「恢复自动」跟随固件判定。手动设置只保存在设备内存中，断电或重启后恢复自动；" +
+      "重新连接后无法确认的分区只显示实际状态（已开启 / 已关闭）。",
+  );
   clearTimeout(curvaBootPoll);
   curvaBootPoll = null;
   const dialog = $("curva-zero-drift-dialog");
@@ -6753,9 +6771,135 @@ function renderCurvaHealth() {
         ]),
   );
   $("curva-health-export").disabled = !card;
+  renderCurvaWeak();
   // Status changed (refresh / reset / mode switch): repaint the four states.
   renderCurvaZoneStates();
 }
+// ---- Weak-zone auto boost (capabilities.curvaWeakBoost) ----
+// Silent by design: the firmware flags and boosts weak zones on its own.
+// Nothing here may toast, open a dialog or touch the disc / overview /
+// calibration result — weak zones are only listed inside the folded
+// 高级设置 → ITO 健康 card, with an optional per-zone override.
+const CURVA_WEAK_CHOICE_TEXT = { auto: "自动", on: "强制开启", off: "强制关闭" };
+(function buildCurvaWeakGrid() {
+  const grid = $("curva-weak-grid");
+  for (let zone = 0; zone < 34; zone++) {
+    const cell = document.createElement("button"),
+      name = M.curvaZoneName(zone);
+    cell.type = "button";
+    cell.className = "ch-weak-cell";
+    cell.dataset.zone = String(zone);
+    cell.dataset.tone = "none";
+    cell.setAttribute("aria-pressed", "false");
+    cell.append(
+      Object.assign(document.createElement("b"), { textContent: name }),
+      Object.assign(document.createElement("small"), { textContent: "—" }),
+    );
+    cell.addEventListener("click", () => {
+      curvaWeakSel = curvaWeakSel === zone ? null : zone;
+      renderCurvaWeak();
+      syncCurvaWeakControls();
+    });
+    grid.append(cell);
+  }
+})();
+function curvaWeakView() {
+  if (!connected || backend !== "curva") return null;
+  return M.curvaWeakBoostView(curvaItoStatus, {
+    capabilities: connCaps,
+    thresholds: config?.threshold ?? null,
+    isolation: curvaZoneCtx()?.isolation,
+    overrides: curvaWeakOverrides,
+  });
+}
+function renderCurvaWeak() {
+  const view = curvaWeakView(),
+    ready = !!view?.ready,
+    upgrade = !!view && !view.supported;
+  $("curva-weak-boost").dataset.tone = ready ? view.tone : "none";
+  $("curva-weak-upgrade").hidden = !upgrade;
+  $("curva-weak-summary").hidden = upgrade;
+  text("curva-weak-summary", view ? view.text : "连接 Curva 后读取弱区状态。");
+  $("curva-weak-body").hidden = !ready;
+  const count = $("curva-weak-count");
+  count.hidden = !ready;
+  count.textContent = ready
+    ? `弱区 ${view.weakZones.length} · 增强 ${view.boostZones.length}`
+    : "—";
+  const list = (zones) => (zones.length ? zones.map(M.curvaZoneName).join("、") : "无");
+  text("curva-weak-zones", ready ? list(view.weakZones) : "—");
+  text("curva-weak-boost-zones", ready ? list(view.boostZones) : "—");
+  $("curva-weak-grid")
+    .querySelectorAll(".ch-weak-cell")
+    .forEach((cell) => {
+      const z = ready ? view.zones[Number(cell.dataset.zone)] : null;
+      cell.dataset.tone = z?.tone ?? "none";
+      cell.dataset.boosted = String(!!z?.boosted);
+      // "unknown" when the firmware may hold an override from before a
+      // reconnect: never painted as 自动.
+      cell.dataset.override = z?.override ?? "unknown";
+      cell.setAttribute("aria-pressed", String(!!z && z.zone === curvaWeakSel));
+      cell.querySelector("small").textContent = z ? z.label : "—";
+      const desc = z
+        ? `${z.name} · ${z.label}${z.weak ? " · 固件判定为弱区" : ""}${z.locked ? " · " + z.locked : ""}`
+        : "";
+      cell.title = desc;
+      cell.setAttribute("aria-label", desc || M.curvaZoneName(Number(cell.dataset.zone)));
+    });
+  const sel = ready && Number.isInteger(curvaWeakSel) ? view.zones[curvaWeakSel] : null;
+  text("curva-weak-zone-name", sel ? `${sel.name} · ${sel.label}` : "—");
+  $("curva-weak-choice")
+    .querySelectorAll("[data-weak-choice]")
+    .forEach((b) =>
+      b.setAttribute("aria-pressed", String(!!sel && sel.override === b.dataset.weakChoice)),
+    );
+  syncCurvaWeakControls(view);
+}
+// Why the per-zone choice is unavailable right now ("" = usable). Mirrors
+// the firmware's own refusals: busy / calibrating / touching (3) and
+// classic mode, disabled or isolated zone (4).
+function curvaWeakLock(view = curvaWeakView()) {
+  if (!view?.ready) return "弱区状态未就绪";
+  if (busy) return "设备忙，请稍候";
+  if (last?.game) return "游戏运行中，请先退出游戏";
+  if (curvaZd || curvaItoStatus?.calibrating) return "校准进行中，请稍候";
+  if (!Number.isInteger(curvaWeakSel)) return "请先在上方点选分区";
+  return view.zones[curvaWeakSel]?.locked || "";
+}
+function syncCurvaWeakControls(view = curvaWeakView()) {
+  const lock = curvaWeakLock(view);
+  $("curva-weak-choice")
+    .querySelectorAll("[data-weak-choice]")
+    .forEach((b) => {
+      b.disabled = !!lock;
+      b.title = lock;
+    });
+}
+async function setCurvaWeakBoost(choice) {
+  if (curvaWeakLock()) return;
+  const zone = curvaWeakSel,
+    arg = M.curvaWeakBoostRequest(zone, choice),
+    epoch = editEpoch;
+  await run(async () => {
+    const status = await api.call("action", "curva-weak-boost", arg);
+    if (epoch !== editEpoch || !connected || backend !== "curva") return;
+    curvaItoEpoch++; // an older in-flight status read must not win
+    if (status && typeof status === "object") curvaItoStatus = status;
+    // "auto" is recorded too: after an explicit 恢复自动 the state is known.
+    curvaWeakOverrides.set(zone, choice);
+    renderCurvaHealth();
+    const now = curvaWeakView()?.zones[zone];
+    text(
+      "curva-weak-status",
+      `${M.curvaZoneName(zone)} 已设为「${CURVA_WEAK_CHOICE_TEXT[choice]}」` +
+        (now ? ` · 当前增强${now.boosted ? "已开启" : "已关闭"}` : "") +
+        "。手动设置只保存在设备内存中，断电或重启后恢复自动。",
+    );
+  });
+}
+$("curva-weak-choice")
+  .querySelectorAll("[data-weak-choice]")
+  .forEach((b) => b.addEventListener("click", () => setCurvaWeakBoost(b.dataset.weakChoice)));
 $("curva-health-refresh").addEventListener("click", refreshCurvaIto);
 $("curva-health-export").addEventListener("click", () => {
   if (!curvaHealthCard) return;

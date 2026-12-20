@@ -90,6 +90,181 @@ static uint32_t finish_cal(Touch *t, const Config *c, uint32_t now, unsigned per
   return now;
 }
 
+enum { E7 = 32, CH9 = 9, E7_BASE = 46640 };
+#define E7_BIT (UINT64_C(1) << E7)
+static void weak_config(Config *c) {
+  config_defaults(c);
+  c->map[E7] = CH9;
+  c->map[CH9] = E7;
+  c->threshold[E7] = 312;
+}
+static void weak_frame(Touch *t, const Config *c, uint32_t *now, int delta) {
+  t->raw[CH9] = E7_BASE + delta;
+  next_frame(t, c, *now += 10);
+}
+static void test_weak_calibration(void) {
+  for (unsigned mode = TOUCH_ENHANCED; mode <= TOUCH_ITO; ++mode) {
+    Config c;
+    weak_config(&c);
+    TouchSettings settings = {.mode = mode};
+    Touch t = {0};
+    assert(touch_configure(&t, &c, &settings, 0));
+    touch_start_calibration(&t, 0);
+    uint32_t now = 0, latched = 0;
+    unsigned skipped = 0;
+    while (t.calibrating) {
+      if (t.cal_idle_lights && !latched) {
+        latched = now;
+        touch_idle_lights_started(&t, latched);
+      }
+      now += 10;
+      fill_raw(&t);
+      t.raw[CH9] = E7_BASE;
+      bool settling = latched && now - latched < 200;
+      if (settling) {
+        t.raw[CH9] = UINT16_MAX; // Ignored even for the rail streak.
+        ++skipped;
+      } else if (t.stage == CAL_VERIFY) {
+        // Identical disturbances in both windows, including two rail samples.
+        if (t.cal_n == 10 || t.cal_n == 11) t.raw[CH9] = 0;
+        if (t.cal_n == 40) t.raw[CH9] += 5000;
+        if (t.cal_n == 60) t.raw[CH9] = UINT16_MAX;
+        if (t.cal_n == 72) t.raw[8] = 0;
+        t.raw[5] += (t.cal_n / 10) % 2 ? 550 : -550; // Mild P95-P5 excess.
+      }
+      polled_frame(&t, &c, now);
+      if (settling) assert(!t.cal_n);
+      if (latched && now - latched == 200) assert(t.cal_n == 1);
+    }
+    assert(skipped == 19 && now - latched >= 1200);
+    assert(t.stage == CAL_PASS && t.have_confirmed && !t.isolated_phys_mask);
+    assert(!t.cal_fault_mask && !t.cal_fault_code[E7] && !t.cal_fault_code[5]);
+    assert(t.weak_mask == (E7_BIT | 32) && t.weak_boost_mask == t.weak_mask);
+    assert(touch_baseline_raw(&t, CH9) == E7_BASE);
+    assert(touch_reference_for_save(&t, &c, &settings));
+    assert(settings.have_ref && settings.ref_base[CH9] == E7_BASE * Q8 &&
+           settings.ref_base[5] == RAW_BASE * Q8);
+    uint8_t record[TOUCH_RECORD_SIZE];
+    touch_record_encode(&settings, record);
+    assert(!record[6] && !record[7] && touch_record_decode(&settings, record));
+    record[6] = 1;
+    uint32_t crc = crc32(record, sizeof record - 4);
+    for (unsigned j = 0; j < 4; ++j) record[sizeof record - 4 + j] = crc >> (8 * j);
+    assert(!touch_record_decode(&settings, record));
+
+    const uint8_t off[] = {E7, 0}, on[] = {E7, 1}, automatic[] = {E7, 2};
+    const uint8_t bad_zone[] = {34, 1}, bad_value[] = {0, 3};
+    assert(touch_weak_request(&t, true, off, 2) == 3);
+    assert(touch_weak_request(&t, false, off, 1) == 2);
+    assert(touch_weak_request(&t, false, bad_zone, 2) == 2);
+    assert(touch_weak_request(&t, false, bad_value, 2) == 2);
+    assert(!touch_weak_request(&t, false, off, 2));
+    assert(t.weak_boost_mask == 32);
+    uint8_t reply[TOUCH_TELEMETRY_WEAK_SIZE + 1] = {0};
+    const uint8_t legacy = 6, view = 14;
+    reply[493] = reply[503] = 0xaa;
+    assert(touch_telemetry_request(&t, &c, reply, 0, 0, 0, &legacy, 1) == 493);
+    assert(reply[493] == 0xaa && reply[487] == CAL_PASS);
+    assert(touch_telemetry_request(&t, &c, reply, 0, 0, 0, &view, 1) == 503);
+    assert(reply[493] == 32 && reply[497] == 1 && reply[498] == 32 &&
+           !reply[502] && reply[503] == 0xaa && !reply[4] && !reply[8]);
+    weak_frame(&t, &c, &now, 270);
+    weak_frame(&t, &c, &now, 270);
+    assert(!t.active[E7]);
+    weak_frame(&t, &c, &now, 350);
+    assert(t.active[E7] && touch_baseline_raw(&t, CH9) == E7_BASE);
+    assert(touch_weak_request(&t, false, on, 2) == 3);
+    weak_frame(&t, &c, &now, 0);
+    weak_frame(&t, &c, &now, 0);
+    assert(!touch_weak_request(&t, false, on, 2));
+    assert(!touch_weak_request(&t, false, automatic, 2));
+    assert(t.weak_boost_mask == t.weak_mask);
+    weak_frame(&t, &c, &now, 350);
+    assert(t.active[E7]);
+    weak_frame(&t, &c, &now, 187);
+    assert(t.active[E7] && t.below[E7]);
+    weak_frame(&t, &c, &now, 188);
+    assert(t.active[E7] && !t.below[E7]);
+    weak_frame(&t, &c, &now, 187);
+    weak_frame(&t, &c, &now, 187);
+    assert(!t.active[E7]);
+    weak_frame(&t, &c, &now, 249);
+    weak_frame(&t, &c, &now, 250);
+    assert(!t.active[E7]);
+    now += 20; // A missed frame breaks the two-frame confirmation.
+    weak_frame(&t, &c, &now, 250);
+    assert(!t.active[E7]);
+    for (unsigned j = 0; j < 6; ++j) weak_frame(&t, &c, &now, 100);
+    weak_frame(&t, &c, &now, 312);
+    assert(!t.active[E7]);
+    weak_frame(&t, &c, &now, 250);
+    assert(t.active[E7]);
+    for (unsigned j = 0; j < 100; ++j) weak_frame(&t, &c, &now, 210);
+    assert(t.active[E7] && touch_baseline_raw(&t, CH9) == E7_BASE);
+    weak_frame(&t, &c, &now, 0);
+    weak_frame(&t, &c, &now, 0);
+    for (unsigned j = 0; j < 300; ++j) weak_frame(&t, &c, &now, 79);
+    assert(touch_baseline_raw(&t, CH9) == E7_BASE);
+    for (unsigned j = 0; j < 300; ++j) weak_frame(&t, &c, &now, 60);
+    int moved = touch_baseline_raw(&t, CH9) - E7_BASE;
+    assert(moved >= 37 && moved <= 39); // 1 - exp(-1) after 3 s.
+  }
+}
+static void test_weak_common_mode(void) {
+  Config c;
+  weak_config(&c);
+  const TouchSettings settings = {.mode = TOUCH_ENHANCED};
+  Touch t = {0};
+  assert(touch_configure(&t, &c, &settings, 0));
+  uint32_t now = 0;
+  fill_raw(&t);
+  weak_frame(&t, &c, &now, 0);
+  for (unsigned k = 0; k < 20; ++k) {
+    int noise = k % 2 ? 48 : -48;
+    for (unsigned p = 0; p < CHANNELS; ++p) t.raw[p] = RAW_BASE + noise;
+    weak_frame(&t, &c, &now, k < 10 ? -noise : noise);
+    if (k == 9) assert(!t.correlation[E7].agreement);
+  }
+  assert(t.correlation[E7].agreement >= 4);
+  for (unsigned k = 0; k < 7; ++k) {
+    Touch x = t;
+    uint32_t ms = now;
+    int noise = k == 2 || k == 3 ? -120 : 120;
+    for (unsigned p = 0; p < CHANNELS; ++p) x.raw[p] = RAW_BASE + noise;
+    // 270 - 31 misses, 281 - 31 qualifies. 218 + 31 misses, 219 + 31 qualifies.
+    const int hit[] = {270, 281, 218, 219, 313, 270, 270};
+    if (k >= 5) {
+      // E7: sectors 5,6,7 and both centers cannot contribute to the quorum.
+      // Leave only 7 or 8 healthy non-neighbours. All others are fresh hits.
+      unsigned free_refs = k == 5 ? 7 : 8;
+      for (unsigned i = 0; i < CHANNELS; ++i) {
+        if (i == 16 || i == 17 || ((i < 16 ? i : i - 18) & 7) >= 5) continue;
+        if (free_refs) --free_refs;
+        else x.raw[c.map[i]] = RAW_BASE + 3000;
+      }
+    }
+    weak_frame(&x, &c, &ms, hit[k]);
+    assert(!!x.active[E7] == (k == 4));
+    weak_frame(&x, &c, &ms, hit[k]);
+    assert(!!x.active[E7] == (k == 1 || k == 3 || k == 4 || k == 5));
+  }
+}
+static void test_weak_recovery(void) {
+  Config c;
+  weak_config(&c);
+  c.threshold[E7] = UINT16_MAX;
+  Touch t = {0};
+  const TouchSettings settings = {.mode = TOUCH_ITO};
+  assert(touch_configure(&t, &c, &settings, 0));
+  fill_raw(&t);
+  uint32_t now = finish_cal(&t, &c, 0, 10);
+  c.threshold[E7] = 312;
+  touch_apply_config(&t, &c, now);
+  for (unsigned k = 0; k < TOUCH_CAL_FRAMES; ++k)
+    weak_frame(&t, &c, &now, k == 7 ? 5000 : 0);
+  assert(!t.pending_sources && t.weak_boost_mask == E7_BIT);
+  assert(t.base_q8[CH9] == E7_BASE * Q8 && !t.active[E7]);
+}
 static void test_ito_calibration_and_follow(void) {
   Config c;
   const TouchSettings settings = {.mode = TOUCH_ITO};
@@ -107,7 +282,7 @@ static void test_ito_calibration_and_follow(void) {
     for (unsigned frame = 0; t.calibrating; ++frame) {
       fill_raw(&t);
       // One third of the estimate samples are isolated peaks. Median-of-three
-      // removes them before the MAD test. No filtering in either verify window.
+      // removes them before the MAD test. Both verify windows start with fresh samples.
       if (t.stage == CAL_ESTIMATE && t.cal_n < 590 && t.cal_n % 3 == 1)
         t.raw[33] = 15000;
       if (t.stage == CAL_ESTIMATE && t.cal_n > samples)
@@ -129,7 +304,7 @@ static void test_ito_calibration_and_follow(void) {
         assert(!t.base_sources && !t.have_confirmed);
     }
     assert(samples == (hz == 500 ? 640 : 601));
-    assert(lamps && now - lamps >= 1060 && now < 6000);
+    assert(lamps && now - lamps >= 1260 && now < 6000);
     assert(t.stage == CAL_PASS && t.cal_succeeded && !t.have_confirmed);
     assert(t.base_q8[33] == RAW_BASE * Q8 && !t.isolated_phys_mask);
 
@@ -240,7 +415,7 @@ static void test_ito_reference_save(void) {
     while (t.stage != CAL_VERIFY)
       next_frame(&t, &c, now += 3);
     t.raw[33] = bad_samples[i];
-    next_frame(&t, &c, now += 3);
+    for (unsigned k = 0; k < 3; ++k) next_frame(&t, &c, now += 3);
     t.raw[33] = RAW_BASE;
     now = finish_cal(&t, &c, now, 3);
     assert(!t.have_confirmed && touch_has_base(&t) && t.stage == CAL_PARTIAL);
@@ -421,11 +596,11 @@ static void test_ito_reenabled_zone_recovers_baseline(void) {
   assert(!t.active[ZONE] && t.pending_sources == bit);
   t.raw[ZONE] = RAW_BASE;
 
-  for (unsigned frame = 1; frame < TOUCH_CAL_FRAMES; frame++) {
+  for (unsigned frame = 1; frame < TOUCH_CAL_FRAMES - 1; frame++) {
     next_frame(&t, &c, now += 3);
     assert(t.pending_sources == bit && !t.active[ZONE]);
   }
-  next_frame(&t, &c, now += 3); // 16th consecutive qualified idle frame.
+  next_frame(&t, &c, now += 3); // 16 frames including one deglitched outlier.
   assert(!t.pending_sources && (t.base_sources & bit));
   assert(t.base_q8[ZONE] == RAW_BASE * Q8 && zone_fault(&t, &c, ZONE) == TOUCH_FAULT_OK);
   t.raw[ZONE] = 13000;
@@ -458,13 +633,9 @@ static void test_ito_fault_priorities(void) {
   while (t.stage != CAL_VERIFY)
     next_frame(&t, &c, now += 3);
   t.raw[0] = 0;
-  t.raw[1] = 14000; // A single unfiltered spike.
+  t.raw[1] = 14000; // Sustained over-threshold signal.
   t.raw[32] = t.raw[33] = UINT16_MAX;
-  next_frame(&t, &c, now += 3);
-  fill_raw(&t);
-  for (unsigned i = 0; i < 20; ++i)
-    next_frame(&t, &c, now += 3);
-  t.raw[2] += 700; // Inside T/2 range, but excessive first-to-last drift.
+  t.raw[2] -= 2200; // Severe negative offset in both verification passes.
   now = finish_cal(&t, &c, now, 3);
   t.raw[3] = 0;
   next_frame(&t, &c, now += 3);
@@ -648,10 +819,11 @@ static void test_ito_panel_rebuild(void) {
       while (test.stage != CAL_VERIFY)
         next_frame(&test, &c, at += period);
       if (failure <= 1) {
-        test.raw[0] += 1001;
+        test.raw[0] += 2001;
         test.raw[c.map[7]] = failure ? 0 : UINT16_MAX;
-        next_frame(&test, &c, at += period);
-        test.raw[0] -= 1001;
+        for (unsigned elapsed = 0; elapsed < 560; elapsed += period)
+          next_frame(&test, &c, at += period);
+        test.raw[0] -= 2001;
         test.raw[c.map[7]] = 46840;
         finish_cal(&test, &c, at, period);
         assert(test.cal_fault_mask == ((UINT64_C(1) << 18) | (UINT64_C(1) << 7)));
@@ -757,7 +929,7 @@ static void test_ito_slow_calibration(void) {
     touch_idle_lights_started(&t, now + 2);
     polled_frame(&t, &c, now += (i & 1) ? 11 : 13);
   }
-  assert(now >= 5000 && now < 5300 && t.cal_succeeded && !t.cal_retry && !t.cal_fault_mask);
+  assert(now >= 5000 && now < 5600 && t.cal_succeeded && !t.cal_retry && !t.cal_fault_mask);
   assert(!t.have_confirmed); // Automatic calibration does not authorize Flash.
 
   // A real missed sample must break the run, even after learning 12 ms.
@@ -1049,6 +1221,9 @@ int main(int argc, char **argv) {
   touch_tick(&t, &c, 1005);
   assert(!t.active[8]);
   test_enhanced();
+  test_weak_calibration();
+  test_weak_common_mode();
+  test_weak_recovery();
   test_ito_calibration_and_follow();
   test_ito_hold_and_gaps();
   test_ito_reference_save();
@@ -1064,6 +1239,7 @@ int main(int argc, char **argv) {
   test_ito_panel_rebuild();
   test_ito_slow_calibration();
   test_ito_slow_gaps_and_window();
+  puts("WEAK PASS: E7, lamp settling, soft faults, Flash, CMRR, hysteresis, recovery and cmd30/32");
   puts("CORE PASS: CRC, config validation, framed commands, both PSoC formats, "
        "resync, timeout, Classic, Enhanced valley lock and idle drift, ITO "
        "hold, release, bidirectional drift, calibration and stream gaps, "

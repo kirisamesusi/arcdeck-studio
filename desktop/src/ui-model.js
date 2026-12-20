@@ -1311,6 +1311,126 @@
     if (iso.warning) text += " · 状态不一致";
     return { visible: true, tone, text, zones, stage: stage.stage, warning: iso.warning };
   }
+  // ---- Curva weak-zone auto boost (capabilities.curvaWeakBoost) ----
+  // The firmware silently flags weak zones (low threshold / noisy channel)
+  // and boosts them. A weak zone keeps faultCode 0 and never enters
+  // isolatedZones / faultZones, so it is NOT a fault: the UI shows it only
+  // inside 高级设置 → ITO 健康 (folded) — never on the disc, the overview
+  // strip or a calibration result.
+  // Telemetry carries the firmware verdict (weakZones) and the effective set
+  // (weakBoostZones) but not the per-zone override (firmware RAM, survives
+  // a Studio reconnect). The override is therefore only claimed where it is
+  // certain: boosted && !weak → "on"; weak && !boosted on an unlocked zone
+  // → "off"; otherwise this session's last command when still consistent
+  // with the telemetry. Anything else is null (unknown) — the label then
+  // shows only the effective state (已开启 / 已关闭) and never claims 自动.
+  const CURVA_WEAK_CHOICES = Object.freeze({ auto: null, on: true, off: false });
+  // Weak-boost controls refuse any zone the firmware does not treat as
+  // enabled: threshold 0 and the 65535 "disabled" sentinel both return
+  // status 4 (touch_weak_request), so both lock the switch here too.
+  const curvaWeakThresholdOff = (raw) => raw === 0 || curvaZoneDisabled(raw);
+  // Optimiser (L1 / L2) result line suffix. A weak zone (r.weak: low tap
+  // margin) stays silent by design — weak zones are only shown inside the
+  // folded 高级设置 → ITO 健康 card — so only low SNR is reported here.
+  function curvaOptimiserWarning(r) {
+    return r?.reason === "low-snr" || r?.status === "low-snr" ? " · 信噪比偏低" : "";
+  }
+  function curvaZoneList(raw) {
+    if (!Array.isArray(raw)) return null;
+    return [...new Set(raw.filter((z) => Number.isInteger(z) && z >= 0 && z < CURVA_ZONES))]
+      .sort((a, b) => a - b);
+  }
+  // opts = { capabilities, thresholds, isolation, overrides }; overrides is
+  // a Map / object zone → "auto" | "on" | "off" (this session's successful
+  // commands; cleared on reconnect). zones[i].override: "auto" | "on" |
+  // "off" | null (unknown).
+  function curvaWeakBoostView(status, opts = {}) {
+    const supported = opts.capabilities?.curvaWeakBoost === true;
+    const weakZones = curvaZoneList(status?.weakZones),
+      boostZones = curvaZoneList(status?.weakBoostZones);
+    if (!supported || !weakZones || !boostZones)
+      return {
+        supported,
+        ready: false,
+        classic: false,
+        weakZones: [],
+        boostZones: [],
+        zones: [],
+        tone: "none",
+        text: supported ? "等待读取弱区状态…" : "当前固件不支持弱区自动增强，升级 Curva 固件后可用。",
+      };
+    const classic = status.mode === 0,
+      thresholds = Array.isArray(opts.thresholds) ? opts.thresholds : null,
+      iso = opts.isolation ?? curvaIsolation(status),
+      isolated = new Set(iso.supported ? iso.zones : []),
+      weak = new Set(weakZones),
+      boosted = new Set(boostZones),
+      recorded = (z) =>
+        opts.overrides instanceof Map ? opts.overrides.get(z) : opts.overrides?.[z];
+    const zones = Array.from({ length: CURVA_ZONES }, (_, zone) => {
+      const isWeak = weak.has(zone),
+        isBoosted = boosted.has(zone),
+        locked = classic
+          ? "经典模式不启用增强"
+          : thresholds && curvaWeakThresholdOff(thresholds[zone])
+            ? "分区已禁用"
+            : isolated.has(zone)
+              ? "分区已隔离"
+              : "";
+      // null = unknown: the firmware may still hold an override set before
+      // a reconnect, so "auto" is never assumed.
+      let override = null;
+      const rec = recorded(zone);
+      if (locked) override = null; // firmware forces boost off; override moot
+      else if (isBoosted && !isWeak) override = "on";
+      else if (isWeak && !isBoosted) override = "off";
+      else if (rec === "on" && isBoosted) override = "on";
+      else if (rec === "off" && !isBoosted) override = "off";
+      else if (rec === "auto" && isBoosted === isWeak) override = "auto";
+      const state = isBoosted ? "已开启" : "已关闭",
+        label = locked
+          ? isWeak ? `弱区 · ${locked}` : state
+          : override === "on" || override === "off"
+            ? `${state} · 手动`
+            : override === "auto"
+              ? `${state} · 自动`
+              : state;
+      return {
+        zone,
+        name: curvaZoneName(zone),
+        weak: isWeak,
+        boosted: isBoosted,
+        override,
+        locked,
+        label,
+        tone: isWeak || isBoosted ? "caution" : "none",
+      };
+    });
+    let text;
+    if (classic) text = "经典模式下固件不启用弱区增强；切换到其他触摸模式后自动生效。";
+    else if (!weakZones.length && !boostZones.length) text = "未检测到弱区，所有分区按常规判定。";
+    else
+      text = `检测到弱区 ${weakZones.length} 个 · 已增强 ${boostZones.length} 个。` +
+        "固件已在后台自动处理，无需操作。";
+    return {
+      supported: true,
+      ready: true,
+      classic,
+      weakZones,
+      boostZones,
+      zones,
+      tone: weakZones.length || boostZones.length ? "caution" : "none",
+      text,
+    };
+  }
+  // `curva-weak-boost` argument: choice "auto" → null (follow firmware),
+  // "on" → true (force boost), "off" → false (force plain detection).
+  function curvaWeakBoostRequest(zone, choice) {
+    if (!Number.isInteger(zone) || zone < 0 || zone >= CURVA_ZONES)
+      throw Error("弱区增强分区无效（应为 0～33）");
+    if (!Object.hasOwn(CURVA_WEAK_CHOICES, choice)) throw Error("弱区增强选项无效");
+    return { zone, enabled: CURVA_WEAK_CHOICES[choice] };
+  }
   // Zero-drift step bar: 0 等待空载 → 1 前段估基 → 2 后段复验 → 3 结果.
   // The host call blocks for the whole run, so the in-flight step follows
   // the firmware schedule (front window ~2 s, then the raw re-check).
@@ -2246,7 +2366,7 @@
   // ---------- Online update (docs/ONLINE_UPDATE_ARCHITECTURE.md §四/§五) ----------
   // Pure helpers shared by renderer.js (badge, banner, firmware page, 60 s
   // local fallback) and the tests. Nothing here talks to the host.
-  const STUDIO_VERSION = "0.1.0-alpha.15",
+  const STUDIO_VERSION = "0.1.0-alpha.16",
     UPDATE_SKELETON_MS = 5000,
     UPDATE_FALLBACK_MS = 60000,
     UPDATE_REFRESH_COOLDOWN_MS = 10000,
@@ -3090,6 +3210,11 @@
     curvaStreamTrust,
     curvaZoneState,
     curvaIsolationSummary,
+    CURVA_WEAK_CHOICES,
+    curvaWeakBoostView,
+    curvaWeakBoostRequest,
+    curvaWeakThresholdOff,
+    curvaOptimiserWarning,
     curvaZdStep,
     curvaBootCalCounts,
     curvaStreamIngest,

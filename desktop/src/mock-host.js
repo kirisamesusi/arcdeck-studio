@@ -36,6 +36,13 @@
 //                        twice with different SHA-256 (发布异常, never flashable)
 // Curva also reports capabilities.curvaZoneDisable, snapshot.curvaStream
 // (firmware 20 ms / 300 Hz windows) and curva-ito-status.faultCodes (34 × 0..4).
+// Every Curva except curva-old-fw also reports capabilities.curvaWeakBoost:
+// curva-ito-status and curva-zero-drift carry weakMask / weakZones /
+// weakBoostMask / weakBoostZones. An enabled, non-isolated zone is weak when
+// its threshold is < 500 or its channel is noisy (B3 by default);
+// hint("curva-weak", { noisyZones: [...] }) replaces the noisy set and the
+// action curva-weak-boost { zone, enabled: null | true | false } sets the
+// RAM override (kept across reconnects, like the firmware).
 // Online update drill (docs/ONLINE_UPDATE_ARCHITECTURE.md §四.2 / §五.2):
 //   ops update-check / studio-update-start / firmware-online-flash /
 //   update-job-status work without a board (flashing needs a connected
@@ -248,7 +255,7 @@
   // Manifest-shaped entries with host offerIds; nothing is downloaded and no
   // device is written. A drill flash only changes the simulated fwVersion.
   const MOCK_FIRMWARE_VERSION = "0.2.0",
-    DRILL_STUDIO_NEXT = "0.1.0-alpha.16",
+    DRILL_STUDIO_NEXT = "0.1.0-alpha.17",
     DRILL_FIRMWARE_NEXT = "0.2.1",
     DRILL_FIRMWARE_FLOOR = "0.1.9",
     DRILL_TICK_MS = 120,
@@ -497,6 +504,13 @@
         isolatedPhys: scenario === "curva-isolate" ? [0, 33] : [],
         paused: scenario === "curva-pause",
         stageOverride: null,
+        // Weak-zone auto boost: injected noisy channels (logical zones; B3
+        // demo by default, hint "curva-weak" replaces them) feed the
+        // firmware verdict together with any threshold < 500, and the
+        // per-zone RAM override from `curva-weak-boost` (zone → true /
+        // false) survives reconnects like the real firmware RAM.
+        noisyZones: [10],
+        boostOverride: {},
       };
     }
     const oldCurvaFw = scenario === "curva-old-fw",
@@ -539,6 +553,27 @@
         return ito.faultCodes?.[i] || (isolated.includes(i) ? 2 : ito.faultZones.includes(i) ? 3 : 0);
       });
     }
+    // Weak-zone auto boost (capabilities.curvaWeakBoost; firmware
+    // refresh_weak): only enabled, non-isolated zones are eligible; an
+    // eligible zone is weak when its threshold is below WEAK_ON_LIMIT (500)
+    // or its channel is noisy; classic mode (0) boosts nothing; an override
+    // replaces the firmware verdict.
+    const weakBoost = backend === "curva" && !oldCurvaFw,
+      WEAK_ON_LIMIT = 500;
+    function weakEligible(ito, zone) {
+      const t = boardState().config.threshold[zone];
+      return t !== 0 && t !== 65535 && !(bootView(ito)?.zones ?? []).includes(zone);
+    }
+    function weakFields(ito) {
+      if (!weakBoost) return {};
+      const threshold = boardState().config.threshold,
+        zones = Array.from({ length: 34 }, (_, z) => z).filter((z) => weakEligible(ito, z)),
+        weak = zones.filter((z) => threshold[z] < WEAK_ON_LIMIT || ito.noisyZones.includes(z)),
+        boost = ito.mode === 0 ? [] : zones.filter((z) =>
+          Object.hasOwn(ito.boostOverride, z) ? ito.boostOverride[z] : weak.includes(z)),
+        mask = (list) => list.reduce((m, z) => m | (1n << BigInt(z)), 0n).toString();
+      return { weakMask: mask(weak), weakZones: weak, weakBoostMask: mask(boost), weakBoostZones: boost };
+    }
     function itoStatus(ito) {
       const t = Date.now() - start,
         boot = bootFields(ito);
@@ -561,6 +596,7 @@
           ),
         ),
         refBase: [...ito.refBase],
+        ...weakFields(ito),
       };
     }
     function curvaIto() {
@@ -648,7 +684,7 @@
       const extra = (r) => ({
         recommended: r.version === newest,
         minDowngradeVersion: DRILL_FIRMWARE_FLOOR,
-        minStudioVersion: "0.1.0-alpha.15",
+        minStudioVersion: "0.1.0-alpha.16",
       });
       const offers = list.map((r) => drillOffer("firmware", target, r, extra(r)));
       // 发布异常 drill: the running version re-published with another hash.
@@ -958,6 +994,7 @@
         capabilities:
           backend === "curva" && !touchOnly()
             ? { curvaZoneDisable: !oldCurvaFw, curvaRebuild: !oldCurvaFw,
+                curvaWeakBoost: weakBoost,
                 ...(opticalLab ? { curvaOpticalLab: true } : {}) } : {},
         config: touchOnly() ? null : structuredClone(boardState().config),
         prime: hasTouch()
@@ -1288,8 +1325,12 @@
           ito.faultZones = faultZones.filter((z) => !isolatedNow.includes(z));
           // Same shape and key order as the real host (studio_backend.cpp);
           // the boot fields ride along only in the boot scenarios so the
-          // long-standing default reply shape stays as before.
+          // long-standing default reply shape stays as before. The weak-
+          // boost fields follow the capability instead, like the host
+          // (appended last whenever curvaWeakBoost is supported); a weak
+          // zone never fails the calibration (code 0).
           const bootReply = () => (bootScenario ? bootFields(ito) : {});
+          const weakReply = () => weakFields(ito);
           if (faultZones.length)
             return {
               ok: false,
@@ -1299,6 +1340,7 @@
               oldBase,
               newBase: oldBase,
               savedRef: false,
+              ...weakReply(),
             };
           ito.drift++;
           ito.base = oldBase.map((v, i) =>
@@ -1317,7 +1359,27 @@
             oldBase,
             newBase: [...ito.base],
             savedRef,
+            ...weakReply(),
           };
+        }
+        case "curva-weak-boost": {
+          const ito = curvaIto();
+          if (!weakBoost) throw Error("当前固件不支持逐区弱区增强");
+          const zone = arg?.zone,
+            enabled = arg?.enabled;
+          if (!inRange(zone, 0, 33) || !(enabled === null || typeof enabled === "boolean"))
+            throw Error("弱区增强参数无效");
+          // Firmware refusal 3: busy, calibrating or the panel is touched.
+          const boot = bootView(ito);
+          if (curvaButtons || Number.isInteger(pressed) || ito.calibrating ||
+              (boot && boot.stage >= 1 && boot.stage <= 3))
+            throw Error("手台忙碌，请松开面板后重试");
+          // Firmware refusal 4: classic mode, disabled or isolated zone.
+          if (!weakEligible(ito, zone) || ito.mode === 0)
+            throw Error("经典模式、已禁用或已隔离的分区不支持弱区增强");
+          if (enabled === null) delete ito.boostOverride[zone];
+          else ito.boostOverride[zone] = enabled;
+          return itoStatus(ito);
         }
         case "nfc-status":
           return structuredClone(nfc());
@@ -1732,6 +1794,14 @@
             ito.isolatedPhys = [...new Set(data.isolatedPhys.filter((p) => inRange(p, 0, 33)))].sort((a, b) => a - b);
           if (typeof data.paused === "boolean") ito.paused = data.paused;
           ito.bootTimeline = false;
+        }
+        // Weak-zone verdict: { noisyZones?: logical[] } (or a bare array)
+        // replaces the injected noisy channels; low thresholds (< 500) are
+        // judged weak on their own from the live config.
+        if (kind === "curva-weak" && backend === "curva" && weakBoost) {
+          const zones = Array.isArray(data) ? data : data?.noisyZones;
+          if (Array.isArray(zones))
+            boardState().ito.noisyZones = [...new Set(zones.filter((z) => inRange(z, 0, 33)))].sort((a, b) => a - b);
         }
         // Online update drill: { mode?, fault?, delayMs? } (null resets).
         if (kind === "update" && data && typeof data === "object") {

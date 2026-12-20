@@ -333,7 +333,12 @@ test("P2: old-firmware mock returns explicit null curvaStream / faultCodes like 
     const zd = await cur.act("curva-zero-drift", {});
     assert.equal(zd.ok, true);
     assert.deepEqual(zd.faultCodes, Array(34).fill(0));
-    assert.deepEqual(Object.keys(zd), ["ok", "faultZones", "faultCodes", "oldBase", "newBase", "savedRef"]);
+    // curvaWeakBoost is supported by default, so the weak fields ride
+    // along last — same order as studio_backend.cpp.
+    assert.deepEqual(Object.keys(zd), [
+      "ok", "faultZones", "faultCodes", "oldBase", "newBase", "savedRef",
+      "weakMask", "weakZones", "weakBoostMask", "weakBoostZones",
+    ]);
   } finally {
     cur.host.dispose();
   }

@@ -98,10 +98,10 @@
             data-dot="false"
             aria-haspopup="dialog"
             aria-controls="studio-update-dialog"
-            title="ArcDeck Studio 0.1.0-alpha.15"
-            aria-label="ArcDeck Studio 0.1.0-alpha.15，查看更新"
+            title="ArcDeck Studio 0.1.0-alpha.16"
+            aria-label="ArcDeck Studio 0.1.0-alpha.16，查看更新"
           >
-            <span id="update-badge-text">ALPHA 15</span
+            <span id="update-badge-text">ALPHA 16</span
             ><span class="update-dot" aria-hidden="true"></span>
           </button>
           <button
@@ -1519,103 +1519,6 @@
             <canvas id="waveform" width="1000" height="360"></canvas>
             <p id="capture-count">0 / 3000 帧</p>
           </article>
-          <article
-            id="curva-health-card"
-            class="card"
-            data-cap="touch-curva"
-            aria-labelledby="curva-health-title"
-            tabindex="-1"
-          >
-            <div class="card-heading">
-              <h2 id="curva-health-title">ITO 健康状态</h2>
-              <span id="curva-health-level" class="pill ch-level" data-level="none"
-                >未体检</span
-              >
-            </div>
-            <p id="curva-health-gaps" class="ch-gaps" role="status">帧间隔：—</p>
-            <div id="curva-health-boot" class="ch-boot" data-tone="none" role="status" hidden>
-              <span class="caption">开机校准</span
-              ><b id="curva-health-boot-stage" class="pill ch-boot-stage">—</b
-              ><span id="curva-health-boot-text" class="ch-boot-text"></span
-              ><button id="curva-iso-retry" type="button" disabled>重试隔离区</button>
-            </div>
-            <div
-              id="curva-health-summary"
-              class="ch-summary"
-              role="status"
-              aria-live="polite"
-            >
-              <div class="ch-counts">
-                <span class="ch-count" data-level="green"
-                  ><b data-count="green">—</b>健康</span
-                ><span class="ch-count" data-level="yellow"
-                  ><b data-count="yellow">—</b>注意</span
-                ><span class="ch-count" data-level="red"
-                  ><b data-count="red">—</b>异常</span
-                >
-              </div>
-              <ul class="ch-notes" role="list">
-                <li class="ch-note" data-level="none">
-                  连接 Curva 后做一次 10 s 空载体检即可生成健康卡。
-                </li>
-              </ul>
-            </div>
-            <ol id="curva-health-grid" class="ch-grid" role="list" aria-label="34 区健康徽章">
-              <li class="ch-cell" data-zone="0" data-group="A" data-level="none"><b>A1</b><small>—</small></li>
-              <li class="ch-cell" data-zone="1" data-group="A" data-level="none"><b>A2</b><small>—</small></li>
-              <li class="ch-cell" data-zone="2" data-group="A" data-level="none"><b>A3</b><small>—</small></li>
-              <li class="ch-cell" data-zone="3" data-group="A" data-level="none"><b>A4</b><small>—</small></li>
-              <li class="ch-cell" data-zone="4" data-group="A" data-level="none"><b>A5</b><small>—</small></li>
-              <li class="ch-cell" data-zone="5" data-group="A" data-level="none"><b>A6</b><small>—</small></li>
-              <li class="ch-cell" data-zone="6" data-group="A" data-level="none"><b>A7</b><small>—</small></li>
-              <li class="ch-cell" data-zone="7" data-group="A" data-level="none"><b>A8</b><small>—</small></li>
-              <li class="ch-cell" data-zone="8" data-group="B" data-level="none"><b>B1</b><small>—</small></li>
-              <li class="ch-cell" data-zone="9" data-group="B" data-level="none"><b>B2</b><small>—</small></li>
-              <li class="ch-cell" data-zone="10" data-group="B" data-level="none"><b>B3</b><small>—</small></li>
-              <li class="ch-cell" data-zone="11" data-group="B" data-level="none"><b>B4</b><small>—</small></li>
-              <li class="ch-cell" data-zone="12" data-group="B" data-level="none"><b>B5</b><small>—</small></li>
-              <li class="ch-cell" data-zone="13" data-group="B" data-level="none"><b>B6</b><small>—</small></li>
-              <li class="ch-cell" data-zone="14" data-group="B" data-level="none"><b>B7</b><small>—</small></li>
-              <li class="ch-cell" data-zone="15" data-group="B" data-level="none"><b>B8</b><small>—</small></li>
-              <li class="ch-cell" data-zone="16" data-group="C" data-level="none"><b>C1</b><small>—</small></li>
-              <li class="ch-cell" data-zone="17" data-group="C" data-level="none"><b>C2</b><small>—</small></li>
-              <li class="ch-cell" data-zone="18" data-group="D" data-level="none"><b>D1</b><small>—</small></li>
-              <li class="ch-cell" data-zone="19" data-group="D" data-level="none"><b>D2</b><small>—</small></li>
-              <li class="ch-cell" data-zone="20" data-group="D" data-level="none"><b>D3</b><small>—</small></li>
-              <li class="ch-cell" data-zone="21" data-group="D" data-level="none"><b>D4</b><small>—</small></li>
-              <li class="ch-cell" data-zone="22" data-group="D" data-level="none"><b>D5</b><small>—</small></li>
-              <li class="ch-cell" data-zone="23" data-group="D" data-level="none"><b>D6</b><small>—</small></li>
-              <li class="ch-cell" data-zone="24" data-group="D" data-level="none"><b>D7</b><small>—</small></li>
-              <li class="ch-cell" data-zone="25" data-group="D" data-level="none"><b>D8</b><small>—</small></li>
-              <li class="ch-cell" data-zone="26" data-group="E" data-level="none"><b>E1</b><small>—</small></li>
-              <li class="ch-cell" data-zone="27" data-group="E" data-level="none"><b>E2</b><small>—</small></li>
-              <li class="ch-cell" data-zone="28" data-group="E" data-level="none"><b>E3</b><small>—</small></li>
-              <li class="ch-cell" data-zone="29" data-group="E" data-level="none"><b>E4</b><small>—</small></li>
-              <li class="ch-cell" data-zone="30" data-group="E" data-level="none"><b>E5</b><small>—</small></li>
-              <li class="ch-cell" data-zone="31" data-group="E" data-level="none"><b>E6</b><small>—</small></li>
-              <li class="ch-cell" data-zone="32" data-group="E" data-level="none"><b>E7</b><small>—</small></li>
-              <li class="ch-cell" data-zone="33" data-group="E" data-level="none"><b>E8</b><small>—</small></li>
-            </ol>
-            <section class="ch-arrows-wrap" aria-labelledby="curva-health-arrows-title">
-              <h3 id="curva-health-arrows-title">串扰箭头 <small>按压源区时目标区被抬升的比例 · &gt;70% 为理线红线</small></h3>
-              <ul id="curva-health-arrows" class="ch-arrows" role="list">
-                <li class="ch-empty">尚无串扰数据（完成 L2 发货全校后显示）</li>
-              </ul>
-            </section>
-            <div class="row ch-actions">
-              <button id="curva-health-refresh" type="button" disabled>刷新状态</button
-              ><button
-                id="curva-health-zero-drift"
-                type="button"
-                aria-haspopup="dialog"
-                aria-controls="curva-zero-drift-dialog"
-                disabled
-              >零漂复位</button
-              ><button id="curva-health-export" type="button" disabled>
-                导出诊断 JSON
-              </button>
-            </div>
-          </article>
           <article class="card"><pre id="diagnostics">等待连接</pre></article>
         </div>
         <article
@@ -1962,6 +1865,182 @@
           </div>
           <p id="binding-status" class="hint"></p>
         </article>
+        <!-- ITO 健康: last card of 高级设置, folded by default. Weak-zone
+             auto boost is shown and edited ONLY here: never on the disc,
+             the overview strip, a popup or a calibration result. Real
+             isolation / fault zones keep their red overview prompts. -->
+        <article
+          id="curva-health-card"
+          class="card ito-fold-card"
+          data-cap="touch-curva"
+          aria-labelledby="curva-health-title"
+          tabindex="-1"
+        >
+          <details id="curva-health-fold" class="ito-fold">
+            <summary id="curva-health-fold-summary" class="ito-fold-summary">
+              <span class="ito-fold-heading"
+                ><h2 id="curva-health-title">ITO 健康状态</h2
+                ><small class="hint">健康诊断 · 弱区自动增强 · 正常情况下无需查看</small></span
+              ><span class="ito-fold-toggle" aria-hidden="true"
+                ><span class="when-closed">展开</span
+                ><span class="when-open">收起</span
+                ><i class="ito-fold-arrow">▼</i></span
+              >
+            </summary>
+            <div class="ito-fold-body">
+              <div class="ch-heading">
+                <span class="caption">34 区健康诊断</span>
+                <span id="curva-health-level" class="pill ch-level" data-level="none"
+                  >未体检</span
+                >
+              </div>
+              <p id="curva-health-gaps" class="ch-gaps" role="status">帧间隔：—</p>
+              <div id="curva-health-boot" class="ch-boot" data-tone="none" role="status" hidden>
+                <span class="caption">开机校准</span
+                ><b id="curva-health-boot-stage" class="pill ch-boot-stage">—</b
+                ><span id="curva-health-boot-text" class="ch-boot-text"></span
+                ><button id="curva-iso-retry" type="button" disabled>重试隔离区</button>
+              </div>
+              <div
+                id="curva-health-summary"
+                class="ch-summary"
+                role="status"
+                aria-live="polite"
+              >
+                <div class="ch-counts">
+                  <span class="ch-count" data-level="green"
+                    ><b data-count="green">—</b>健康</span
+                  ><span class="ch-count" data-level="yellow"
+                    ><b data-count="yellow">—</b>注意</span
+                  ><span class="ch-count" data-level="red"
+                    ><b data-count="red">—</b>异常</span
+                  >
+                </div>
+                <ul class="ch-notes" role="list">
+                  <li class="ch-note" data-level="none">
+                    连接 Curva 后做一次 10 s 空载体检即可生成健康卡。
+                  </li>
+                </ul>
+              </div>
+              <ol id="curva-health-grid" class="ch-grid" role="list" aria-label="34 区健康徽章">
+                <li class="ch-cell" data-zone="0" data-group="A" data-level="none"><b>A1</b><small>—</small></li>
+                <li class="ch-cell" data-zone="1" data-group="A" data-level="none"><b>A2</b><small>—</small></li>
+                <li class="ch-cell" data-zone="2" data-group="A" data-level="none"><b>A3</b><small>—</small></li>
+                <li class="ch-cell" data-zone="3" data-group="A" data-level="none"><b>A4</b><small>—</small></li>
+                <li class="ch-cell" data-zone="4" data-group="A" data-level="none"><b>A5</b><small>—</small></li>
+                <li class="ch-cell" data-zone="5" data-group="A" data-level="none"><b>A6</b><small>—</small></li>
+                <li class="ch-cell" data-zone="6" data-group="A" data-level="none"><b>A7</b><small>—</small></li>
+                <li class="ch-cell" data-zone="7" data-group="A" data-level="none"><b>A8</b><small>—</small></li>
+                <li class="ch-cell" data-zone="8" data-group="B" data-level="none"><b>B1</b><small>—</small></li>
+                <li class="ch-cell" data-zone="9" data-group="B" data-level="none"><b>B2</b><small>—</small></li>
+                <li class="ch-cell" data-zone="10" data-group="B" data-level="none"><b>B3</b><small>—</small></li>
+                <li class="ch-cell" data-zone="11" data-group="B" data-level="none"><b>B4</b><small>—</small></li>
+                <li class="ch-cell" data-zone="12" data-group="B" data-level="none"><b>B5</b><small>—</small></li>
+                <li class="ch-cell" data-zone="13" data-group="B" data-level="none"><b>B6</b><small>—</small></li>
+                <li class="ch-cell" data-zone="14" data-group="B" data-level="none"><b>B7</b><small>—</small></li>
+                <li class="ch-cell" data-zone="15" data-group="B" data-level="none"><b>B8</b><small>—</small></li>
+                <li class="ch-cell" data-zone="16" data-group="C" data-level="none"><b>C1</b><small>—</small></li>
+                <li class="ch-cell" data-zone="17" data-group="C" data-level="none"><b>C2</b><small>—</small></li>
+                <li class="ch-cell" data-zone="18" data-group="D" data-level="none"><b>D1</b><small>—</small></li>
+                <li class="ch-cell" data-zone="19" data-group="D" data-level="none"><b>D2</b><small>—</small></li>
+                <li class="ch-cell" data-zone="20" data-group="D" data-level="none"><b>D3</b><small>—</small></li>
+                <li class="ch-cell" data-zone="21" data-group="D" data-level="none"><b>D4</b><small>—</small></li>
+                <li class="ch-cell" data-zone="22" data-group="D" data-level="none"><b>D5</b><small>—</small></li>
+                <li class="ch-cell" data-zone="23" data-group="D" data-level="none"><b>D6</b><small>—</small></li>
+                <li class="ch-cell" data-zone="24" data-group="D" data-level="none"><b>D7</b><small>—</small></li>
+                <li class="ch-cell" data-zone="25" data-group="D" data-level="none"><b>D8</b><small>—</small></li>
+                <li class="ch-cell" data-zone="26" data-group="E" data-level="none"><b>E1</b><small>—</small></li>
+                <li class="ch-cell" data-zone="27" data-group="E" data-level="none"><b>E2</b><small>—</small></li>
+                <li class="ch-cell" data-zone="28" data-group="E" data-level="none"><b>E3</b><small>—</small></li>
+                <li class="ch-cell" data-zone="29" data-group="E" data-level="none"><b>E4</b><small>—</small></li>
+                <li class="ch-cell" data-zone="30" data-group="E" data-level="none"><b>E5</b><small>—</small></li>
+                <li class="ch-cell" data-zone="31" data-group="E" data-level="none"><b>E6</b><small>—</small></li>
+                <li class="ch-cell" data-zone="32" data-group="E" data-level="none"><b>E7</b><small>—</small></li>
+                <li class="ch-cell" data-zone="33" data-group="E" data-level="none"><b>E8</b><small>—</small></li>
+              </ol>
+              <section class="ch-arrows-wrap" aria-labelledby="curva-health-arrows-title">
+                <h3 id="curva-health-arrows-title">串扰箭头 <small>按压源区时目标区被抬升的比例 · &gt;70% 为理线红线</small></h3>
+                <ul id="curva-health-arrows" class="ch-arrows" role="list">
+                  <li class="ch-empty">尚无串扰数据（完成 L2 发货全校后显示）</li>
+                </ul>
+              </section>
+              <!-- Weak-zone auto boost (capabilities.curvaWeakBoost). Amber
+                   --ad-caution-* only: a weak zone is NOT a fault (code 0). -->
+              <section
+                id="curva-weak-boost"
+                class="ch-weak"
+                data-tone="none"
+                aria-labelledby="curva-weak-title"
+              >
+                <div class="ch-weak-heading">
+                  <h3 id="curva-weak-title">弱区自动增强</h3>
+                  <span id="curva-weak-count" class="ch-weak-count" hidden>—</span>
+                </div>
+                <p id="curva-weak-summary" class="hint" role="status">
+                  连接 Curva 后读取弱区状态。
+                </p>
+                <p id="curva-weak-upgrade" class="ch-weak-upgrade" hidden>
+                  当前固件不支持弱区自动增强。升级 Curva 固件后，固件会在后台自动识别信号偏弱的分区并开启增强，这里也会出现逐区开关。
+                </p>
+                <div id="curva-weak-body" class="ch-weak-body" hidden>
+                  <dl class="ch-weak-lists">
+                    <div>
+                      <dt><i class="ch-weak-key" data-kind="weak" aria-hidden="true"></i>检测到的弱区</dt>
+                      <dd id="curva-weak-zones">—</dd>
+                    </div>
+                    <div>
+                      <dt><i class="ch-weak-key" data-kind="boost" aria-hidden="true"></i>已启用增强</dt>
+                      <dd id="curva-weak-boost-zones">—</dd>
+                    </div>
+                  </dl>
+                  <div
+                    id="curva-weak-grid"
+                    class="ch-grid ch-weak-grid"
+                    role="group"
+                    aria-label="逐区弱区增强：点选分区后在下方设置"
+                  ></div>
+                  <div class="ch-weak-control">
+                    <span class="caption"
+                      >已选分区 <b id="curva-weak-zone-name">—</b></span
+                    >
+                    <div
+                      id="curva-weak-choice"
+                      class="ch-weak-choice effect-tabs"
+                      role="group"
+                      aria-label="该分区的弱区增强方式"
+                    >
+                      <button type="button" data-weak-choice="auto" aria-pressed="false" disabled>
+                        恢复自动
+                      </button>
+                      <button type="button" data-weak-choice="on" aria-pressed="false" disabled>
+                        强制开启
+                      </button>
+                      <button type="button" data-weak-choice="off" aria-pressed="false" disabled>
+                        强制关闭
+                      </button>
+                    </div>
+                  </div>
+                  <p id="curva-weak-status" class="hint" role="status">
+                    「恢复自动」跟随固件判定。手动设置只保存在设备内存中，断电或重启后恢复自动；重新连接后无法确认的分区只显示实际状态（已开启 / 已关闭）。
+                  </p>
+                </div>
+              </section>
+              <div class="row ch-actions">
+                <button id="curva-health-refresh" type="button" disabled>刷新状态</button
+                ><button
+                  id="curva-health-zero-drift"
+                  type="button"
+                  aria-haspopup="dialog"
+                  aria-controls="curva-zero-drift-dialog"
+                  disabled
+                >零漂复位</button
+                ><button id="curva-health-export" type="button" disabled>
+                  导出诊断 JSON
+                </button>
+              </div>
+            </div>
+          </details>
+        </article>
       </section>
       <section id="page-update" class="page">
         <article class="card settings-card" data-cap="no-keys">
@@ -2112,7 +2191,7 @@
         </section>
       </section>
       <footer>
-        ArcDeck Studio <span>0.1.0-alpha.15</span
+        ArcDeck Studio <span>0.1.0-alpha.16</span
         ><span id="footer-message">等待连接</span>
       </footer>
     </main>
@@ -2951,7 +3030,7 @@
       </div>
       <div class="version-line">
         <div>
-          <span>当前版本</span><strong id="studio-update-current">0.1.0-alpha.15</strong>
+          <span>当前版本</span><strong id="studio-update-current">0.1.0-alpha.16</strong>
         </div>
         <span class="version-arrow" aria-hidden="true">→</span>
         <div>

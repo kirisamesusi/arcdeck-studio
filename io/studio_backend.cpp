@@ -240,6 +240,7 @@ Json StudioBackend::connect(const std::string &path) {
       {"config", config}, {"prime", prime_state},
       {"capabilities", Object{{"curvaZoneDisable", bool(capabilities_ & curva_zone_disable)},
                               {"curvaOpticalLab", curva_optical_supported(backend_, info_, capabilities_)},
+                              {"curvaWeakBoost", backend_ == "curva" && curva_weak_supported(capabilities_)},
                               {"curvaRebuild", backend_ == "curva" && curva_rebuild_supported(capabilities_)}}}};
     event_("connection", state);
     if (channel_.connected()) sync_lighting(load_preferences());
@@ -290,7 +291,8 @@ bool StudioBackend::game() {
 
 Json StudioBackend::action(const std::string &name, const Json &arg) {
   if (!channel_.connected()) throw std::runtime_error("尚未连接 RP2040 管理接口");
-  if (name == "curva-ito-status" || name == "curva-ito-mode" || name == "curva-zero-drift")
+  if (name == "curva-ito-status" || name == "curva-ito-mode" ||
+      name == "curva-zero-drift" || name == "curva-weak-boost")
     return curva_touch(name, arg);
   if (name == "curva-optical") {
     if (!curva_optical_supported(backend_, info_, capabilities_))
@@ -503,7 +505,7 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
 Json StudioBackend::curva_touch(std::string_view name, const Json &arg) {
   constexpr uint8_t set_mode = 0x1b, save_ref = 0x1c, start_cal = 0x1d, telemetry = 0x1e;
   const bool boot = capabilities_ & curva_boot_cal;
-  const uint8_t view = boot ? 6 : (capabilities_ & curva_extended_telemetry) ? 2 : 0;
+  const uint8_t view = curva_telemetry_view(capabilities_);
   if (backend_ != "curva") throw std::runtime_error("当前硬件不支持 Curva ITO 稳星");
   const auto optional_flag = [&](std::string_view key) {
     if (arg.null()) return false;
@@ -511,6 +513,10 @@ Json StudioBackend::curva_touch(std::string_view name, const Json &arg) {
     const auto value = fields.find(key);
     return value != fields.end() && value->second.boolean();
   };
+  if (name == "curva-weak-boost") {
+    const auto request = curva_weak_request(capabilities_, arg);
+    channel_.request(32, request);
+  }
   if (name == "curva-ito-mode") {
     const auto mode = arg.get("mode").integer(0, 2);
     const std::array<uint8_t, 2> payload{uint8_t(mode), uint8_t(optional_flag("save"))};
@@ -551,11 +557,15 @@ Json StudioBackend::curva_touch(std::string_view name, const Json &arg) {
       if (e.status != 3 && e.status != 5 && !(rebuild && e.status == 4)) throw;
     }
   }
-  return Object{{"ok", confirmed}, {"faultZones", result.status.get("faultZones")},
+  Json response = Object{{"ok", confirmed}, {"faultZones", result.status.get("faultZones")},
     {"stage", result.status.get("stage")}, {"isolatedPhysMask", result.status.get("isolatedPhysMask")},
     {"isolatedZones", result.status.get("isolatedZones")},
     {"faultCodes", result.status.get("faultCodes")},
     {"oldBase", std::move(old_base)}, {"newBase", result.status.get("base")}, {"savedRef", saved_ref}};
+  if (curva_weak_supported(capabilities_))
+    for (const auto key : {"weakMask", "weakZones", "weakBoostMask", "weakBoostZones"})
+      response[key] = result.status.get(key);
+  return response;
 }
 
 Json StudioBackend::bind(const std::wstring &port, const std::wstring &target) {

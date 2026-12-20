@@ -596,7 +596,8 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
 #if !ARCDECK_PRIME_KEYS
         , touch.mode == TOUCH_CLASSIC ? 161u : touch.mode == TOUCH_ENHANCED ? 180u : 200u,
         (unsigned)(MGMT_CAP_TOUCH_STREAM | MGMT_CAP_TOUCH_DISABLE |
-                   MGMT_CAP_TOUCH_REBUILD | MGMT_CAP_BOOT_CAL | OPTICAL_CAP)
+                   MGMT_CAP_TOUCH_REBUILD | MGMT_CAP_BOOT_CAL |
+                   MGMT_CAP_WEAK_BOOST | OPTICAL_CAP)
 #endif
     );
     if (written < 0 || (size_t)written >= MGMT_MAX)
@@ -927,6 +928,11 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       if (rebuilding())
         stream_tx_len = 0;
     }
+    break;
+  case MGMT_TOUCH_WEAK_SET:
+    status = touch_weak_request(&touch, game_busy(now) || maintenance, p, n);
+    if (!status)
+      touch_path_invalidate();
     break;
   case MGMT_TOUCH_TELEMETRY:
     len = touch_telemetry_request(&touch, &config, out, button_edge_ms,
@@ -1446,6 +1452,12 @@ static void leds_tick(uint32_t now) {
   }
   uint8_t effect[27];
   bool policy_output = !maintenance && state != LIGHT_GAME;
+#if !ARCDECK_PRIME_KEYS
+  if (touch.cal_idle_lights) {
+    state = LIGHT_IDLE;
+    policy_output = true;
+  }
+#endif
   if (policy_output)
     lighting_effect(&light_policy, state, now, effect);
   // Global brightness cap: UI 0..100 maps to 0..50% actual LED PWM (128/255).
@@ -1469,7 +1481,7 @@ static void leds_tick(uint32_t now) {
   dma_channel_set_read_addr(led_dma, led_pixels, false);
   dma_channel_set_trans_count(led_dma, 16, true);
 #if !ARCDECK_PRIME_KEYS
-  // Allow the 16 WS2812 pixels to shift and latch before accepting samples.
+  // Start the 200 ms quiet period after the 16 pixels have latched.
   touch_idle_lights_started(&touch, now + 2);
 #endif
 }
@@ -1622,8 +1634,13 @@ int main(void) {
   // for independent section saves.
   if (persisted_touch.mode == TOUCH_ITO)
     dirty = touch_config_migrate_ito(&config);
-  touch_configure(&touch, &config, &persisted_touch,
-                  to_ms_since_boot(get_absolute_time()));
+  uint32_t boot_ms = to_ms_since_boot(get_absolute_time());
+  touch_configure(&touch, &config, &persisted_touch, boot_ms);
+  // Enhanced used to seed from the first frame, bypassing boot verification.
+  if (touch.mode == TOUCH_ENHANCED) {
+    start_touch_calibration(boot_ms);
+    touch.cal_retry = true;
+  }
 #endif
   uint8_t previous_keys[14] = {0};
   bool hid_sent = false;

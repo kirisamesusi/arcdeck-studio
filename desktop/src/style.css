@@ -54,6 +54,12 @@
   --ad-warn-bg: #ffe3ee;
   --ad-warn-border: #b3164d;
   --ad-warn-ink: #8f113d;
+  /* Amber "caution" (not a fault): weak-zone auto boost. Never mix with the
+     rose --ad-warn-* (real isolation / fault). ink/bg 7.4:1, border/bg 4.1:1,
+     border/#fff 5.0:1. */
+  --ad-caution-bg: #ffe7b3;
+  --ad-caution-border: #a35f00;
+  --ad-caution-ink: #6b3f00;
   --ad-dot: #ebd9bc;
   --ad-zone-hot: #ff4f93;
   /* Portrait cabinet geometry (9:16 with a physical bezel band in the middle).
@@ -4409,6 +4415,10 @@ html[data-theme="dark"] {
   --ad-warn-bg: #3b1e2d;
   --ad-warn-border: #e0618d;
   --ad-warn-ink: #ffc2d7;
+  /* ink/bg 10.5:1, border/bg 7.2:1, border/--dm-surface 8.7:1. */
+  --ad-caution-bg: #3a2c12;
+  --ad-caution-border: #f0b23c;
+  --ad-caution-ink: #ffdf9e;
   --ad-dot: #2d2645;
 }
 html[data-theme="dark"] body {
@@ -5467,7 +5477,7 @@ html[data-theme="dark"] .com-change-row:nth-child(4) {
   list-style: none;
 }
 /* A, B, C, D, E each start a new row (C only has two zones). */
-:is(.ch-cell, .ct-bar):is(
+:is(.ch-cell, .ch-weak-cell, .ct-bar):is(
     [data-zone="0"],
     [data-zone="8"],
     [data-zone="16"],
@@ -5595,6 +5605,251 @@ html[data-theme="dark"] .com-change-row:nth-child(4) {
   border-style: dashed;
   background: transparent;
   color: var(--muted);
+}
+
+/* ---- ITO 健康 fold: last card of 高级设置, collapsed by default ----
+   §3.6: the drawn arrow always points down (▼) and never rotates; the
+   展开 / 收起 text carries the state. */
+.ito-fold-card {
+  padding: 0;
+}
+.ito-fold-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 22px 28px;
+  border-radius: 22px;
+  list-style: none;
+}
+.ito-fold-summary::-webkit-details-marker {
+  display: none;
+}
+.ito-fold-summary:hover {
+  background: var(--ad-tint-lavender);
+}
+.ito-fold[open] > .ito-fold-summary {
+  margin-bottom: 0;
+  border-bottom: 2px dashed var(--line);
+  border-radius: 22px 22px 0 0;
+}
+.ito-fold-heading {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.ito-fold-heading h2 {
+  margin: 0;
+}
+.ito-fold-heading small {
+  overflow: hidden;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ito-fold-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border: 2px solid var(--ad-border);
+  border-radius: 999px;
+  background: var(--ad-surface-inset);
+  box-shadow: 2px 2px 0 var(--ad-shadow);
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.ito-fold-arrow {
+  font-size: 10px;
+  font-style: normal;
+  line-height: 1;
+}
+.ito-fold .when-open,
+.ito-fold[open] .when-closed {
+  display: none;
+}
+.ito-fold[open] .when-open {
+  display: inline;
+}
+.ito-fold-body {
+  padding: 18px 28px 28px;
+}
+.ch-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* ---- Weak-zone auto boost (amber --ad-caution-*, never --ad-warn-*) ---- */
+.ch-weak {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 2px dashed var(--line);
+}
+.ch-weak-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ch-weak-heading h3 {
+  margin: 0;
+}
+.ch-weak-count {
+  padding: 3px 12px;
+  border: 2px solid var(--ad-border);
+  border-radius: 999px;
+  background: var(--ad-surface-inset);
+  color: var(--muted);
+  font: 700 12px/1.5 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  white-space: nowrap;
+  word-break: keep-all;
+}
+.ch-weak[data-tone="caution"] .ch-weak-count {
+  border-color: var(--ad-caution-border);
+  background: var(--ad-caution-bg);
+  color: var(--ad-caution-ink);
+}
+.ch-weak-upgrade {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border: 2px dashed var(--ad-border);
+  border-radius: 12px;
+  background: var(--ad-surface-inset);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ch-weak-lists {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 12px 0 0;
+}
+.ch-weak-lists > div {
+  min-width: 0;
+  padding: 8px 12px;
+  border: 2px solid var(--ad-border);
+  border-radius: 12px;
+  background: var(--ad-surface-soft);
+}
+.ch-weak-lists dt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ch-weak-lists dd {
+  margin: 2px 0 0;
+  font: 500 14px/1.5 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  overflow-wrap: anywhere;
+}
+.ch-weak-key {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--ad-caution-border);
+  border-radius: 4px;
+  background: var(--ad-caution-bg);
+}
+.ch-weak-key[data-kind="boost"] {
+  background: var(--ad-caution-border);
+}
+.ch-weak-cell {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 0;
+  min-width: 0;
+  min-height: 0;
+  padding: 5px 2px 4px;
+  border: 2px solid var(--ad-border);
+  border-radius: 12px;
+  background: var(--ito-none);
+  box-shadow: 2px 2px 0 var(--ad-shadow);
+  color: var(--muted);
+  font-weight: 400;
+  white-space: normal;
+}
+.ch-weak-cell b {
+  font: 600 15px/1.1 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+.ch-weak-cell small {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 10.5px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ch-weak-cell:hover:not(:disabled) {
+  background: var(--ad-tint-lavender);
+  box-shadow: 3px 3px 0 var(--ad-shadow);
+}
+.ch-weak-cell[data-tone="caution"],
+.ch-weak-cell[data-tone="caution"]:hover:not(:disabled) {
+  border-color: var(--ad-caution-border);
+  background: var(--ad-caution-bg);
+  color: var(--ad-caution-ink);
+}
+/* Not colour alone: boosted zones get a ▲ badge, forced-off a dashed edge. */
+.ch-weak-cell[data-boosted="true"]::after {
+  position: absolute;
+  top: -7px;
+  right: -6px;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--ad-caution-border);
+  border-radius: 50%;
+  background: var(--ad-surface);
+  color: var(--ad-caution-border);
+  font: 700 8px/1 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  content: "▲";
+}
+.ch-weak-cell[data-override="off"] {
+  border-style: dashed;
+}
+.ch-weak-cell[aria-pressed="true"] {
+  outline: 3px solid #7c5cff;
+  outline-offset: 2px;
+}
+.ch-weak-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  margin-top: 14px;
+}
+.ch-weak-control .caption {
+  white-space: nowrap;
+}
+.ch-weak-choice {
+  flex: 1 1 300px;
+  max-width: 420px;
+}
+.ch-weak-body > .hint {
+  margin: 10px 0 0;
+}
+html[data-theme="dark"] .ch-weak-cell {
+  background: var(--ito-none);
+  border-color: var(--dm-border);
+  color: var(--muted);
+}
+html[data-theme="dark"] .ch-weak-cell:hover:not(:disabled) {
+  background: var(--ad-tint-lavender);
+}
+html[data-theme="dark"] .ch-weak-cell[data-tone="caution"],
+html[data-theme="dark"] .ch-weak-cell[data-tone="caution"]:hover:not(:disabled) {
+  border-color: var(--ad-caution-border);
+  background: var(--ad-caution-bg);
+  color: var(--ad-caution-ink);
 }
 
 /* ---- Calibration dialog: L1 / L2 track ---- */
@@ -5827,15 +6082,27 @@ html[data-theme="dark"] .com-change-row:nth-child(4) {
     gap: 6px;
     margin-top: 10px;
   }
-  .ch-cell {
+  .ch-cell,
+  .ch-weak-cell {
     padding: 3px 1px;
     border-radius: 9px;
   }
-  .ch-cell b {
+  .ch-cell b,
+  .ch-weak-cell b {
     font-size: 13px;
   }
-  .ch-cell small {
+  .ch-cell small,
+  .ch-weak-cell small {
     display: none;
+  }
+  .ito-fold-summary {
+    padding: 14px 16px;
+  }
+  .ito-fold-body {
+    padding: 12px 16px 18px;
+  }
+  .ch-weak-lists {
+    grid-template-columns: minmax(0, 1fr);
   }
   .ch-arrows {
     max-height: 120px;

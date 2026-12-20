@@ -10,7 +10,7 @@ Json decode_snapshot(std::span<const uint8_t> bytes);
 enum ManagementCapability : uint32_t {
   curva_extended_telemetry = 1u << 0, curva_zone_disable = 1u << 1,
   curva_touch_rebuild = 1u << 2, curva_optical_lab = 1u << 3,
-  curva_boot_cal = 1u << 4,
+  curva_boot_cal = 1u << 4, curva_weak_boost = 1u << 5,
 };
 uint32_t management_capabilities(const Json &info);
 bool curva_optical_supported(std::string_view backend, const Json &info, uint32_t capabilities);
@@ -27,6 +27,9 @@ struct CurvaTouchTelemetry {
   Json status;
   bool confirmed{}, rebuild{}, interrupted{};
 };
+bool curva_weak_supported(uint32_t capabilities);
+uint8_t curva_telemetry_view(uint32_t capabilities);
+Bytes curva_weak_request(uint32_t capabilities, const Json &arg);
 bool curva_rebuild_supported(uint32_t capabilities);
 Bytes curva_calibration_request(uint32_t capabilities, bool rebuild);
 bool curva_calibration_confirmed(const CurvaTouchTelemetry &result, bool rebuild);
