@@ -1,4 +1,8 @@
 #include "optical_lab.h"
+#include "button_inputs.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <stdio.h>
 
@@ -20,7 +24,113 @@ static void qualify(uint8_t target) {
   assert(!stable(target, target, 2) && state.down == target && !state.verified);
   assert(!stable(target, 0, 2) && state.verified == target && state.present == target);
 }
+#if !ARCDECK_PRIME_KEYS
+enum { A3 = 1u << 2, A6 = 1u << 5, FUNCTION = 1u << 13 };
+static MainKeyPresence keys;
+static uint16_t buttons, candidate;
+static uint32_t edges[14];
+static uint8_t delay_ring[INPUT_DELAY_SLOTS];
+static unsigned probes;
+static uint8_t follows_pull = 0xff;
+
+static uint8_t probe(uint8_t mask) {
+  assert(mask && !(mask & ~keys.present) && !(mask & ~keys.monitored));
+  probes++;
+  return mask & follows_pull;
+}
+static void tick(uint32_t ms, uint16_t low, bool busy) {
+  unsigned prior = probes;
+  uint16_t levels = ~low;
+  uint8_t removed = main_keys_tick(&keys, ms, levels, busy, probe);
+  if (busy)
+    assert(!removed && probes == prior);
+  clear_removed_buttons(removed, &buttons, &candidate, delay_ring);
+  debounce_buttons(pressed_buttons(levels, keys.monitored, keys.present),
+                   ms, 2, &buttons, &candidate, edges);
+}
+static void test_main_keys(void) {
+  main_keys_configure(&keys, 0xff);
+  assert(!keys.present);
+  for (unsigned ms = 1; ms <= 100; ++ms) {
+    tick(ms, A6, false);
+    assert(keys.present == (ms >= 3 ? A6 : 0));
+    assert(!candidate && !buttons && !probes);
+  }
+  tick(101, 0, false);
+  assert(candidate == A6 && !buttons);
+  tick(102, 0, false);
+  tick(103, 0, false);
+  assert(buttons == A6 && probes == 1);
+  for (unsigned ms = 104; ms <= 106; ++ms)
+    tick(ms, A6, false);
+  assert(!buttons && !candidate && !keys.floating);
+  tick(107, A3 | A6, false);
+  tick(108, A6, false); // A single glitch cannot enroll A3.
+  for (unsigned ms = 109; ms <= 111; ++ms) {
+    tick(ms, A3 | A6, false);
+    assert(keys.present == (ms == 111 ? A3 | A6 : A6));
+  }
+  // Start with partial unplug evidence, then spend 5 s holding through a game.
+  for (unsigned ms = 112; ms < 1500; ++ms)
+    tick(ms, A3, false);
+  assert(keys.floating == A6);
+  for (unsigned ms = 1500; ms < 6500; ++ms) {
+    tick(ms, A3, true);
+    assert(keys.present == (A3 | A6) && buttons == A6 && !keys.floating);
+  }
+  // Idle starts a fresh 1500 ms interval. A concurrent function switch
+  // and queued samples for another main key must survive removal.
+  for (unsigned ms = 6500; ms < 8000; ++ms) {
+    tick(ms, A3 | FUNCTION, false);
+    assert(keys.present == (A3 | A6) && (buttons & A6));
+  }
+  memset(delay_ring, A3 | A6, sizeof delay_ring);
+  tick(8000, A3 | FUNCTION, false);
+  assert(keys.present == A3 && buttons == FUNCTION && candidate == FUNCTION);
+  for (unsigned i = 0; i < INPUT_DELAY_SLOTS; ++i)
+    assert(delay_ring[i] == A3);
+  for (unsigned ms = 8001; ms <= 8100; ++ms) {
+    tick(ms, A3, false);
+    assert(keys.present == A3 && !(buttons & A6) && !(candidate & A6));
+  }
+  for (unsigned ms = 8101; ms <= 8103; ++ms)
+    tick(ms, A3 | A6, true);
+  assert(keys.present == (A3 | A6) && !buttons);
+
+  // A high driven against the pull never counts. A missed probe or one
+  // intervening LOW cancels prior evidence, even around millisecond wrap.
+  follows_pull = 0;
+  uint32_t start = UINT32_MAX - 3200;
+  for (unsigned i = 0; i < 2000; ++i)
+    tick(start + i, A3, false);
+  assert(keys.present == (A3 | A6) && !keys.floating);
+  follows_pull = A6;
+  for (unsigned i = 2000; i < 3000; ++i)
+    tick(start + i, A3, false);
+  tick(start + 3700, A3, false);
+  assert(keys.present == (A3 | A6) && keys.floating_since[5] == start + 3700);
+  tick(start + 3701, A3 | A6, false);
+  assert(!keys.floating);
+  for (unsigned i = 3702; i < 5250; ++i) {
+    tick(start + i, A3, false);
+    assert(keys.present == (A3 | A6));
+  }
+  tick(start + 5250, A3, false);
+  assert(keys.present == A3);
+  main_keys_configure(&keys, 0xff ^ A6);
+  assert(keys.present == (A3 | A6)); // Active-low channels always pass.
+  tick(9000, A3 | A6, false);
+  assert(candidate == A6);
+  main_keys_configure(&keys, 0xff);
+  assert(keys.present == A3);
+  puts("PRESENCE PASS: A6 boot/press/release, A3 attach, 5 s Hold, unplug, delay, replug, wrap");
+}
+#endif
+
 int main(void) {
+#if !ARCDECK_PRIME_KEYS
+  test_main_keys();
+#endif
   for (unsigned m = 0; m <= 255; ++m)
     assert(optical_valid_mask(m) == (m == 0 || m == 255 || !(m & (m - 1))));
   for (unsigned k = 0; k < 8; k++) {

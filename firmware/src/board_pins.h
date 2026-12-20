@@ -1,4 +1,6 @@
 #pragma once
+#include <stdbool.h>
+#include <stdint.h>
 
 #define PIN_BTN_MAIN_0 7
 #define PIN_BTN_MAIN_1 8
@@ -24,7 +26,20 @@
 #define PIN_GAME_UART_TX 20
 #define PIN_GAME_UART_RX 21
 
+#if ARCDECK_PRIME_KEYS
 #define BOARD_BUTTON_DEFAULT_ACTIVE_HIGH_MASK 0u
+#else
+#define BOARD_BUTTON_DEFAULT_ACTIVE_HIGH_MASK 0x00ffu
+#endif
+static inline bool board_button_pull_down(unsigned index, uint16_t active_high) {
+#if !ARCDECK_PRIME_KEYS
+  // GP1A173LCS5F releases its open collector when the beam is blocked.
+  if (index < 8)
+    return false;
+#endif
+  return (active_high & (1u << index)) != 0;
+}
+
 #define BOARD_PSOC_XRES_STARTUP_LEVEL 0
 #define BOARD_PSOC_XRES_RUN_LEVEL 1
 

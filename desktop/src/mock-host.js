@@ -36,6 +36,11 @@
 //                        twice with different SHA-256 (发布异常, never flashable)
 // Curva also reports capabilities.curvaZoneDisable, snapshot.curvaStream
 // (firmware 20 ms / 300 Hz windows) and curva-ito-status.faultCodes (34 × 0..4).
+// Every Curva except curva-old-fw and curva-optical also models cmd1
+// capability bit 6 (curva_button_presence): each snapshot carries
+// buttonPresenceMask = 0x3f00 | live A1..A8 presence (default all plugged;
+// hint("curva-presence", 0..255) hot-plugs). Absent keys never report a
+// press. curva-optical keeps the legacy optical-lab path (field omitted).
 // Every Curva except curva-old-fw also reports capabilities.curvaWeakBoost:
 // curva-ito-status and curva-zero-drift carry weakMask / weakZones /
 // weakBoostMask / weakBoostZones. An enabled, non-isolated zone is weak when
@@ -255,7 +260,7 @@
   // Manifest-shaped entries with host offerIds; nothing is downloaded and no
   // device is written. A drill flash only changes the simulated fwVersion.
   const MOCK_FIRMWARE_VERSION = "0.2.0",
-    DRILL_STUDIO_NEXT = "0.1.0-alpha.18",
+    DRILL_STUDIO_NEXT = "0.1.0-alpha.19",
     DRILL_FIRMWARE_NEXT = "0.2.1",
     DRILL_FIRMWARE_FLOOR = "0.1.9",
     DRILL_TICK_MS = 120,
@@ -413,6 +418,8 @@
       pressed = null,
       curvaCal = false,
       curvaButtons = 0,
+      // Physically plugged A1..A8 optical keys (wiring survives reconnects).
+      curvaKeysPresent = 0xff,
       tapUntil = 0,
       liveTimer = null,
       streamTimer = null;
@@ -514,6 +521,8 @@
       };
     }
     const oldCurvaFw = scenario === "curva-old-fw",
+      // cmd1 capMask & 64: live main-key presence in the snapshot.
+      buttonPresence = backend === "curva" && !oldCurvaFw && !opticalLab,
       bootScenario = backend === "curva" &&
         ["curva-bootcal", "curva-isolate", "curva-pause"].includes(scenario);
     // Boot-calibration view of one board: { stage, phys, zones } or null on
@@ -684,7 +693,7 @@
       const extra = (r) => ({
         recommended: r.version === newest,
         minDowngradeVersion: DRILL_FIRMWARE_FLOOR,
-        minStudioVersion: "0.1.0-alpha.17",
+        minStudioVersion: "0.1.0-alpha.18",
       });
       const offers = list.map((r) => drillOffer("firmware", target, r, extra(r)));
       // 发布异常 drill: the running version re-published with another hash.
@@ -877,13 +886,14 @@
     function snapshot() {
       const t = Date.now() - start;
       // Multi-board scenarios: the simulated player keeps tapping MOCK2 only.
-      const buttons =
+      const presenceMask = buttonPresence ? 0x3f00 | (curvaKeysPresent & 0xff) : null;
+      const buttons = (presenceMask ?? 0x3fff) & (
         replacement || opticalLab ? curvaButtons : count === 1
           ? 1 << (Math.floor(t / 600) % (backend === "curva" && !oldCurvaFw ? 14 : 10))
           : Date.now() < tapUntil ||
               (current === "MOCK2" && Math.floor(t / 400) % 3 === 0)
             ? 1
-            : 0;
+            : 0);
       const curva = backend === "curva";
       const config = curva ? boardState().config : null;
       // Hint and demo presses address logical zones; snapshot RAW is physical.
@@ -934,6 +944,8 @@
         }),
         curvaStream,
         ...(opticalLab ? { curvaOptical: optical && { ...optical } } : {}),
+        // Like the real host: present only with cmd1 capMask & 64.
+        ...(presenceMask === null ? {} : { buttonPresenceMask: presenceMask }),
       };
     }
     // snapshot.curvaStream: the firmware's 20 ms windows (6 raw frames at
@@ -1766,6 +1778,9 @@
         if (opticalLab && optical?.selected && kind === "curva-optical") Object.assign(optical, data);
         if ((replacement || opticalLab) && kind === "curva-buttons" && inRange(data, 0, 0x3fff))
           curvaButtons = data;
+        // Hot-plug A1..A8 optical keys (bit i = A(i+1) plugged).
+        if (buttonPresence && kind === "curva-presence" && inRange(data, 0, 0xff))
+          curvaKeysPresent = data;
         // Curva ITO fault injection:
         // { badZones?, gap8ms?, gap100ms?, haveBase?, faultCodes? }.
         if (kind === "curva-ito" && backend === "curva" && data && typeof data === "object") {

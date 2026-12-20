@@ -141,9 +141,12 @@ function decodeConfig(b) {
     psocFormat: b[120],
   });
 }
-function decodeSnapshot(b) {
+// cmd1 capability bit 6: firmware reports live main-key (optical) presence
+// in otherwise reserved snapshot bits (same decode as io/studio_config.cpp).
+const CAP_CURVA_BUTTON_PRESENCE = 1 << 6;
+function decodeSnapshot(b, capabilities = 0) {
   if (b.length !== 164) throw Error("状态长度不匹配");
-  return {
+  const snapshot = {
     uptime: b.readUInt32LE(0),
     frames: b.readUInt32LE(4),
     errors: b.readUInt32LE(8),
@@ -162,6 +165,12 @@ function decodeSnapshot(b) {
       (_, i) => !!(b[159 + (i >> 3)] & (1 << (i % 8))),
     ),
   };
+  // Bit 0..5 ← byte 163 bits 2..7 (above zones 32/33), bit 6..7 ← flags
+  // bits 6..7; the six function keys (bit 8..13) are always present.
+  // Omitted for legacy firmware so Studio keeps its inputPresenceMask path.
+  if (capabilities & CAP_CURVA_BUTTON_PRESENCE)
+    snapshot.buttonPresenceMask = 0x3f00 | (b[22] & 0xc0) | (b[163] >> 2);
+  return snapshot;
 }
 const nfcWire = require("./nfc-wire.cjs");
 module.exports = {
@@ -173,5 +182,6 @@ module.exports = {
   encodeConfig,
   decodeConfig,
   decodeSnapshot,
+  CAP_CURVA_BUTTON_PRESENCE,
   ...nfcWire,
 };

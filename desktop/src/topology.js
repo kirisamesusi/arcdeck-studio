@@ -37,12 +37,45 @@
     [65, -226],
     [44, -254],
   ];
+  // A1..A8 split at the dashed divider radius: the outer band is the key
+  // (button) surface, the rest of the sector stays the touch surface. The
+  // band is inset by half the zone stroke so it never paints over the
+  // sector outline. Sides follow the sector's own (not quite radial) edges.
+  const BUTTON_RING_INNER = 380,
+    BUTTON_RING_OUTER = 400,
+    BUTTON_RING_INSET = 3;
+  // Point at `radius` on segment outer → inner, shifted `inset` units
+  // toward `inside`. The segment runs from r=400 down to r≈257, so the
+  // nearer quadratic root is the one on the segment.
+  const sideAt = (outer, inner, inside, radius, inset) => {
+    const dx = inner[0] - outer[0],
+      dy = inner[1] - outer[1],
+      len = Math.hypot(dx, dy);
+    let nx = -dy / len,
+      ny = dx / len;
+    if (nx * (inside[0] - outer[0]) + ny * (inside[1] - outer[1]) < 0) {
+      nx = -nx;
+      ny = -ny;
+    }
+    const ax = outer[0] + nx * inset - center,
+      ay = outer[1] + ny * inset - center,
+      a = dx * dx + dy * dy,
+      b = ax * dx + ay * dy,
+      c = ax * ax + ay * ay - radius * radius,
+      t = (-b - Math.sqrt(b * b - a * c)) / a;
+    return [center + ax + t * dx, center + ay + t * dy];
+  };
   for (let i = 0; i < 8; i++) {
     const points = paired(aContour, i);
     // A reflected quadrant reverses winding, so reverse its inner edge too.
     if (i % 2) points.reverse();
-    const start = polar(400, 8.5 + i * 45);
-    const end = polar(400, 36.5 + i * 45);
+    const start = polar(BUTTON_RING_OUTER, 8.5 + i * 45);
+    const end = polar(BUTTON_RING_OUTER, 36.5 + i * 45);
+    const inside = polar(390, 22.5 + i * 45),
+      outerR = BUTTON_RING_OUTER - BUTTON_RING_INSET,
+      innerR = BUTTON_RING_INNER;
+    const left = (r) => sideAt(start, points[points.length - 1], inside, r, BUTTON_RING_INSET),
+      right = (r) => sideAt(end, points[0], inside, r, BUTTON_RING_INSET);
     add(
       "A" + (i + 1),
       `M ${point(start)} A 400 400 0 0 1 ${point(end)} L ` +
@@ -50,6 +83,9 @@
         " Z",
       polar(329, 22.5 + i * 45),
     );
+    regions[regions.length - 1].buttonRing =
+      `M ${point(left(outerR))} A ${outerR} ${outerR} 0 0 1 ${point(right(outerR))}` +
+      ` L ${point(right(innerR))} A ${innerR} ${innerR} 0 0 0 ${point(left(innerR))} Z`;
   }
 
   const bContour = [
@@ -110,7 +146,14 @@
     );
   }
 
-  const api = { regions, viewBox: "0 0 900 900" };
+  const api = {
+    regions,
+    viewBox: "0 0 900 900",
+    buttonRingRadii: Object.freeze({
+      inner: BUTTON_RING_INNER,
+      outer: BUTTON_RING_OUTER - BUTTON_RING_INSET,
+    }),
+  };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.ArcDeckTopology = api;
 })(typeof window === "undefined" ? globalThis : window);

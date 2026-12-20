@@ -4,6 +4,7 @@ const {
   defaults,
   encodeConfig,
   decodeConfig,
+  decodeSnapshot,
   encode,
   Parser,
 } = require("../desktop/src/protocol.cjs");
@@ -16,8 +17,20 @@ const lines = Object.fromEntries(
     .split(/\r?\n/)
     .map((s) => s.split(" ")),
 );
-assert.equal(lines.CONFIG, encodeConfig(defaults()).toString("hex"));
-assert.deepEqual(decodeConfig(Buffer.from(lines.CONFIG, "hex")), defaults());
+// The legacy host codec accepts both polarities. Supply the board-specific
+// default explicitly, and verify it still ignores the new snapshot bits.
+assert.ok(["curva-zero", "prime-keys"].includes(lines.BOARD));
+const expected = { ...defaults(), activeHigh: lines.BOARD === "curva-zero" ? 0xff : 0 };
+assert.equal(lines.CONFIG, encodeConfig(expected).toString("hex"));
+assert.deepEqual(decodeConfig(Buffer.from(lines.CONFIG, "hex")), expected);
+if (lines.BOARD === "curva-zero") {
+  const snapshot = decodeSnapshot(Buffer.from(lines.SNAPSHOT, "hex"));
+  assert.equal(snapshot.buttons, 0x20);
+  assert.equal(snapshot.calibrated, true);
+  assert.equal(snapshot.game, false);
+  assert.equal(snapshot.linkDirty, false);
+  assert.deepEqual(snapshot.active, [...Array(33).fill(false), true]);
+}
 assert.equal(lines.PACKET, encode(4, 9, [1, 2, 3]).toString("hex"));
 let received;
 new Parser((p) => (received = p)).push(Buffer.from(lines.PACKET, "hex"));

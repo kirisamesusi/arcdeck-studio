@@ -161,18 +161,23 @@ Json decode_config(std::span<const uint8_t> data) {
   return config;
 }
 
-Json decode_snapshot(std::span<const uint8_t> bytes) {
+Json decode_snapshot(std::span<const uint8_t> bytes, uint32_t capabilities) {
   if (bytes.size() != 164) throw std::runtime_error("设备状态长度无效");
   const auto flags = bytes[22];
   const auto age = le(bytes, 16, 4), frames = le(bytes, 4, 4);
   Array active;
   for (size_t i = 0; i < 34; ++i) active.emplace_back(bool(bytes[159 + i / 8] & (1 << (i % 8))));
-  return Object{{"uptime", le(bytes, 0, 4)}, {"frames", frames}, {"errors", le(bytes, 8, 4)},
+  Json snapshot = Object{{"uptime", le(bytes, 0, 4)}, {"frames", frames}, {"errors", le(bytes, 8, 4)},
     {"overflow", le(bytes, 12, 4)}, {"age", age}, {"buttons", le(bytes, 20, 2)},
     {"calibrated", bool(flags & 1)}, {"maintenance", bool(flags & 2)}, {"dirty", bool(flags & 4)},
     {"linkDirty", (flags & 32) ? Json(bool(flags & 16)) : Json(nullptr)},
     {"game", bool(flags & 8)}, {"raw", values(bytes, 23, 34, 2)}, {"baseline", values(bytes, 91, 34, 2)},
     {"active", std::move(active)}, {"psocOnline", frames > 0 && age <= 100}, {"curvaStream", nullptr}};
+  // Reserved bits are meaningful only with cmd1 capability 6. Omit the field
+  // for legacy firmware so Studio can retain its inputPresenceMask fallback.
+  if (capabilities & curva_button_presence)
+    snapshot["buttonPresenceMask"] = 0x3f00 | (flags & 0xc0) | (bytes[163] >> 2);
+  return snapshot;
 }
 
 namespace {

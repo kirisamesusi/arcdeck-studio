@@ -6,11 +6,12 @@ namespace arcdeck {
 
 Json decode_config(std::span<const uint8_t> data);
 Bytes encode_config(const Json &config);
-Json decode_snapshot(std::span<const uint8_t> bytes);
+Json decode_snapshot(std::span<const uint8_t> bytes, uint32_t capabilities = 0);
 enum ManagementCapability : uint32_t {
   curva_extended_telemetry = 1u << 0, curva_zone_disable = 1u << 1,
   curva_touch_rebuild = 1u << 2, curva_optical_lab = 1u << 3,
   curva_boot_cal = 1u << 4, curva_weak_boost = 1u << 5,
+  curva_button_presence = 1u << 6,
 };
 uint32_t management_capabilities(const Json &info);
 bool curva_optical_supported(std::string_view backend, const Json &info, uint32_t capabilities);

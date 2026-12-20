@@ -286,7 +286,7 @@ void StudioBackend::disconnect(bool notify) {
 
 bool StudioBackend::game() {
   return channel_.connected() && (read_live_status(board_.serial) >= 0 ||
-    decode_snapshot(channel_.request(2)).get("game").boolean());
+    decode_snapshot(channel_.request(2), capabilities_).get("game").boolean());
 }
 
 Json StudioBackend::action(const std::string &name, const Json &arg) {
@@ -306,7 +306,7 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
     return state;
   }
   if (name == "read") return decode_config(channel_.request(3));
-  if (name == "snapshot") return decode_snapshot(channel_.request(2));
+  if (name == "snapshot") return decode_snapshot(channel_.request(2), capabilities_);
   if (name == "lights") { channel_.request(7, byte_array(arg, 27)); return true; }
   if (name == "maintenance") {
     const std::array<uint8_t, 1> mode{uint8_t(arg.boolean())};
@@ -1197,7 +1197,7 @@ void StudioBackend::tick() {
   if (!channel_.connected() || now < next_snapshot_) return;
   next_snapshot_ = now + 65;
   try {
-    auto snapshot = decode_snapshot(channel_.request(2, {}, 350));
+    auto snapshot = decode_snapshot(channel_.request(2, {}, 350), capabilities_);
     auto stream = channel_.take_stream();
     if (extended_stream_) {
       const auto tick = GetTickCount64();
@@ -1212,7 +1212,7 @@ void StudioBackend::tick() {
       snapshot["curvaStream"] = curva_stream_.ingest(stream, curva_map_);
     } else if (!stream.frames.empty() && stream.frames.back().size() == 164 &&
                le(stream.frames.back(), 0, 4) >= snapshot.get("uptime").integer()) {
-      snapshot = decode_snapshot(stream.frames.back());
+      snapshot = decode_snapshot(stream.frames.back(), capabilities_);
     }
     if (snapshot.get("game").boolean() && prime_) try { prime_->stream(false); }
     catch (const std::exception &e) { event_("fault", e.what()); }

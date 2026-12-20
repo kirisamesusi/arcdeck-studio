@@ -446,6 +446,29 @@ void test_curva_optical() {
 
 void test_curva_stream() {
   constexpr size_t prefix = 164, peak = prefix + 7, range = peak + 68;
+  // cmd2 and the 0x40 stream share a 164-byte prefix. The last two touch
+  // zones and all six existing flags must survive every main-key mask.
+  const auto caps = management_capabilities(Object{{"capMask", 119}});
+  assert(curva_button_presence == 64 && (caps & curva_button_presence));
+  Bytes wire(307);
+  write_le(wire, 20, 0x3f24, 2);
+  for (unsigned mask = 0; mask < 256; ++mask) {
+    wire[22] = 0x3f | (mask & 0xc0);
+    wire[163] = uint8_t((mask << 2) | (mask & 3));
+    auto bytes = std::span(wire).first(prefix);
+    const auto state = decode_snapshot(bytes, caps);
+    assert(state.get("buttonPresenceMask").integer() == (0x3f00u | mask));
+    assert(state.get("buttons").integer() == 0x3f24);
+    assert(state.get("game").boolean() && state.get("dirty").boolean() &&
+           state.get("calibrated").boolean() && state.get("maintenance").boolean() &&
+           state.get("linkDirty").boolean());
+    assert(state.get("active").at(32).boolean() == bool(mask & 1));
+    assert(state.get("active").at(33).boolean() == bool(mask & 2));
+    assert(decode_snapshot(bytes, 63).get("buttonPresenceMask").null());
+  }
+  assert(decode_snapshot(Bytes(prefix)).get("buttonPresenceMask").null());
+  assert(decode_snapshot(Bytes(prefix), caps).get("buttonPresenceMask").integer() == 0x3f00);
+  assert(rejected([&] { decode_snapshot(Bytes(prefix - 1), caps); }));
   Bytes snapshot(307);
   write_le(snapshot, 4, 1200, 4); // Lifetime frame count in the legacy prefix.
   write_le(snapshot, prefix, 1, 4);

@@ -2,6 +2,7 @@ param(
     [string] $Zig = 'zig',
     [string] $Output = (Join-Path $PSScriptRoot 'out'),
     [string] $NativeOutput,
+    [Alias('SelfTest')]
     [switch] $TestOnly,
     [switch] $TestBuild
 )

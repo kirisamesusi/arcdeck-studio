@@ -460,21 +460,35 @@
       return 0x3fff;
     return mask & 0x3fff;
   }
-  function curvaInputSummary(reported, observed, prefs) {
+  // Curva cmd1 capability 6 (curva_button_presence): the host attaches
+  // `buttonPresenceMask` to every snapshot. Bit 0..7 = live physical
+  // presence of the A1..A8 optical keys (hot-plug aware); the six function
+  // keys (bit 8..13) are always present. null = legacy firmware / non-Curva
+  // (field absent) → keep the inputPresenceMask / optical-lab fallback.
+  function curvaButtonPresence(snapshot) {
+    const mask = snapshot?.buttonPresenceMask;
+    return Number.isInteger(mask) ? 0x3f00 | (mask & 0xff) : null;
+  }
+  function curvaInputSummary(reported, observed, prefs, live = null) {
     const describe = (bits) =>
       `${countBits(bits & 255)} 主键 / ${countBits((bits >>> 8) & 63)} 功能键`;
     const manual = prefs.presenceMode === "manual";
     return {
       count: "本次按过 " + describe(observed),
-      hint: manual ? "手动显示 " + countBits(prefs.manualMask & 255) + " 主键 / 6 功能键"
+      hint: Number.isInteger(live) ? "实时检测在位 " + countBits(live & 255) + " 主键 / 6 功能键"
+        : manual ? "手动显示 " + countBits(prefs.manualMask & 255) + " 主键 / 6 功能键"
         : reported === null ? "未报告支持数量，未按过的键待验证"
         : "支持 " + describe(reported) + "，未按过的键待验证",
     };
   }
-  // A manually chosen display stays authoritative. An unqualified contact
-  // or stale probe is not proof of removal. Six ordinary switches are always
-  // assignable; the separate snapshot button bits alone light them up.
-  function curvaVisibleKeys(mask, prefs, optics, buttons) {
+  // Firmware live presence (`live`, see curvaButtonPresence) is hardware
+  // truth: it drives the eight main keys directly and supersedes both the
+  // manual display and the optical lab. Without it, a manually chosen
+  // display stays authoritative and an unqualified contact or stale probe is
+  // not proof of removal. Six ordinary switches are always assignable; the
+  // separate snapshot button bits alone light them up.
+  function curvaVisibleKeys(mask, prefs, optics, buttons, live = null) {
+    if (Number.isInteger(live)) return 0x3f00 | (live & 0xff);
     const removed = prefs.presenceMode === "manual" || !optics || optics.paused
       ? 0 : optics.selected & optics.verified & optics.floating & ~optics.present & ~buttons;
     return 0x3f00 | (mask & 0xff & ~removed);
@@ -2366,7 +2380,7 @@
   // ---------- Online update (docs/ONLINE_UPDATE_ARCHITECTURE.md §四/§五) ----------
   // Pure helpers shared by renderer.js (badge, banner, firmware page, 60 s
   // local fallback) and the tests. Nothing here talks to the host.
-  const STUDIO_VERSION = "0.1.0-alpha.17",
+  const STUDIO_VERSION = "0.1.0-alpha.18",
     UPDATE_SKELETON_MS = 5000,
     UPDATE_FALLBACK_MS = 60000,
     UPDATE_REFRESH_COOLDOWN_MS = 10000,
@@ -3285,6 +3299,7 @@
     inputSupportMask,
     curvaInputSummary,
     curvaVisibleKeys,
+    curvaButtonPresence,
     curvaOpticalText,
     curvaOpticalEvidence,
     countBits,

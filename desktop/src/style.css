@@ -972,10 +972,22 @@ small,
 .sensor.selected path.zone {
   fill: var(--lavender);
 }
+/* Touch and key are physically separate surfaces on A1..A8: path.zone (the
+   sector, inside the dashed divider) answers touch only; the outer
+   path.button-ring band answers the key only. Neither paints the other. */
 .sensor.touch-on path.zone {
   fill: var(--sky);
 }
-.sensor.button-on path.zone {
+.sensor path.button-ring {
+  fill: #4a3f66;
+  stroke: none;
+  transition: fill 0.08s;
+  pointer-events: none;
+}
+.sensor.selected path.button-ring {
+  fill: var(--lavender);
+}
+.sensor.button-on path.button-ring {
   fill: var(--mint);
 }
 .sensor.selected.touch-on path.zone,
@@ -1012,9 +1024,10 @@ small,
     sans-serif;
   fill: var(--lavender);
 }
+/* Labels sit inside the divider (touch surface): a key press alone leaves
+   that surface dark, so it must not switch the text to dark ink. */
 .sensor.selected text,
-.sensor.touch-on text,
-.sensor.button-on text {
+.sensor.touch-on text {
   fill: var(--ink);
 }
 .sensor path.button-divider {
@@ -2445,7 +2458,8 @@ body:not([data-backend="prime-combo"], [data-backend="prime-touch-only"])
 }
 @media (prefers-reduced-motion: reduce) {
   button,
-  .sensor path.zone {
+  .sensor path.zone,
+  .sensor path.button-ring {
     transition: none;
   }
 }
@@ -4632,8 +4646,7 @@ html[data-theme="dark"] .sensor path.zone {
   stroke: #141021;
 }
 html[data-theme="dark"] .sensor.selected text,
-html[data-theme="dark"] .sensor.touch-on text,
-html[data-theme="dark"] .sensor.button-on text {
+html[data-theme="dark"] .sensor.touch-on text {
   fill: var(--dm-ink-candy);
 }
 html[data-theme="dark"] .sensor.selected path.button-divider,

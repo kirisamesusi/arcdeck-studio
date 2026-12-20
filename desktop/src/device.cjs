@@ -105,7 +105,7 @@ class Device extends EventEmitter {
     } else entry.resolve(p.data.subarray(1));
   }
   snapshot(bytes) {
-    const state = decodeSnapshot(bytes);
+    const state = decodeSnapshot(bytes, this.info?.capMask ?? 0);
     this.emit("snapshot", { ...state, psocOnline: psocOnline(state, 0) });
   }
   async disconnect() {
@@ -324,7 +324,7 @@ class Device extends EventEmitter {
         await this.request(10, [arg ? 1 : 0]);
         return true;
       case "snapshot":
-        return decodeSnapshot(await this.request(2));
+        return decodeSnapshot(await this.request(2), this.info?.capMask ?? 0);
       case "read":
         return decodeConfig(await this.request(3));
       case "apply": {

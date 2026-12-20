@@ -572,10 +572,16 @@ function liveOptics() {
   return connected && curvaOptical?.selected && received && Date.now() - received < 500 &&
     !last?.game && !last?.maintenance ? curvaOptical : null;
 }
+// Firmware live key presence (snapshot.buttonPresenceMask, Curva cmd1
+// capability 6); null on legacy firmware. `last` is reset per connection.
+function liveButtonPresence() {
+  return connected && backend === "curva" ? M.curvaButtonPresence(last) : null;
+}
 function activeMask() {
   const mask = M.presence(reportedPresence, observedPresence, prefs);
   return connected && backend === "curva"
-    ? M.curvaVisibleKeys(mask, prefs, liveOptics(), last?.buttons ?? 0) : mask;
+    ? M.curvaVisibleKeys(mask, prefs, liveOptics(), last?.buttons ?? 0, liveButtonPresence())
+    : mask;
 }
 // Clears stale RP2040 live state. PRIME touch display has its own source
 // (prime-levels) and is redrawn by renderPrimeLevels().
@@ -1119,7 +1125,21 @@ function makeUI() {
         svg,
       );
     addSVG("path", { d: r.path, class: "zone" }, g);
-    if (i < 8)
+    // A1..A8: the band outside the dashed divider is the key surface and
+    // only answers `button-on`; path.zone below it only answers `touch-on`.
+    // Both stay hidden (whole sector = touch) until the key is present.
+    // The ids keep both out of the TEST overlay clone (touch only).
+    if (i < 8) {
+      addSVG(
+        "path",
+        {
+          d: r.buttonRing,
+          class: "button-ring",
+          id: "button-ring-" + i,
+          hidden: "",
+        },
+        g,
+      );
       addSVG(
         "path",
         {
@@ -1130,6 +1150,7 @@ function makeUI() {
         },
         g,
       );
+    }
     addSVG("text", { x, y: y - 5, class: "sensor-name" }, g).textContent =
       r.name;
     makeInlineEditor(g, i, x, y);
@@ -1797,12 +1818,18 @@ function renderFunctionKeys() {
 }
 function renderPresence() {
   const mask = activeMask(),
-    curva = connected && backend === "curva" ? M.curvaInputSummary(reportedPresence, observedPresence, prefs) : null;
+    live = liveButtonPresence(),
+    curva = connected && backend === "curva"
+      ? M.curvaInputSummary(reportedPresence, observedPresence, prefs, live) : null;
   const optical = liveOptics();
   if (curva && connCaps.curvaOpticalLab)
     text("curva-optical-state", M.curvaOpticalText(curvaOptical?.selected && !optical
       ? { selected: curvaOptical.selected, paused: true } : optical));
-  if (curva && optical && !optical.paused && prefs.presenceMode === "auto") {
+  if (curva && live !== null)
+    text("presence-detail",
+      "固件实时检测主键光眼：插上即显示虚线与外圈按键区，拔出即隐藏（优先于手动指定）。" +
+      "6 个功能键始终可改，按下时才亮。");
+  if (curva && live === null && optical && !optical.paused && prefs.presenceMode === "auto") {
     const off = M.countBits(optical.verified & optical.floating & ~optical.present);
     const present = M.countBits(optical.present & optical.restored);
     curva.hint = "光眼在位 " + present + "，断开 " + off +
@@ -1827,11 +1854,12 @@ function renderPresence() {
           ? "首次按下后识别"
           : "设备报告的连接状态",
   );
+  // The divider and the outer key band always appear together: no key →
+  // the whole A sector is one clean touch zone.
   for (let i = 0; i < 8; i++) {
-    $("button-divider-" + i).toggleAttribute(
-      "hidden",
-      !(connected && mask & (1 << i)),
-    );
+    const split = !!(connected && mask & (1 << i));
+    $("button-divider-" + i).toggleAttribute("hidden", !split);
+    $("button-ring-" + i).toggleAttribute("hidden", !split);
   }
   renderFunctionKeys();
 }
@@ -4921,8 +4949,8 @@ function onConnection(s) {
   sim = !!s.sim;
   reportedPresence = connected ? M.inputSupportMask(backend, s.info) : null;
   text("input-legend", backend === "curva"
-    ? "虚线：显示的主键位 · 区域下方：灵敏度 · 上方：实时强度"
-    : "虚线：已识别按键 · 区域下方：灵敏度 · 上方：实时强度");
+    ? "虚线外圈：主键 · 内圈：触摸 · 区域下方：灵敏度 · 上方：实时强度"
+    : "虚线外圈：已识别按键 · 内圈：触摸 · 区域下方：灵敏度 · 上方：实时强度");
   $("presence-mode").querySelector('option[value="manual"]').textContent =
     backend === "curva" ? "手动指定显示的主键" : "手动指定已连接输入";
   text("presence-detail", backend === "curva"

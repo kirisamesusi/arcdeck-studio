@@ -1,4 +1,6 @@
 #include "core.h"
+#include "board_pins.h"
+#include "button_inputs.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -1075,12 +1077,57 @@ static void test_boot_wiring(void) {
   }
 }
 #endif
+static void test_board_buttons(void) {
+  Config config;
+  config_defaults(&config);
+#if ARCDECK_PRIME_KEYS
+  assert(config.active_high == 0);
+#else
+  assert(config.active_high == 0x00ffu);
+  assert(MGMT_CAP_BUTTON_PRESENCE == 64);
+  for (unsigned mask = 0; mask <= 255; ++mask) {
+    uint8_t snapshot[TOUCH_SNAPSHOT_SIZE] = {0};
+    snapshot[22] = 0x35;
+    snapshot[163] = 3;
+    snapshot_main_keys(snapshot, mask);
+    assert(snapshot[22] == (0x35 | (mask & 0xc0)));
+    assert(snapshot[163] == (3 | ((mask & 63) << 2)));
+  }
+#endif
+  for (unsigned i = 0; i < 14; ++i) {
+    uint16_t bit = 1u << i;
+    assert(!board_button_pull_down(i, config.active_high));
+    assert(!board_button_pull_down(i, 0));
+#if ARCDECK_PRIME_KEYS
+    assert(board_button_pull_down(i, bit));
+#else
+    assert(board_button_pull_down(i, bit) == (i >= 8));
+#endif
+    uint16_t rest = ~config.active_high;
+    assert(!pressed_buttons(rest, config.active_high, 0xff));
+    assert(pressed_buttons(rest ^ bit, config.active_high, 0xff) == bit);
+    assert(pressed_buttons(rest ^ bit, config.active_high, 0) == (bit & 0x3f00));
+  }
+}
+
 int main(int argc, char **argv) {
+  test_board_buttons();
   if (argc == 2 && !strcmp(argv[1], "--vectors")) {
     Config c;
     uint8_t wire[CONFIG_SIZE], packet_bytes[32], payload[] = {1, 2, 3};
     config_defaults(&c);
     config_encode(&c, wire);
+#if ARCDECK_PRIME_KEYS
+    puts("BOARD prime-keys");
+#else
+    puts("BOARD curva-zero");
+    uint8_t snapshot[TOUCH_SNAPSHOT_SIZE] = {[20] = 0x20, [22] = 0x21, [163] = 2};
+    snapshot_main_keys(snapshot, 0xff);
+    printf("SNAPSHOT ");
+    for (size_t i = 0; i < sizeof snapshot; i++)
+      printf("%02x", snapshot[i]);
+    puts("");
+#endif
     printf("CONFIG ");
     for (size_t i = 0; i < sizeof wire; i++)
       printf("%02x", wire[i]);
@@ -1098,6 +1145,7 @@ int main(int argc, char **argv) {
   uint8_t data[CONFIG_SIZE];
   config_encode(&c, data);
   assert(config_decode(&decoded, data, sizeof data));
+  assert(decoded.active_high == c.active_high);
   assert(decoded.threshold[33] == 2000 && decoded.map[33] == 33 &&
          decoded.key[11] == 0x3d);
   data[69] = 0;

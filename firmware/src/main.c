@@ -1,4 +1,5 @@
 #include "board_pins.h"
+#include "button_inputs.h"
 #include "core.h"
 #include "fw_meta.h"
 #include "hardware/clocks.h"
@@ -106,6 +107,7 @@ static uint32_t reboot_at;
 static void stop_lights(void);
 static void stop_legacy_fade(void);
 #if !ARCDECK_PRIME_KEYS
+static MainKeyPresence main_keys;
 static Touch touch;
 static PsocParser psoc;
 static uint32_t button_edge_ms, cal_chord_ms;
@@ -364,6 +366,7 @@ static void snapshot(uint8_t out[TOUCH_SNAPSHOT_SIZE], uint32_t now) {
     if (touch.active[i])
       out[159 + i / 8] |= 1 << (i % 8);
   }
+  snapshot_main_keys(out, main_keys.present);
 #endif
 }
 static void stream_tick(uint32_t now) {
@@ -433,6 +436,13 @@ static uint16_t delayed_buttons(void) {
   uint16_t idx = (delay_ring_pos - button_delay_ms) & DELAY_RING_MASK;
   return (uint16_t)((buttons & 0xff00u) | btn_delay_ring[idx]);
 }
+static uint16_t button_levels(void) {
+  uint16_t levels = 0;
+  for (size_t i = 0; i < sizeof pins; i++)
+    if (gpio_get(pins[i]))
+      levels |= 1u << i;
+  return levels;
+}
 #if !ARCDECK_PRIME_KEYS
 static void touch_path_invalidate(void) {
   touch_delay_reset(&touch_a_delay);
@@ -460,10 +470,7 @@ static bool rebuild_busy(uint32_t now) {
   if (flash_busy(now) || buttons || candidate ||
       io_command_head != io_command_tail || tud_cdc_n_available(0))
     return true;
-  for (size_t i = 0; i < sizeof pins; i++)
-    if (gpio_get(pins[i]) == !!(config.active_high & (1 << i)))
-      return true;
-  return false;
+  return pressed_buttons(button_levels(), config.active_high, main_keys.present) != 0;
 }
 static void start_touch_calibration(uint32_t now) {
   touch_start_calibration(&touch, now);
@@ -488,10 +495,13 @@ static void touch_chord_tick(uint32_t now) {
 }
 #endif
 static void inputs_configure(void) {
+#if !ARCDECK_PRIME_KEYS
+  main_keys_configure(&main_keys, config.active_high);
+#endif
   for (size_t i = 0; i < sizeof pins; i++) {
     gpio_init(pins[i]);
     gpio_set_dir(pins[i], GPIO_IN);
-    if (config.active_high & (1 << i))
+    if (board_button_pull_down(i, config.active_high))
       gpio_pull_down(pins[i]);
     else
       gpio_pull_up(pins[i]);
@@ -500,23 +510,27 @@ static void inputs_configure(void) {
   memset(changed, 0, sizeof changed);
   delay_rings_reset();
 }
+#if !ARCDECK_PRIME_KEYS
+// Synchronous on the sampling core. UART IRQs stay enabled, but no normal
+// GPIO reader can run until the original pull-ups have settled.
+static uint8_t main_keys_pull_down_sample(uint8_t mask) {
+  for (unsigned i = 0; i < 8; i++)
+    if (mask & (1u << i))
+      gpio_pull_down(pins[i]);
+  busy_wait_us_32(80);
+  uint8_t levels = button_levels();
+  for (unsigned i = 0; i < 8; i++)
+    if (mask & (1u << i))
+      gpio_pull_up(pins[i]);
+  busy_wait_us_32(120);
+  return levels & mask;
+}
+static uint8_t main_keys_probe(uint8_t mask) {
+  uint8_t down = main_keys_pull_down_sample(mask);
+  return mask & ~down & button_levels();
+}
+#endif
 #if ARCDECK_OPTICAL_LAB && !ARCDECK_PRIME_KEYS
-static uint8_t optical_levels(uint8_t mask) {
-  uint8_t levels = 0;
-  for (unsigned i = 0; i < 8; i++)
-    if ((mask & (1u << i)) && gpio_get(pins[i]) == !!(config.active_high & (1u << i)))
-      levels |= 1u << i;
-  return levels;
-}
-static void optical_pull(uint8_t mask, bool opposite) {
-  for (unsigned i = 0; i < 8; i++)
-    if (mask & (1u << i)) {
-      if (!!(config.active_high & (1u << i)) != opposite)
-        gpio_pull_down(pins[i]);
-      else
-        gpio_pull_up(pins[i]);
-    }
-}
 static uint8_t optical_command(uint32_t now, const uint8_t *p, uint16_t n, uint8_t *out) {
   if ((n != 1 && n != 2) || p[0] != OPTICAL_TOKEN ||
       (n == 2 && !optical_valid_mask(p[1])))
@@ -525,35 +539,31 @@ static uint8_t optical_command(uint32_t now, const uint8_t *p, uint16_t n, uint8
                 io_command_head != io_command_tail || tud_cdc_n_available(0);
   if (n == 2) {
     // Explicit start only, never infer polarity from a key held at boot.
-    if (p[1] && (paused || buttons || candidate || optical_levels(p[1])))
+    if (p[1] && (paused || buttons || candidate ||
+                 (pressed_buttons(button_levels(), config.active_high, main_keys.present) & p[1])))
       return 3;
     optical = (OpticalLab){.selected = p[1]};
   } else if (paused) {
     optical_break(&optical);
   } else if (optical.selected &&
              (!optical.sampled || now - optical.sampled_ms >= OPTICAL_MIN_MS)) {
-    // Only when Studio explicitly polls an armed, idle lab session. Stay in
-    // GPIO_IN; UART IRQs remain enabled. No debounce/game/rebuild GPIO read
-    // runs inside this transaction, even if a key changes during the test.
+    // cmd31 remains an independent, explicitly armed diagnostic. Keep its
+    // normalized samples and always restore the production pull-ups.
     uint8_t mask = optical.selected;
-    uint8_t before = optical_levels(mask);
-    optical_pull(mask, true);
-    busy_wait_us_32(80);
-    uint8_t opposite = optical_levels(mask);
-    optical_pull(mask, false);
-    busy_wait_us_32(120);
-    uint8_t after = optical_levels(mask);
+    uint8_t before = pressed_buttons(button_levels(), config.active_high, 0xff) & mask;
+    uint8_t test = mask & (~config.active_high | before);
+    uint8_t down = test ? main_keys_pull_down_sample(test) : 0;
+    uint8_t opposite = pressed_buttons(down, config.active_high, 0xff) & mask;
+    uint8_t after = pressed_buttons(button_levels(), config.active_high, 0xff) & mask;
+    // An unconfirmed high following the pull is floating, not a press.
+    uint8_t absent = before & after & ~opposite & ~main_keys.present;
+    before &= ~absent;
+    after &= ~absent;
+    opposite |= absent;
     uint8_t removed = optical_observe(&optical, now, before, opposite, after,
                                        candidate, buttons, changed,
                                        button_delay_ms + config.debounce_ms);
-    if (removed) {
-      // Confirmed at rest for longer than the configured delay. No other
-      // key, ring position, function switch or touch path is reset.
-      buttons &= ~removed;
-      candidate &= ~removed;
-      for (size_t j = 0; j < INPUT_DELAY_SLOTS; j++)
-        btn_delay_ring[j] &= ~removed;
-    }
+    clear_removed_buttons(removed, &buttons, &candidate, btn_delay_ring);
   }
   optical_view(&optical, paused && optical.selected, out);
   return 0;
@@ -597,7 +607,7 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
         , touch.mode == TOUCH_CLASSIC ? 161u : touch.mode == TOUCH_ENHANCED ? 180u : 200u,
         (unsigned)(MGMT_CAP_TOUCH_STREAM | MGMT_CAP_TOUCH_DISABLE |
                    MGMT_CAP_TOUCH_REBUILD | MGMT_CAP_BOOT_CAL |
-                   MGMT_CAP_WEAK_BOOST | OPTICAL_CAP)
+                   MGMT_CAP_WEAK_BOOST | MGMT_CAP_BUTTON_PRESENCE | OPTICAL_CAP)
 #endif
     );
     if (written < 0 || (size_t)written >= MGMT_MAX)
@@ -1742,24 +1752,24 @@ int main(void) {
       tick = now;
       if (elapsed > INPUT_DELAY_SLOTS)
         elapsed = INPUT_DELAY_SLOTS;
+      uint16_t levels = button_levels();
 #if !ARCDECK_PRIME_KEYS
       if (touch.mode != TOUCH_ITO && !touch.calibrating)
         touch_tick(&touch, &config, now);
       uint16_t previous_buttons = buttons;
+      // Unplugging and holding a blocked beam look identical on pull-down.
+      // Only demote while Studio is actively connected and idle, so long Holds
+      // in both serial-game and standalone HID keyboard play never drop.
+      bool studio_live = mgmt_ms && now - mgmt_ms < MGMT_TIMEOUT_MS;
+      uint8_t removed = main_keys_tick(
+          &main_keys, now, levels, game_busy(now) || !studio_live, main_keys_probe);
+      clear_removed_buttons(removed, &buttons, &candidate, btn_delay_ring);
+      uint8_t present = main_keys.present;
+#else
+      uint8_t present = 0xff;
 #endif
-      for (size_t i = 0; i < sizeof pins; i++) {
-        bool v = gpio_get(pins[i]) == !!(config.active_high & (1 << i));
-        if (v != !!(candidate & (1 << i))) {
-          candidate ^= 1 << i;
-          changed[i] = now;
-        }
-        if (now - changed[i] >= config.debounce_ms) {
-          if (v)
-            buttons |= 1 << i;
-          else
-            buttons &= ~(1 << i);
-        }
-      }
+      debounce_buttons(pressed_buttons(levels, config.active_high, present), now,
+                       config.debounce_ms, &buttons, &candidate, changed);
 #if !ARCDECK_PRIME_KEYS
       if (buttons != previous_buttons) {
         button_edge_ms = now;
