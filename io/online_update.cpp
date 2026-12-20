@@ -220,20 +220,39 @@ std::string reconnect_firmware(const FirmwareUpdateTarget &target, std::string_v
   throw UpdateFailure("reconnect-timeout", "同序列号板卡未及时重连，配置备份已保留");
 }
 
-void launch_updater(const Path &exe, const Path &install, const std::string &version) {
+Path create_updater_directory() {
+  const Path temp(environment(L"TEMP"));
+  if (!temp.is_absolute()) throw UpdateFailure("updater-start", "无法定位 Windows 临时目录");
+  for (auto path = temp; path.has_relative_path(); path = path.parent_path()) {
+    if (!plain_update_path(path, true)) throw UpdateFailure("updater-start", "Windows 临时目录无效");
+  }
+  const auto root = temp / L"ArcDeckUpdater";
+  if ((!CreateDirectoryW(root.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) ||
+      !plain_update_path(root, true))
+    throw UpdateFailure("updater-start", "更新器临时目录无效");
+  const auto directory = root / wide(token());
+  if (!CreateDirectoryW(directory.c_str(), nullptr) || !plain_update_path(directory, true))
+    throw UpdateFailure("updater-start", "无法创建更新器临时目录");
+  return directory;
+}
+
+std::wstring portable_update_command(const Path &exe, const Path &install, const std::string &version) {
   FILETIME started{}, exit{}, kernel{}, user{};
   if (!GetProcessTimes(GetCurrentProcess(), &started, &exit, &kernel, &user))
     throw UpdateFailure("updater-start", "无法读取主程序启动时间");
   const uint64_t creation = (uint64_t(started.dwHighDateTime) << 32) | started.dwLowDateTime;
-  auto command = L"\"" + exe.wstring() + L"\" --apply \"" + install.wstring() + L"\" " +
+  return L"\"" + exe.wstring() + L"\" --apply \"" + install.wstring() + L"\" " +
     wide(version) + L" " + std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(creation);
+}
+
+void launch_updater(const Path &exe, std::wstring command) {
   const auto cwd = exe.parent_path();
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
   PROCESS_INFORMATION process{};
   if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
                       cwd.c_str(), &startup, &process))
-    throw UpdateFailure("updater-start", "无法启动 ArcDeckUpdater.exe");
+    throw UpdateFailure("updater-start", "无法启动 Studio 更新程序");
   CloseHandle(process.hThread);
   CloseHandle(process.hProcess);
 }
@@ -413,50 +432,70 @@ std::string flash_online_firmware(const FirmwareUpdateTarget &target, const Upda
   return result;
 }
 
+std::wstring studio_installer_command(const Path &exe, const Path &install) {
+  // ShouldLaunchStudio in ArcDeckStudio.iss uses /RESTARTAPPLICATIONS for silent installs.
+  return L"\"" + exe.wstring() + L"\" /SILENT /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /DIR=\"" +
+    install.wstring() + L"\"";
+}
+
 void stage_studio_update(const Path &install, const UpdateOffer &offer, std::stop_token stop,
                          const UpdateProgress &progress) {
   const auto &version = offer.release.get("version").string();
   if (offer.target != "studio" || compare_update_versions(version, studio_version) <= 0 ||
       bad_studio_version(version))
     throw UpdateFailure("offer-stale", "此 Studio 版本已不可更新");
-  if (_wcsicmp(install.filename().c_str(), studio_install_name) != 0 ||
-      !plain_update_path(install, true) || !plain_update_path(install.parent_path(), true))
-    throw UpdateFailure("install-location", "请在 ArcDeckStudio-win64 便携版目录中使用自更新");
-  const auto staged = update_sibling(install, L".new");
-  clear_stale_staging(install);
+  const auto artifact = studio_artifact(offer.release.get("path").string());
+  if (artifact == StudioArtifact::unsupported)
+    throw UpdateFailure("invalid-artifact", "不支持的 Studio 更新包格式");
+  const bool installer = artifact == StudioArtifact::installer;
+  if (installer) {
+    if (!plain_update_path(install, true) || !plain_update_path(install / studio_executable, false))
+      throw UpdateFailure("install-location", "Studio 安装目录无效或缺少 ArcDeckStudio.exe");
+  } else {
+    if (_wcsicmp(install.filename().c_str(), studio_install_name) != 0 ||
+        !plain_update_path(install, true) || !plain_update_path(install.parent_path(), true))
+      throw UpdateFailure("install-location", "请在 ArcDeckStudio-win64 便携版目录中使用自更新");
+    clear_stale_staging(install);
+  }
   progress("download", 0, offer.release.get("bytes").integer());
-  const auto zip = download_update(offer, stop, [&](size_t done, size_t total) { progress("download", done, total); });
+  const auto bytes = download_update(offer, stop, [&](size_t done, size_t total) { progress("download", done, total); });
   progress("verify", 0, 1);
-  if (!CreateDirectoryW(staged.c_str(), nullptr))
-    throw UpdateFailure("stage-directory", "无法创建同卷更新目录，目录可能已存在或不可写");
-  Path temporary;
-  bool owns_temporary = false;
+  Path staged, temporary;
   try {
-    extract_update_zip(zip, staged, stop);
-    if (!plain_update_path(staged / studio_executable, false) ||
-        !plain_update_path(staged / updater_executable, false) ||
-        !plain_update_path(staged / L"WebView2Loader.dll", false) ||
-        !plain_update_path(staged / L"app" / L"index.html", false))
-      throw UpdateFailure("invalid-zip", "更新 ZIP 缺少 Studio、更新器或启动资源");
+    if (installer) {
+      if (bytes.size() < 2 || bytes[0] != 'M' || bytes[1] != 'Z')
+        throw UpdateFailure("invalid-installer", "Studio 安装包缺少 MZ 文件头");
+    } else {
+      const auto directory = update_sibling(install, L".new");
+      if (!CreateDirectoryW(directory.c_str(), nullptr))
+        throw UpdateFailure("stage-directory", "无法创建同卷更新目录，目录可能已存在或不可写");
+      staged = directory;
+      extract_update_zip(bytes, staged, stop);
+      if (!plain_update_path(staged / studio_executable, false) ||
+          !plain_update_path(staged / updater_executable, false) ||
+          !plain_update_path(staged / L"WebView2Loader.dll", false) ||
+          !plain_update_path(staged / L"app" / L"index.html", false))
+        throw UpdateFailure("invalid-zip", "更新 ZIP 缺少 Studio、更新器或启动资源");
+    }
     progress("verify", 1, 1);
-    progress("restart", 0, 1);
-    const Path temp(environment(L"TEMP"));
-    if (!temp.is_absolute()) throw UpdateFailure("updater-start", "无法定位 Windows 临时目录");
-    const auto updater_root = temp / L"ArcDeckUpdater";
-    std::filesystem::create_directories(updater_root);
-    if (!plain_update_path(updater_root, true)) throw UpdateFailure("updater-start", "更新器临时目录无效");
-    temporary = updater_root / wide(token());
-    owns_temporary = CreateDirectoryW(temporary.c_str(), nullptr);
-    if (!owns_temporary || !CopyFileW((staged / updater_executable).c_str(),
-                                      (temporary / updater_executable).c_str(), TRUE))
+    temporary = create_updater_directory();
+    const auto exe = temporary / (installer ? L"ArcDeckStudio-Setup-" + wide(version) + L".exe"
+                                           : updater_executable);
+    if (installer) {
+      write_file(exe, bytes, CREATE_NEW);
+    } else if (!CopyFileW((staged / updater_executable).c_str(), exe.c_str(), TRUE)) {
       throw UpdateFailure("updater-start", "无法复制更新器到临时目录");
+    }
+    progress("restart", 0, 1);
     require_current_offer(offer);
     update_cancel_point(stop);
-    launch_updater(temporary / updater_executable, install, version);
+    if (!plain_update_path(exe, false)) throw UpdateFailure("updater-start", "更新程序路径无效");
+    launch_updater(exe, installer ? studio_installer_command(exe, install)
+                                  : portable_update_command(exe, install, version));
   } catch (...) {
     std::error_code ignored;
-    if (owns_temporary) std::filesystem::remove_all(temporary, ignored);
-    std::filesystem::remove_all(staged, ignored);
+    if (!temporary.empty()) std::filesystem::remove_all(temporary, ignored);
+    if (!staged.empty()) std::filesystem::remove_all(staged, ignored);
     throw;
   }
 }

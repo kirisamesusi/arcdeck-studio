@@ -153,6 +153,7 @@ void check_firmware_offer(const FirmwareUpdateTarget &target, const UpdateOffer 
 // Returns the user-facing result (which config source was restored, or why none was).
 std::string flash_online_firmware(const FirmwareUpdateTarget &target, const UpdateOffer &offer,
                                   std::stop_token stop, const UpdateProgress &progress);
+std::wstring studio_installer_command(const Path &exe, const Path &install);
 void stage_studio_update(const Path &install, const UpdateOffer &offer, std::stop_token stop,
                          const UpdateProgress &progress);
 void write_studio_health(std::string_view attempt);

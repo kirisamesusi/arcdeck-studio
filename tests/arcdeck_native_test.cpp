@@ -169,6 +169,86 @@ void test_update_zip_paths() {
   fs::remove_all(root);
 }
 
+void test_studio_update() {
+  namespace fs = std::filesystem;
+  assert(studio_artifact("studio/0.1.0-alpha.16/ArcDeckStudio-Setup-0.1.0-alpha.16.exe") == StudioArtifact::installer);
+  assert(studio_artifact("studio/setup.ExE") == StudioArtifact::installer);
+  assert(studio_artifact("studio/portable.zip") == StudioArtifact::portable_zip);
+  assert(studio_artifact("studio/setup.exe.ZIP") == StudioArtifact::portable_zip);
+  assert(studio_artifact("studio/setup.exe.bak") == StudioArtifact::unsupported);
+  assert(studio_installer_command(LR"(C:\Temp Files\ArcDeckUpdater\abc\ArcDeckStudio-Setup-1.2.3.exe)",
+                                  LR"(C:\Users\测试 用户\Programs\ArcDeck Studio)") ==
+         LR"("C:\Temp Files\ArcDeckUpdater\abc\ArcDeckStudio-Setup-1.2.3.exe" /SILENT /NORESTART )"
+         LR"(/CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /DIR="C:\Users\测试 用户\Programs\ArcDeck Studio")");
+
+  // Exercise the real cache and staging paths without downloading or launching a process.
+  const auto root = fs::temp_directory_path() / ("arcdeck studio update " + token());
+  const auto install = root / L"ArcDeck Studio";
+  const auto portable = root / studio_install_name;
+  const auto updater = root / L"ArcDeckUpdater";
+  const auto old_data = environment(L"LOCALAPPDATA"), old_temp = environment(L"TEMP");
+  assert(fs::create_directory(root));
+  assert(SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()));
+  assert(SetEnvironmentVariableW(L"TEMP", root.c_str()));
+  fs::create_directories(app_data() / L"cache");
+  write_update_atomic(app_data() / L"update-state.json", R"({"seq":1,"hash":"test"})");
+  UpdateOffer offer{UpdateSource::primary, 1, UINT64_MAX, "test", "studio", {}};
+  const auto cache = [&](const char *path, const Bytes &bytes) {
+    offer.release = Object{{"version", "999.0.0"}, {"path", path}, {"bytes", bytes.size()}, {"sha256", sha256(bytes)}};
+    write_file(update_artifact_cache(offer), bytes);
+  };
+  const auto expect_failure = [&](const Path &dir, std::string_view code) {
+    std::stop_source stop;
+    try {
+      stage_studio_update(dir, offer, stop.get_token(), [&](std::string_view stage, size_t, size_t) {
+        if (stage != "restart") return;
+        const auto entry = fs::directory_iterator(updater);
+        assert(entry != fs::directory_iterator());
+        const auto directory = entry->path();
+        assert(valid_update_token(directory.filename().string()));
+        assert(file_text(directory / L"ArcDeckStudio-Setup-999.0.0.exe", 2) == "MZ");
+        stop.request_stop();
+      });
+      assert(false && "Studio update launched unexpectedly");
+    } catch (const UpdateFailure &failure) {
+      assert(failure.code == code);
+    }
+  };
+  fs::create_directory(install);
+  cache("studio/setup.EXE", {'M', 'Z'});
+  assert(update_artifact_cache(offer).extension() == L".exe");
+  expect_failure(install, "install-location");
+  write_file(install / studio_executable, Bytes{'M', 'Z'});
+  const auto untouched = update_sibling(install, L".new");
+  fs::create_directory(untouched);
+  write_file(updater, Bytes{'x'});
+  expect_failure(install, "updater-start");
+  assert(file_text(updater, 1) == "x");
+  fs::remove(updater);
+  expect_failure(install, "cancelled");
+  assert(fs::is_directory(untouched));
+  assert(fs::is_empty(updater));
+  cache("studio/setup.exe", {});
+  expect_failure(install, "invalid-installer");
+  cache("studio/setup.exe", {'M'});
+  expect_failure(install, "invalid-installer");
+  cache("studio/setup.exe", {'P', 'K'});
+  expect_failure(install, "invalid-installer");
+  cache("studio/setup.msi", {'M', 'Z'});
+  expect_failure(install, "invalid-artifact");
+
+  cache("studio/portable.zip", stored_update_zip("incomplete.txt"));
+  assert(update_artifact_cache(offer).extension() == L".zip");
+  expect_failure(install, "install-location");
+  fs::create_directory(portable);
+  expect_failure(portable, "invalid-zip");
+  assert(!fs::exists(update_sibling(portable, L".new")));
+
+  assert(SetEnvironmentVariableW(L"TEMP", old_temp.empty() ? nullptr : old_temp.c_str()));
+  assert(SetEnvironmentVariableW(L"LOCALAPPDATA", old_data.empty() ? nullptr : old_data.c_str()));
+  fs::remove_all(root);
+}
+
 Array curva_reverse_endpoints() {
   Array map;
   for (size_t i = 0; i < 34; ++i) map.emplace_back(i);
@@ -810,6 +890,7 @@ int main() {
   test_update_manifest();
   test_firmware_offer();
   test_update_zip_paths();
+  test_studio_update();
   test_curva_telemetry();
   test_curva_stream();
   test_curva_optical();
@@ -1149,5 +1230,5 @@ int main() {
   std::puts("PASS: native JSON (UTF-8) and configuration, UF2 identity and protected sectors, BOOTSEL cross-flash "
             "gate and record window, PRIME whitelist, ISP class, 0x48/0x5B and verified save, "
             "Curva 0x40 stream and cmd30 fault codes, mai2 button edge latch, "
-            "online update signature, rollback, artifact paths and ZIP extraction");
+            "online update signature, rollback, Studio installer staging, silent restart and ZIP extraction");
 }

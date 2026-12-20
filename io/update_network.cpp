@@ -293,7 +293,8 @@ void require_current_offer(const UpdateOffer &offer) {
 
 Path update_artifact_cache(const UpdateOffer &offer) {
   const auto &path = offer.release.get("path").string();
-  const auto extension = offer.target != "studio" ? L".uf2" : path.ends_with(".exe") ? L".exe" : L".zip";
+  const auto extension = offer.target != "studio" ? L".uf2" :
+    studio_artifact(path) == StudioArtifact::installer ? L".exe" : L".zip";
   return app_data() / L"cache" / (wide(offer.release.get("sha256").string()) + extension);
 }
 

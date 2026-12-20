@@ -1080,7 +1080,7 @@ Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::f
       [path = install_, offer](std::stop_token job_stop, const UpdateProgress &progress) {
         stage_studio_update(path, offer, job_stop, progress);
         return std::string();
-      }, "更新已交给 ArcDeckUpdater，Studio 即将重启");
+      }, "更新程序已启动，Studio 即将重启");
     return Object{{"jobId", studio_update_job_}};
   }
   if (op == "firmware-online-flash") {
@@ -1172,10 +1172,13 @@ void StudioBackend::tick() {
       studio_update_job_.clear();
       const bool restart = data.get("ok").boolean();
       event_(op, std::move(data));
-      if (restart) PostMessageW(window_, studio_update_exit_message, 0, 0);
+      if (restart) {
+        PostMessageW(window_, studio_update_exit_message, 0, 0);
+        return;  // Do not start another blocking device poll while the host shuts down.
+      }
     } else event_(op, std::move(data));
   }
-  if (online_update_.running()) return;
+  if (!studio_update_job_.empty() || online_update_.running()) return;
   if (online_reconnect_) {
     const auto wanted = std::exchange(online_reconnect_, std::nullopt);
     try {

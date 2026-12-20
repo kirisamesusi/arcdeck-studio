@@ -2366,7 +2366,7 @@
   // ---------- Online update (docs/ONLINE_UPDATE_ARCHITECTURE.md §四/§五) ----------
   // Pure helpers shared by renderer.js (badge, banner, firmware page, 60 s
   // local fallback) and the tests. Nothing here talks to the host.
-  const STUDIO_VERSION = "0.1.0-alpha.16",
+  const STUDIO_VERSION = "0.1.0-alpha.17",
     UPDATE_SKELETON_MS = 5000,
     UPDATE_FALLBACK_MS = 60000,
     UPDATE_REFRESH_COOLDOWN_MS = 10000,

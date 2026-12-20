@@ -4,7 +4,7 @@
 
 namespace arcdeck {
 
-inline constexpr char studio_version[] = "0.1.0-alpha.16";
+inline constexpr char studio_version[] = "0.1.0-alpha.17";
 inline constexpr size_t manifest_limit = 1024 * 1024;
 inline constexpr size_t studio_zip_limit = 128 * 1024 * 1024;
 inline constexpr size_t firmware_limit = 4 * 1024 * 1024;
@@ -24,6 +24,8 @@ bool verify_update_signature(std::span<const uint8_t, 32> key,
                              std::span<const uint8_t, 64> sig, std::string_view message);
 std::string canonical_update_json(const Json &json);
 bool valid_update_path(std::string_view path);
+enum class StudioArtifact { installer, portable_zip, unsupported };
+StudioArtifact studio_artifact(std::string_view path);
 bool valid_update_version(std::string_view version);
 int compare_update_versions(std::string_view a, std::string_view b);
 uint64_t update_sequence(const Json &value);

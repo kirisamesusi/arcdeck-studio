@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <set>
 
 namespace arcdeck {
@@ -174,7 +175,7 @@ void validate_release(const Json &release, bool studio) {
   Version(release.get("version").string());
   const auto &path = release.get("path").string();
   if (!valid_update_path(path) ||
-      (studio ? !path.ends_with(".zip") && !path.ends_with(".exe") : !path.ends_with(".uf2")))
+      (studio ? studio_artifact(path) == StudioArtifact::unsupported : !path.ends_with(".uf2")))
     throw std::runtime_error("清单制品路径无效");
   release.get("bytes").integer(1, studio ? studio_zip_limit : firmware_limit);
   update_unhex(release.get("sha256").string(), 32);
@@ -225,6 +226,14 @@ bool valid_update_path(std::string_view path) {
     })) return false;
   }
   return true;
+}
+
+StudioArtifact studio_artifact(std::string_view path) {
+  if (path.size() < 4) return StudioArtifact::unsupported;
+  const auto suffix = path.substr(path.size() - 4);
+  if (_strnicmp(suffix.data(), ".exe", suffix.size()) == 0) return StudioArtifact::installer;
+  if (_strnicmp(suffix.data(), ".zip", suffix.size()) == 0) return StudioArtifact::portable_zip;
+  return StudioArtifact::unsupported;
 }
 
 bool valid_update_version(std::string_view version) {
