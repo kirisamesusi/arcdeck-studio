@@ -222,6 +222,17 @@ static void load_config(void) {
 #endif
       }
     }
+#if !ARCDECK_PRIME_KEYS
+    // Pre-0.2.5 Curva Flash records stored active_high=0 for the 8 main keys
+    // before GP1A173LCS5F active-high+pull-up support. Migrate once while
+    // respecting any explicit polarity saved by 0.2.5+ (stamped with "CVM1").
+    const uint8_t *mig = p - 140 + 208;
+    bool has_cvm1 = !memcmp(mig, "CVM1", 4) && rd32(mig + 4) == crc32(mig, 4);
+    if (!has_cvm1 && (config.active_high & 0x00ffu) == 0) {
+      config.active_high |= 0x00ffu;
+      persisted_config.active_high |= 0x00ffu;
+    }
+#endif
   }
   persisted_light_policy = light_policy;
   persisted_psoc_baud = psoc_baud;
@@ -263,6 +274,10 @@ static bool save_record(unsigned sections, const TouchSettings *new_touch) {
     nfc_light_record_encode(page + 192);
   else
     memcpy(page + 192, persisted_nfc_light, NFC_LIGHT_RECORD_SIZE);
+#if !ARCDECK_PRIME_KEYS
+  memcpy(page + 208, "CVM1", 4);
+  wr32(page + 212, crc32(page + 208, 4));
+#endif
   memset(touch_page, 0xff, sizeof touch_page);
   touch_record_encode(new_touch ? new_touch : &persisted_touch, touch_page);
   int slot = 1 - loaded_slot;
@@ -716,7 +731,9 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
     else if (p[0] && rebuilding())
       status = 3;
 #endif
-    else if (p[0] && (flash_busy(now) || buttons))
+    // Never lock out maintenance mode on stuck/inverted buttons; entering
+    // maintenance mutes HID/game output so the user can fix polarity or flash.
+    else if (p[0] && flash_busy(now))
       status = 3;
     else {
       maintenance_set(p[0]);
