@@ -29,6 +29,10 @@
     "load-preferences",
     "save-preferences",
     "toggle-maximize",
+    "enter-cabinet-mode",
+    "exit-cabinet-mode",
+    "toggle-cabinet-mode",
+    "minimize-window",
     "com-capabilities",
     "com-current",
     "com-preview",
@@ -75,6 +79,7 @@
   // The window belongs to the real host even while a mock device is previewed.
   const WINDOW_OPS = new Set([
       "toggle-maximize", "close-guard", "hold-close", "cancel-close", "close-window",
+      "enter-cabinet-mode", "exit-cabinet-mode", "toggle-cabinet-mode", "minimize-window",
     ]),
     WINDOW_EVENTS = new Set(["window-state", "close-requested"]);
   /* DEV_PREVIEW_END */

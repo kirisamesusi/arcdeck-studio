@@ -10,6 +10,7 @@
     <title>ArcDeck Studio</title>
     <link rel="icon" type="image/png" href="icon.png" />
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="cabinet.css" />
   </head>
   <body data-page="overview" data-backend="none">
     <header class="app-header">
@@ -180,6 +181,20 @@
             aria-hidden="true"
           >
             <path d="M20 12a8 8 0 1 1-2.3-5.7 M20 4v5h-5" />
+          </svg>
+        </button>
+        <button
+          id="cabinet-mode-btn"
+          type="button"
+          class="icon-button cabinet-mode-btn"
+          title="进入竖屏机台全屏模式"
+          aria-label="进入竖屏机台全屏模式"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" stroke-width="2" stroke-linecap="round"
+            stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 3H4v4m12-4h4v4M4 17v4h4m8 0h4v-4" />
+            <rect x="9" y="6" width="6" height="12" rx="1" />
           </svg>
         </button>
         <button
@@ -3631,6 +3646,10 @@
     <script src="capabilities.js"></script>
     <script src="deck-model.js"></script>
     <script src="transport.js"></script>
+    <script src="cabinet-states.js"></script>
+    <script src="cabinet-input.js"></script>
     <script src="renderer.js"></script>
+    <script src="cabinet-views.js"></script>
+    <script src="cabinet-shell.js"></script>
   </body>
 </html>

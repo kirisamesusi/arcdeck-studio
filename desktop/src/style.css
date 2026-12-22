@@ -719,6 +719,16 @@ small,
   width: 40px;
   padding: 0;
 }
+#cabinet-mode-btn {
+  display: none;
+}
+@media (orientation: portrait) {
+  #cabinet-mode-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}
 .page {
   display: none;
   min-width: 0;

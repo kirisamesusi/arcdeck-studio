@@ -1,0 +1,1733 @@
+/* ArcDeck Studio · 9:16 cabinet shell (loaded after style.css).
+
+   ISOLATION: every rule starts with html[data-shell="cabinet"], so nothing here
+   can reach the desktop / landscape layout. Dark rules add [data-theme="dark"].
+
+   Reference viewport 1440 x 2560 CSS px (1080 x 1920 at zoom 0.75):
+     y    0 -  624  .cab-top      everything that is read
+     y  624 - 1126  physical beam nothing may be placed here
+     y 1126 - 2547  .cab-circle   everything that is touched
+
+   State attributes, all on <html> (written by cabinet-shell.js):
+     data-cab-state  key of ArcDeckCabinetStates.STATES
+     data-cab-disc   "true" | "false"               (view.disc)
+     data-cab-arc    "hidden" | "normal" | "overlay" (view.arcMode)
+   Every dialog carries data-cab-slot="top" | "circle"; one without it falls
+   back to the circle, never to the UA's centred position (= the beam).
+
+   Progress is always --hold (0..1) set with style.setProperty(). */
+
+html[data-shell="cabinet"] {
+  /* Geometry inputs (inline values from the window-state event win). */
+  --cab-top-h: 624px;
+  --cab-beam-bottom: 1126px;
+  --cab-circle-size: 1420px;
+  --cab-circle-x: 50%;
+  --cab-circle-bottom: 13px;
+  /* portraitAlign.v2 */
+  --cab-align-top-y: 0px;
+  --cab-align-circle-y: 0px;
+  --cab-align-circle-scale: 1;
+  /* Derived, read-only: .cab-top-body and the circle in viewport space, for
+     dialogs that sit in the top layer. */
+  --cab-body-y: calc(76px + var(--cab-align-top-y, 0px));
+  --cab-body-h: calc(var(--cab-top-h, 624px) - 100px);
+  --cab-d: calc(var(--cab-circle-size, 1420px) * var(--cab-align-circle-scale, 1));
+  --cab-anchor-bottom: calc(var(--cab-circle-bottom, 13px) - var(--cab-align-circle-y, 0px));
+  --cab-fit: min(1, var(--cab-align-circle-scale, 1));
+  /* Older portrait components (fullscreen TEST) follow the same opening. */
+  --portrait-circle-size: var(--cab-d);
+  --portrait-circle-bottom: var(--cab-anchor-bottom);
+  --portrait-visible-h: var(--cab-top-h);
+  --portrait-tools-top: calc(16px + var(--cab-align-top-y, 0px));
+  --portrait-tools-height: calc(var(--cab-top-h, 624px) - 40px);
+  /* Theme roles. */
+  --cab-line: var(--ad-border);
+  --cab-shadow: var(--ad-shadow);
+  --cab-candy-line: #2b2438;
+  --cab-candy-ink: var(--ad-on-candy);
+  --cab-focus: #2b2438;
+  --cab-disc: #2b2438;
+  --cab-hover: #fff6d6;
+}
+html[data-shell="cabinet"][data-theme="dark"] {
+  --cab-line: var(--dm-border);
+  --cab-shadow: var(--dm-shadow);
+  --cab-candy-line: #14101f;
+  --cab-candy-ink: var(--dm-ink-candy);
+  --cab-focus: var(--yellow);
+  --cab-disc: #141021;
+  --cab-hover: #3a3256;
+}
+
+/* ---------- Page chrome ---------- */
+html[data-shell="cabinet"] body {
+  min-width: 0;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--bg);
+}
+/* Only once the shell is mounted: a failed mount must not leave a blank page. */
+html[data-shell="cabinet"] body:has(.cab-top) > .app-header,
+html[data-shell="cabinet"] body:has(.cab-top) > .content,
+html[data-shell="cabinet"] #layout-align-panel {
+  display: none;
+}
+html[data-shell="cabinet"] #prime-test-overlay {
+  z-index: 70;
+}
+html[data-shell="cabinet"] #prime-test-overlay .pt-stage {
+  left: var(--cab-circle-x, 50%);
+}
+
+/* ==================== TOP ==================== */
+html[data-shell="cabinet"] .cab-top {
+  position: fixed;
+  top: calc(16px + var(--cab-align-top-y, 0px));
+  left: 24px;
+  right: 24px;
+  z-index: 20;
+  display: grid;
+  grid-template-rows: 48px minmax(0, 1fr);
+  gap: 12px;
+  height: calc(var(--cab-top-h, 624px) - 40px);
+  overflow: hidden;
+  font-size: 18px;
+}
+
+/* ---------- Top bar ---------- */
+html[data-shell="cabinet"] .cab-topbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  height: 48px;
+  padding-right: 4px;
+}
+html[data-shell="cabinet"] .cab-brand {
+  flex: none;
+  color: var(--ink);
+  font: 600 26px/1 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-status,
+html[data-shell="cabinet"] .cab-mode-badge,
+html[data-shell="cabinet"] .cab-dirty-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 14px;
+  border: 3px solid var(--cab-line);
+  border-radius: 999px;
+  background: var(--ad-surface-inset);
+  color: var(--muted);
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-status {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+html[data-shell="cabinet"] .cab-status > span {
+  min-width: 0;
+  overflow: hidden;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+}
+html[data-shell="cabinet"] .cab-mode-badge,
+html[data-shell="cabinet"] .cab-dirty-badge {
+  flex: none;
+}
+html[data-shell="cabinet"] .cab-status::before {
+  content: "";
+  flex: none;
+  box-sizing: border-box;
+  width: 14px;
+  height: 14px;
+  border: 3px solid var(--muted);
+  border-radius: 50%;
+}
+html[data-shell="cabinet"] .cab-status[data-tone="ok"] {
+  background: var(--ad-tint-mint);
+  color: var(--ink);
+}
+html[data-shell="cabinet"] .cab-status[data-tone="ok"]::before {
+  border-color: #238566;
+  background: #238566;
+}
+html[data-shell="cabinet"] .cab-status[data-tone="error"] {
+  border-color: var(--ad-warn-border);
+  background: var(--ad-warn-bg);
+  color: var(--ad-warn-ink);
+}
+html[data-shell="cabinet"] .cab-status[data-tone="error"]::before {
+  border-color: var(--ad-warn-border);
+}
+html[data-shell="cabinet"] .cab-mode-badge {
+  border-color: var(--cab-candy-line);
+  background: var(--sky);
+  color: var(--cab-candy-ink);
+}
+html[data-shell="cabinet"] .cab-mode-badge[data-mode="readonly"] {
+  border-color: var(--cab-line);
+  background: var(--ad-surface-inset);
+  color: var(--muted);
+}
+html[data-shell="cabinet"] .cab-dirty-badge {
+  border-color: var(--cab-candy-line);
+  background: var(--yellow);
+  color: var(--cab-candy-ink);
+}
+/* Doubles as the hint line: idle = prompt text, data-active = candy progress. */
+html[data-shell="cabinet"] .cab-hold-pill {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  height: 40px;
+  padding: 0 16px;
+  overflow: hidden;
+  border: 3px solid var(--cab-line);
+  border-radius: 999px;
+  background: var(--ad-surface);
+}
+html[data-shell="cabinet"] .cab-hold-fill {
+  position: absolute;
+  inset: 0;
+  background: var(--pink);
+  transform: scaleX(var(--hold, 0));
+  transform-origin: left center;
+}
+html[data-shell="cabinet"] .cab-hold-label {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-hold-pill[data-active="true"] {
+  border-color: var(--cab-candy-line);
+  background: var(--yellow);
+}
+html[data-shell="cabinet"] .cab-hold-pill[data-active="true"] .cab-hold-label {
+  color: var(--cab-candy-ink);
+}
+html[data-shell="cabinet"] .cab-window {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+html[data-shell="cabinet"] .cab-win-btn {
+  min-width: 44px;
+  height: 40px;
+  min-height: 0;
+  padding: 0 12px;
+  border: 3px solid var(--cab-line);
+  border-radius: 12px;
+  background: var(--ad-surface);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  color: var(--ink);
+  font-size: 17px;
+  line-height: 1;
+}
+html[data-shell="cabinet"] .cab-win-btn:hover:not(:disabled) {
+  background: var(--cab-hover);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  transform: none;
+}
+html[data-shell="cabinet"] .cab-win-btn[data-win="close"]:hover:not(:disabled) {
+  border-color: var(--cab-candy-line);
+  background: var(--pink);
+  color: var(--cab-candy-ink);
+}
+html[data-shell="cabinet"] .cab-win-btn:active:not(:disabled) {
+  box-shadow: none;
+  transform: translate(4px, 4px);
+}
+
+/* ---------- Body: exactly one panel, or a dialog in the same box ---------- */
+html[data-shell="cabinet"] .cab-top-body {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+html[data-shell="cabinet"] .cab-overview-panel {
+  display: grid;
+  grid-template-columns: 420px 960px;
+  grid-template-rows: 120px minmax(0, 1fr);
+  gap: 12px;
+  height: 100%;
+}
+html[data-shell="cabinet"][data-cab-state="tune"] .cab-overview-panel,
+html[data-shell="cabinet"] body:has(dialog[open][data-cab-slot="top"]) .cab-top-body > * {
+  display: none;
+}
+
+/* ---- Overview: jelly slot (always 120px; the active state only repaints) ---- */
+html[data-shell="cabinet"] .cab-jelly-slot {
+  grid-column: 1 / -1;
+  height: 120px;
+  min-width: 0;
+  /* Room for the 4px ring and the 8px hard shadow inside .cab-top's clip. */
+  padding: 4px 8px 8px 4px;
+}
+html[data-shell="cabinet"] .cab-jelly-slot #prime-preset-bar {
+  flex-wrap: nowrap;
+  gap: 16px;
+  height: 100%;
+  margin: 0;
+  padding: 0 20px;
+  border: 4px solid var(--cab-line);
+  border-radius: 24px;
+  background: var(--ad-tint-lavender);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+}
+html[data-shell="cabinet"][data-cab-state="jelly"] .cab-jelly-slot #prime-preset-bar {
+  border-color: var(--cab-candy-line);
+  outline: 4px solid var(--yellow);
+  box-shadow: 8px 8px 0 var(--cab-shadow);
+}
+html[data-shell="cabinet"] .cab-jelly-slot .preset-end {
+  flex: none;
+  font-size: 26px;
+}
+html[data-shell="cabinet"] .cab-jelly-slot .preset-steps {
+  flex: 1 1 0;
+  grid-template-columns: repeat(11, minmax(0, 1fr));
+  min-width: 0;
+  height: 68px;
+  border: 3px solid var(--cab-line);
+  box-shadow: none;
+}
+html[data-shell="cabinet"] .cab-jelly-slot .preset-steps button {
+  height: 54px;
+  min-height: 0;
+  font-size: 22px;
+}
+html[data-shell="cabinet"] .cab-jelly-slot .preset-jelly-body {
+  border-width: 3px;
+}
+html[data-shell="cabinet"] .cab-jelly-slot .preset-status {
+  flex: none;
+  min-width: 0;
+  margin-left: 0;
+  font-size: 18px;
+  font-weight: 700;
+  text-align: right;
+}
+
+/* ---- Overview: 420px zone / offline card ---- */
+html[data-shell="cabinet"] .cab-side {
+  min-width: 0;
+  min-height: 0;
+}
+html[data-shell="cabinet"] .cab-zone-card,
+html[data-shell="cabinet"] .cab-offline-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  padding: 20px 24px;
+  overflow: hidden;
+  border: 4px solid var(--cab-line);
+  border-radius: 24px;
+  background: var(--ad-surface);
+}
+html[data-shell="cabinet"] .cab-offline-card {
+  justify-content: center;
+  overflow: auto;
+  border-color: var(--ad-warn-border);
+  background: var(--ad-warn-bg);
+  color: var(--ad-warn-ink);
+}
+html[data-shell="cabinet"] .cab-offline-card .connection-panel {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+html[data-shell="cabinet"] .cab-offline-card #ports {
+  min-width: 0;
+  max-width: 100%;
+}
+html[data-shell="cabinet"][data-cab-state="update"] .cab-offline-card {
+  height: auto;
+}
+html[data-shell="cabinet"] .cab-offline-card strong {
+  font: 400 34px/1.3 "ZCOOL KuaiLe", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+html[data-shell="cabinet"] .cab-offline-card p {
+  margin: 0;
+  color: inherit;
+  font-size: 18px;
+  line-height: 1.6;
+}
+html[data-shell="cabinet"] .cab-caption {
+  margin: 0;
+  color: var(--muted);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+html[data-shell="cabinet"] .cab-zone-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-zone-name {
+  font: 600 64px/1 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+html[data-shell="cabinet"] .cab-zone-value {
+  font: 500 44px/1 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+html[data-shell="cabinet"] .cab-facts {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+html[data-shell="cabinet"] .cab-facts > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  padding-top: 8px;
+  border-top: 2px dashed var(--line);
+}
+html[data-shell="cabinet"] .cab-facts dt {
+  flex: none;
+  color: var(--muted);
+  font-size: 17px;
+}
+html[data-shell="cabinet"] .cab-facts dd {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font: 500 20px/1.4 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- Overview: 34 live bars. 960 - 2 x 4px border = 952 = 34 x 28px ----
+   Per bar: --d (0..1 live) and --t (0..1 trigger line), release = 0.65 T. */
+html[data-shell="cabinet"] .cab-levels {
+  display: grid;
+  grid-template-columns: repeat(34, 28px);
+  height: 100%;
+  margin: 0;
+  padding: 16px 0 8px;
+  overflow: hidden;
+  border: 4px solid var(--cab-line);
+  border-radius: 24px;
+  background: var(--ad-surface);
+  list-style: none;
+}
+html[data-shell="cabinet"] .cab-level {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) 24px;
+  justify-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+html[data-shell="cabinet"] .cab-level b {
+  color: var(--muted);
+  font: 600 15px/24px Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+html[data-shell="cabinet"] .cab-level-track {
+  position: relative;
+  display: block;
+  width: 20px;
+  height: 100%;
+  overflow: hidden;
+  border: 3px solid var(--cab-line);
+  border-radius: 8px;
+  background: var(--ad-surface-inset);
+}
+html[data-shell="cabinet"] .cab-level-fill {
+  position: absolute;
+  inset: 0;
+  background: var(--sky);
+  transform: scaleY(clamp(0, var(--d, 0), 1));
+  transform-origin: center bottom;
+}
+html[data-shell="cabinet"] .cab-level-on,
+html[data-shell="cabinet"] .cab-level-off {
+  position: absolute;
+  inset-inline: 0;
+  height: 0;
+}
+html[data-shell="cabinet"] .cab-level-on {
+  bottom: calc(clamp(0, var(--t, 0.5), 1) * 100%);
+  border-top: 3px solid var(--ad-warn-border);
+}
+html[data-shell="cabinet"] .cab-level-off {
+  bottom: calc(clamp(0, var(--t, 0.5), 1) * 65%);
+  border-top: 3px dashed var(--muted);
+}
+html[data-shell="cabinet"] .cab-level[data-on="true"] .cab-level-fill {
+  background: var(--pink);
+}
+html[data-shell="cabinet"] .cab-level[data-on="true"] b,
+html[data-shell="cabinet"] .cab-level[aria-current="true"] b {
+  color: var(--ink);
+}
+html[data-shell="cabinet"] .cab-level[aria-current="true"] .cab-level-track {
+  border-color: #7c5cff;
+}
+html[data-shell="cabinet"] .cab-level[data-level="off"] {
+  opacity: 0.4;
+}
+html[data-shell="cabinet"] .cab-level[data-level="fault"] .cab-level-track {
+  border-color: var(--ad-warn-border);
+  border-style: dashed;
+}
+
+/* ---- Single-zone tuning ---- */
+html[data-shell="cabinet"] .cab-tune-panel {
+  display: none;
+}
+html[data-shell="cabinet"][data-cab-state="tune"] .cab-tune-panel {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr) 360px;
+  grid-template-rows: minmax(0, 1fr) 56px;
+  gap: 12px;
+  height: 100%;
+  /* Room for the 4px hard shadows inside .cab-top's clip. */
+  padding: 0 4px 4px 0;
+}
+html[data-shell="cabinet"] .cab-tune-zone,
+html[data-shell="cabinet"] .cab-tune-value,
+html[data-shell="cabinet"] .cab-tune-live {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  min-width: 0;
+  min-height: 0;
+  padding: 20px;
+  overflow: hidden;
+  border: 4px solid var(--cab-line);
+  border-radius: 24px;
+  background: var(--ad-surface);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+}
+html[data-shell="cabinet"] .cab-tune-zone {
+  border-color: var(--cab-candy-line);
+  background: var(--lavender);
+  color: var(--cab-candy-ink);
+}
+html[data-shell="cabinet"] .cab-tune-zone .cab-caption {
+  color: inherit;
+}
+html[data-shell="cabinet"] .cab-tune-zone-name {
+  font: 600 96px/1 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+html[data-shell="cabinet"] .cab-tune-number {
+  color: var(--ink);
+  font: 500 120px/1 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+html[data-shell="cabinet"] .cab-tune-number[data-dirty="true"] {
+  text-decoration: underline 8px var(--pink);
+  text-underline-offset: 12px;
+}
+html[data-shell="cabinet"] .cab-tune-lines {
+  display: flex;
+  gap: 12px;
+}
+html[data-shell="cabinet"] .cab-tune-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 48px;
+  padding: 0 16px;
+  border: 3px solid var(--cab-line);
+  border-radius: 999px;
+  background: var(--ad-surface-inset);
+  font: 500 20px/1 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-tune-line::before {
+  content: "";
+  width: 24px;
+  border-top: 4px solid var(--ad-warn-border);
+}
+html[data-shell="cabinet"] .cab-tune-line[data-line="release"]::before {
+  border-top: 4px dashed var(--muted);
+}
+html[data-shell="cabinet"] .cab-tune-live .cab-level-track {
+  flex: 1 1 0;
+  width: 120px;
+  height: auto;
+  border-width: 4px;
+  border-radius: 16px;
+}
+html[data-shell="cabinet"] .cab-tune-live[data-on="true"] .cab-level-fill {
+  background: var(--pink);
+}
+html[data-shell="cabinet"] .cab-tune-level {
+  flex: none;
+  font: 500 32px/1 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+html[data-shell="cabinet"] .cab-keybar {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  justify-content: space-around;
+  gap: 12px;
+  height: 56px;
+  min-width: 0;
+  padding: 0 16px;
+  overflow: hidden;
+  border: 4px solid var(--cab-line);
+  border-radius: 20px;
+  background: var(--ad-tint-yellow);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+}
+html[data-shell="cabinet"] .cab-keybar-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 18px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-key-no {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 3px solid var(--cab-candy-line);
+  border-radius: 50%;
+  background: var(--yellow);
+  color: var(--cab-candy-ink);
+  font: 600 19px/1 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+
+/* ==================== DIALOGS ====================
+   #cab-weight matches nothing: inside :is() it lifts these rules to id
+   specificity, above style.css's #curva-zero-drift-dialog portrait margins. */
+html[data-shell="cabinet"] dialog:is(.studio-dialog, #cab-weight) {
+  position: fixed;
+  inset: auto auto calc(var(--cab-anchor-bottom) + var(--cab-d) / 2) var(--cab-circle-x, 50%);
+  z-index: 60;
+  width: calc(984px * var(--cab-fit));
+  max-width: none;
+  height: auto;
+  max-height: calc(720px * var(--cab-fit));
+  margin: 0;
+  padding: 28px 32px;
+  overflow: hidden auto;
+  border-width: 4px;
+  border-radius: 28px;
+  box-shadow: 8px 8px 0 var(--cab-shadow);
+  transform: translate(-50%, 50%);
+  animation: none;
+}
+html[data-shell="cabinet"] dialog:is(.studio-dialog, #cab-weight)[data-cab-slot="top"] {
+  inset: var(--cab-body-y) auto auto 24px;
+  width: calc(100vw - 48px);
+  height: var(--cab-body-h);
+  max-height: none;
+  padding: 16px 20px;
+  overflow: hidden;
+  border-radius: 24px;
+  transform: none;
+}
+html[data-shell="cabinet"] dialog::backdrop {
+  background: transparent;
+}
+/* A dialog in the circle replaces the page under it instead of dimming it. */
+html[data-shell="cabinet"] body:has(dialog[open]:not([data-cab-slot="top"])) .cab-circle-content {
+  visibility: hidden;
+}
+html[data-shell="cabinet"] dialog h2 {
+  font-size: 32px;
+}
+html[data-shell="cabinet"] dialog .card-heading {
+  flex-wrap: nowrap;
+  margin-bottom: 0;
+}
+html[data-shell="cabinet"] dialog .card-heading > div {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+html[data-shell="cabinet"] dialog .page-badge {
+  flex: none;
+  margin: 0;
+  border-width: 3px;
+  font-size: 17px;
+}
+html[data-shell="cabinet"] dialog .pill {
+  flex: none;
+  border-width: 3px;
+  font-size: 17px;
+}
+html[data-shell="cabinet"] dialog p {
+  font-size: 18px;
+  line-height: 1.6;
+}
+html[data-shell="cabinet"] dialog :is(label, small, .hint) {
+  font-size: 17px;
+}
+html[data-shell="cabinet"] dialog .dialog-actions button {
+  min-height: 48px;
+  padding: 0 24px;
+  border-width: 3px;
+  border-radius: 14px;
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  font-size: 19px;
+}
+html[data-shell="cabinet"] dialog .dialog-actions button:disabled,
+html[data-shell="cabinet"] dialog .dialog-actions button:active:not(:disabled) {
+  box-shadow: none;
+}
+
+/* ---------- Field check: 400 + 16 + 976 = 1392, 364 + 12 + 148 = 524 ----------
+   No frame of its own; the panes sit flush in .cab-top-body and draw outlines
+   into the gutters. Reset / done are long presses named in the top bar. */
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] {
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"][open] {
+  display: grid;
+  grid-template-columns: 400px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) 148px;
+  gap: 12px 16px;
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] :is(.fc-heading, .fc-desc, .fc-hint, .fc-actions, figcaption) {
+  display: none;
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] .fc-stage {
+  display: contents;
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] .fc-pane {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] .fc-trail-pane {
+  grid-area: 1 / 1;
+}
+/* The renderer draws an 824 / 900 disc, so a 396px canvas gives a 364px disc;
+   only its transparent corners reach past the 364px row. */
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] .fc-trail-wrap {
+  flex: none;
+  width: 396px;
+  max-width: none;
+  height: 396px;
+  margin: -16px 2px;
+  pointer-events: none;
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] #fc-trail {
+  background: transparent;
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] .fc-wf-pane {
+  grid-area: 1 / 2 / -1 / -1;
+}
+/* 42 rows x 12px = 504 + 20px time axis. */
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] .fc-wf-wrap {
+  flex: none;
+  height: 100%;
+  min-height: 0;
+  outline: 4px solid var(--cab-line);
+  background: var(--ad-surface-soft);
+  box-shadow: 8px 8px 0 var(--cab-shadow);
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] #fc-waterfall {
+  background: var(--ad-surface-soft);
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] .fc-stats {
+  grid-area: 2 / 1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] .fc-stat {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 0 10px;
+  border-width: 3px;
+  border-radius: 14px;
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] .fc-stat dt {
+  font-size: 14px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] .fc-stat dd {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.4;
+}
+/* "触摸 123 ms · 按键 123 ms" is the one long readout. */
+html[data-shell="cabinet"] #field-check-dialog[data-cab-slot="top"] #fc-stat-min {
+  font-size: 14px;
+  line-height: 25px;
+}
+
+/* ---------- Metronome ---------- */
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"][open] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: 44px auto 44px minmax(0, 1fr) 52px;
+  gap: 10px 16px;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] > * {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 0;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] #meter-desc {
+  line-height: 1.5;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-toolbar {
+  flex-wrap: nowrap;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-step-text {
+  font-size: 18px;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-mute-btn {
+  min-height: 40px;
+  border-width: 3px;
+  box-shadow: none;
+  font-size: 17px;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-stage {
+  grid-row: 4;
+  gap: 28px;
+  padding: 0 28px;
+  overflow: hidden;
+  border-width: 3px;
+  box-shadow: none;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"]:has(#meter-results:not([hidden])) .meter-stage {
+  grid-column: 1;
+}
+/* The pulse starts at scale 1.65: 112 x 1.65 = 185 stays inside the 200 box. */
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-ring-wrap {
+  width: 200px;
+  height: 200px;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] :is(.meter-ring-target, .meter-ring-pulse) {
+  inset: 44px;
+  border-width: 4px;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-core {
+  width: 72px;
+  height: 72px;
+  border-width: 3px;
+  box-shadow: none;
+  font-size: 30px;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] #meter-prompt {
+  font-size: 24px;
+  line-height: 1.4;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-count {
+  font-size: 24px;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] #meter-progress {
+  height: 20px;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-tap-badge {
+  border-width: 3px;
+  box-shadow: none;
+  font-size: 17px;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-results {
+  grid-area: 4 / 2;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 12px;
+  min-height: 0;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-stat {
+  align-content: center;
+  border-width: 3px;
+  box-shadow: none;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-stat span {
+  font-size: 15px;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-stat strong {
+  font-size: 26px;
+  line-height: 1.3;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-rec {
+  overflow: hidden;
+  border-width: 3px;
+  font-size: 17px;
+  line-height: 1.5;
+}
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .dialog-actions {
+  grid-row: 5;
+  align-items: center;
+}
+
+/* ---------- Zero drift: options in the circle, wait / result on top ---------- */
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 20px 0 0;
+  padding: 0;
+  list-style: none;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-steps li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  height: 48px;
+  padding: 0 14px;
+  border: 3px solid var(--cab-line);
+  border-radius: 999px;
+  background: var(--ad-surface-inset);
+  color: var(--muted);
+  font-size: 18px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-steps li[data-state="active"] {
+  border-color: var(--cab-candy-line);
+  background: var(--yellow);
+  color: var(--cab-candy-ink);
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-steps li[data-state="done"] {
+  border-color: var(--cab-candy-line);
+  background: var(--mint);
+  color: var(--cab-candy-ink);
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-steps li:is([data-state="warn"], [data-state="fail"]) {
+  border-color: var(--ad-warn-border);
+  background: var(--ad-warn-bg);
+  color: var(--ad-warn-ink);
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-stage {
+  gap: 28px;
+  margin-top: 20px;
+  padding: 20px 28px;
+  border-width: 3px;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-ring {
+  width: 160px;
+  border-width: 3px;
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-countdown {
+  width: 112px;
+  border-width: 3px;
+  font-size: 64px;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-copy strong {
+  font-size: 28px;
+  line-height: 1.4;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-copy .hint {
+  font-size: 18px;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-save-ref {
+  gap: 16px;
+  min-height: 72px;
+  margin-top: 16px;
+  padding: 0 20px;
+  border: 4px solid var(--cab-line);
+  border-radius: 20px;
+  background: var(--ad-surface-soft);
+  font-size: 19px;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-save-ref input {
+  flex: none;
+  width: 28px;
+  height: 28px;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-result {
+  margin-top: 16px;
+  padding: 16px 20px;
+  border-width: 3px;
+  font-size: 18px;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-counts {
+  display: flex;
+  gap: 12px;
+  margin: 0 0 12px;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-counts > div {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 3px solid var(--cab-line);
+  border-radius: 14px;
+  background: var(--ad-surface-inset);
+  text-align: center;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-counts [data-kind="pass"] {
+  background: var(--ad-tint-mint);
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-counts :is([data-kind="isolated"], [data-kind="failed"]) {
+  background: var(--ad-warn-bg);
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-counts dt {
+  color: var(--muted);
+  font-size: 16px;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-counts dd {
+  margin: 0;
+  font: 500 28px/1.2 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog .zd-faults li {
+  border-width: 3px;
+  font-size: 15px;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog[data-cab-slot="top"][open] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: 44px auto minmax(0, 1fr) 52px;
+  gap: 12px 16px;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog[data-cab-slot="top"] > * {
+  grid-column: 1 / -1;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog[data-cab-slot="top"] .zd-save-ref {
+  display: none;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog[data-cab-slot="top"] .zd-stage {
+  grid-row: 3;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog[data-cab-slot="top"]:has(#curva-zd-result:not([hidden])) .zd-stage {
+  grid-area: 3 / 1;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog[data-cab-slot="top"] .zd-result {
+  grid-area: 3 / 2;
+  overflow: hidden;
+}
+html[data-shell="cabinet"] #curva-zero-drift-dialog[data-cab-slot="top"] .dialog-actions {
+  grid-row: 4;
+  align-items: center;
+}
+
+/* ---------- One-tap calibration ----------
+   Running: status on the left, PRIME presets on the right (Curva: full width).
+   Result: the 34 lines in three columns, hand-feel presets beside the actions. */
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"][open] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: 44px repeat(5, auto) minmax(0, 1fr) 52px;
+  column-gap: 16px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] > * {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 0;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] #opt-step {
+  grid-row: 2;
+  margin-top: 8px;
+  line-height: 1.5;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .curva-cal-track {
+  grid-row: 3;
+  margin-top: 12px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .cal-track-body {
+  border-width: 3px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .cal-track-head b {
+  font-size: 20px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] :is(.cal-track-tag, .cal-track-body small) {
+  font-size: 16px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] #opt-v9-steps {
+  grid-row: 4;
+  margin-top: 12px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .opt-live {
+  grid-row: 5;
+  margin-top: 12px;
+  border-width: 3px;
+  box-shadow: none;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .opt-live-head {
+  font-size: 22px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .opt-hold-label {
+  font-size: 20px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] #opt-hold {
+  height: 20px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] #opt-progress {
+  grid-row: 6;
+  height: 20px;
+  margin-top: 12px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] #opt-v9-settings {
+  grid-area: 2 / 2 / 8 / -1;
+  align-self: start;
+  max-height: 100%;
+  margin-top: 8px;
+  overflow: hidden auto;
+  border-width: 3px;
+  box-shadow: none;
+}
+html[data-shell="cabinet"] body:is([data-backend="prime-combo"], [data-backend="prime-touch-only"])
+  #prime-optimiser[data-cab-slot="top"]:not(:has(#opt-results:not([hidden])))
+  > :is(#opt-step, #opt-v9-steps, #opt-live, #opt-progress) {
+  grid-column: 1;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .opt-profiles {
+  grid-area: 8 / 1;
+  flex-wrap: nowrap;
+  align-self: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .opt-profiles-label {
+  font-size: 17px;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .opt-profiles button {
+  min-height: 44px;
+  padding: 0 14px;
+  border-width: 3px;
+  box-shadow: none;
+  font-size: 16px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .dialog-actions {
+  grid-row: 8;
+  align-items: center;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .opt-profiles:not([hidden]) ~ .dialog-actions {
+  grid-column: 2;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"] .opt-results {
+  grid-row: 3 / 8;
+  max-height: none;
+  margin: 8px 0;
+  padding: 10px 16px;
+  overflow: hidden;
+  columns: 3;
+  column-gap: 24px;
+  column-rule: 2px dashed var(--line);
+  border: 3px solid var(--cab-line);
+  border-radius: 16px;
+  background: var(--ad-surface-soft);
+  font: 500 15px/22px "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  white-space: pre-wrap;
+}
+html[data-shell="cabinet"] body:not([data-backend="curva"]) #prime-optimiser[data-cab-slot="top"] .opt-results {
+  font-size: 12px;
+  line-height: 18px;
+}
+html[data-shell="cabinet"] #prime-optimiser[data-cab-slot="top"]:has(#opt-results:not([hidden]))
+  > :is(.curva-cal-track, #opt-v9-steps, #opt-v9-settings, #opt-live, #opt-progress) {
+  display: none;
+}
+
+/* ---------- Toast: last line of the top opening, never on the beam ---------- */
+html[data-shell="cabinet"] #toast {
+  inset: auto auto calc(100dvh - var(--cab-top-h, 624px) - var(--cab-align-top-y, 0px) + 20px) 50%;
+  z-index: 80;
+  width: max-content;
+  max-width: 1200px;
+  max-height: 120px;
+  padding: 12px 24px;
+  overflow: hidden;
+  border-width: 4px;
+  border-radius: 18px;
+  box-shadow: 8px 8px 0 var(--cab-shadow);
+  font-size: 19px;
+  transform: translateX(-50%);
+}
+
+/* ==================== CIRCLE ==================== */
+html[data-shell="cabinet"] .cab-circle {
+  position: fixed;
+  left: var(--cab-circle-x, 50%);
+  bottom: calc(var(--cab-circle-bottom, 13px) - var(--cab-align-circle-y, 0px));
+  z-index: 10;
+  width: calc(var(--cab-circle-size, 1420px) * var(--cab-align-circle-scale, 1));
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--cab-disc);
+  transform: translateX(-50%);
+}
+html[data-shell="cabinet"][data-cab-disc="false"] .cab-circle {
+  background: var(--bg) radial-gradient(var(--ad-dot) 1.4px, transparent 1.4px) 0 0 / 24px 24px;
+}
+
+/* ---------- 34-zone disc: the 800-unit sensing circle fills the opening 1:1 ---------- */
+html[data-shell="cabinet"] .cab-circle .touch-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  transform: none;
+  pointer-events: none;
+}
+html[data-shell="cabinet"] .cab-circle #topology {
+  position: absolute;
+  left: -6.25%;
+  top: -6.25%;
+  width: 112.5%;
+  max-width: none;
+  height: auto;
+  margin: 0;
+  pointer-events: auto;
+}
+html[data-shell="cabinet"] .cab-circle .touch-outer-ring {
+  display: none;
+}
+/* The desktop inline editors auto-save. Cabinet tuning previews in RAM. */
+html[data-shell="cabinet"] #topology .threshold-editor {
+  display: none;
+}
+html[data-shell="cabinet"] #topology .sensor.selected .sensor-value {
+  visibility: visible;
+}
+html[data-shell="cabinet"] .cab-hint-strip {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+html[data-shell="cabinet"] .cab-circle .touch-backdrop {
+  r: 400px;
+  fill: var(--cab-disc);
+}
+/* Touch wins the fill, selection keeps the outline. */
+html[data-shell="cabinet"] .cab-circle .sensor.selected.touch-on path.zone {
+  fill: var(--sky);
+  stroke: var(--lavender);
+  stroke-width: 12;
+}
+/* 45deg mint arc on the outermost 12px; key 1 spans 0-45deg clockwise. */
+html[data-shell="cabinet"] .cab-edge-arc {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: none;
+  border-radius: 50%;
+  background: conic-gradient(from var(--cab-arc-from, 0deg), var(--mint) 45deg, transparent 0);
+  mask: radial-gradient(closest-side, transparent calc(100% - 13px), #000 calc(100% - 12px));
+  pointer-events: none;
+}
+html[data-shell="cabinet"] .cab-edge-arc.is-lit {
+  display: block;
+}
+html[data-shell="cabinet"] .cab-edge-arc[data-key="2"] {
+  --cab-arc-from: 45deg;
+}
+html[data-shell="cabinet"] .cab-edge-arc[data-key="3"] {
+  --cab-arc-from: 90deg;
+}
+html[data-shell="cabinet"] .cab-edge-arc[data-key="4"] {
+  --cab-arc-from: 135deg;
+}
+html[data-shell="cabinet"] .cab-edge-arc[data-key="5"] {
+  --cab-arc-from: 180deg;
+}
+html[data-shell="cabinet"] .cab-edge-arc[data-key="6"] {
+  --cab-arc-from: 225deg;
+}
+html[data-shell="cabinet"] .cab-edge-arc[data-key="7"] {
+  --cab-arc-from: 270deg;
+}
+html[data-shell="cabinet"] .cab-edge-arc[data-key="8"] {
+  --cab-arc-from: 315deg;
+}
+/* --hold-x / --hold-y are % of the circle: (label.x - 50) / 8, (label.y - 50) / 8
+   for a label in the 900-unit topology. */
+html[data-shell="cabinet"] .cab-zone-hold-ring {
+  position: absolute;
+  left: var(--hold-x, 50%);
+  top: var(--hold-y, 50%);
+  z-index: 3;
+  display: none;
+  width: 176px;
+  height: 176px;
+  margin: -88px 0 0 -88px;
+  border: 4px solid var(--cab-candy-line);
+  border-radius: 50%;
+  pointer-events: none;
+}
+html[data-shell="cabinet"] .cab-zone-hold-ring.is-active {
+  display: block;
+}
+html[data-shell="cabinet"] .cab-zone-hold-ring::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(var(--pink) calc(var(--hold, 0) * 1turn), #fffdf9 0);
+  mask: radial-gradient(closest-side, transparent calc(100% - 21px), #000 calc(100% - 20px));
+}
+html[data-shell="cabinet"] .cab-zone-hold-ring::after {
+  content: "";
+  position: absolute;
+  inset: 20px;
+  border: 4px solid var(--cab-candy-line);
+  border-radius: 50%;
+}
+html[data-shell="cabinet"][data-cab-disc="false"] .cab-circle :is(.touch-stage, .cab-edge-arc, .cab-zone-hold-ring) {
+  display: none;
+}
+
+/* ---------- Non-disc content: 1000 x 720 inscribed between the key plates ---------- */
+html[data-shell="cabinet"] .cab-circle-content {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 1;
+  width: calc(1000px * var(--cab-fit));
+  height: calc(720px * var(--cab-fit));
+  padding: 4px 12px 12px 4px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  font-size: 18px;
+  transform: translate(-50%, -50%);
+}
+html[data-shell="cabinet"][data-cab-disc="true"] .cab-circle-content {
+  display: none;
+}
+html[data-shell="cabinet"][data-cab-state="advanced"] .cab-circle-content {
+  width: calc(960px * var(--cab-fit));
+  height: calc(960px * var(--cab-fit));
+}
+html[data-shell="cabinet"] .cab-circle-content > .page {
+  max-width: none;
+}
+/* Regular pages are read from a cabinet's distance; 高级设置 keeps the
+   desktop card sizes on purpose. */
+html[data-shell="cabinet"]:not([data-cab-state="advanced"]) .cab-circle-content .card {
+  padding: 24px;
+  border-width: 4px;
+  box-shadow: 8px 8px 0 var(--cab-shadow);
+}
+html[data-shell="cabinet"]:not([data-cab-state="advanced"]) .cab-circle-content .card + .card {
+  margin-top: 24px;
+}
+html[data-shell="cabinet"]:not([data-cab-state="advanced"]) .cab-circle-content :is(p, small, label, .hint) {
+  font-size: 17px;
+  line-height: 1.55;
+}
+html[data-shell="cabinet"]:not([data-cab-state="advanced"]) .cab-circle-content :is(.card button, select, input[type="number"]) {
+  min-height: 52px;
+  border-width: 3px;
+  font-size: 18px;
+}
+/* Key-driven focus on any row, card or control inside a page or dialog. */
+html[data-shell="cabinet"] :is(.cab-circle-content, dialog) [data-cab-focus="true"] {
+  outline: 4px solid #7c5cff;
+  outline-offset: 0;
+}
+
+/* ---------- Menu: 3 columns x 2 rows of candy tiles ---------- */
+html[data-shell="cabinet"] .cab-menu-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 28px;
+  height: 100%;
+  /* Room for the focus outline inside the scroll clip. */
+  padding: 4px;
+}
+html[data-shell="cabinet"] .cab-menu-grid[data-cols="2"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+html[data-shell="cabinet"] .cab-menu-tile {
+  --cab-tile: var(--pink);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  min-width: 0;
+  min-height: 0;
+  padding: 20px 16px;
+  border: 4px solid var(--cab-candy-line);
+  border-radius: 32px;
+  background: var(--cab-tile);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  color: var(--cab-candy-ink);
+  white-space: normal;
+}
+html[data-shell="cabinet"] .cab-menu-tile[data-cab-page="calibration"] {
+  --cab-tile: var(--mint);
+}
+html[data-shell="cabinet"] .cab-menu-tile[data-cab-page="settings"] {
+  --cab-tile: var(--sky);
+}
+html[data-shell="cabinet"] .cab-menu-tile[data-cab-page="reader"] {
+  --cab-tile: #ffb894;
+}
+html[data-shell="cabinet"] .cab-menu-tile[data-cab-page="update"] {
+  --cab-tile: var(--yellow);
+}
+html[data-shell="cabinet"] .cab-menu-tile[data-cab-page="advanced"] {
+  --cab-tile: var(--lavender);
+}
+html[data-shell="cabinet"] .cab-menu-tile:hover:not(:disabled) {
+  background: var(--cab-tile);
+  box-shadow: 8px 8px 0 var(--cab-shadow);
+  transform: none;
+}
+html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"],
+html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"]:hover:not(:disabled) {
+  outline: 4px solid var(--cab-focus);
+  box-shadow: 8px 8px 0 var(--cab-shadow);
+  transform: translate(-4px, -4px);
+}
+html[data-shell="cabinet"] .cab-menu-tile:active:not(:disabled) {
+  box-shadow: none;
+  transform: translate(4px, 4px);
+}
+html[data-shell="cabinet"] .cab-menu-tile:disabled {
+  box-shadow: none;
+}
+html[data-shell="cabinet"] .cab-menu-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 112px;
+  height: 112px;
+  border: 4px solid var(--cab-candy-line);
+  border-radius: 28px;
+  background: #fffdf9;
+  color: #2b2438;
+  font: 600 56px/1 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+html[data-shell="cabinet"] .cab-menu-icon svg {
+  width: 64px;
+  height: 64px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+html[data-shell="cabinet"] .cab-menu-title {
+  font: 400 36px/1.2 "ZCOOL KuaiLe", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+html[data-shell="cabinet"] .cab-menu-tile small {
+  color: inherit;
+  font-size: 17px;
+  line-height: 1.4;
+}
+
+/* ---------- 8 key plates, laid over the rim ----------
+   Upright plates centred on 22.5deg + 45deg x n. --ao pulls each centre in so
+   that the plate's outermost corner sits 22px inside the rim at 1420px:
+     264 x 88 -> 121px, 264 x 56 -> 107px, 116 x 112 -> 98px. */
+html[data-shell="cabinet"] .cab-arc-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+}
+html[data-shell="cabinet"][data-cab-arc="hidden"] .cab-arc-layer {
+  display: none;
+}
+html[data-shell="cabinet"] .cab-arc-key {
+  --cab-plate: var(--sky);
+  --ax: 0.3827;
+  --ay: 0.9239;
+  --aw: 264px;
+  --ah: 88px;
+  --ao: 121px;
+  position: absolute;
+  left: calc(50% + (50% - var(--ao)) * var(--ax) - var(--aw) / 2);
+  top: calc(50% + (50% - var(--ao)) * var(--ay) - var(--ah) / 2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: var(--aw);
+  height: var(--ah);
+  min-height: 0;
+  padding: 0 12px;
+  overflow: hidden;
+  border: 4px solid var(--cab-candy-line);
+  border-radius: 24px;
+  background: var(--cab-plate);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  color: var(--cab-candy-ink);
+  cursor: pointer;
+  pointer-events: auto;
+}
+html[data-shell="cabinet"][data-cab-arc="overlay"] .cab-arc-key {
+  --ah: 56px;
+  --ao: 107px;
+}
+html[data-shell="cabinet"] .cab-arc-key:is([data-key="1"], [data-key="8"]) {
+  --ay: -0.9239;
+}
+html[data-shell="cabinet"] .cab-arc-key:is([data-key="5"], [data-key="8"]) {
+  --ax: -0.3827;
+}
+html[data-shell="cabinet"] .cab-arc-key:is([data-key="2"], [data-key="3"], [data-key="6"], [data-key="7"]) {
+  --ax: 0.9239;
+  --ay: 0.3827;
+  --aw: 116px;
+  --ah: 112px;
+  --ao: 98px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 4px;
+}
+html[data-shell="cabinet"] .cab-arc-key:is([data-key="6"], [data-key="7"]) {
+  --ax: -0.9239;
+}
+html[data-shell="cabinet"] .cab-arc-key:is([data-key="2"], [data-key="7"]) {
+  --ay: -0.3827;
+  --cab-plate: var(--yellow);
+}
+html[data-shell="cabinet"] .cab-arc-key:is([data-key="3"], [data-key="6"]) {
+  --cab-plate: var(--lavender);
+}
+html[data-shell="cabinet"] .cab-arc-key[data-key="4"] {
+  --cab-plate: var(--pink);
+}
+html[data-shell="cabinet"] .cab-arc-key[data-key="5"] {
+  --cab-plate: var(--ad-surface);
+  border-color: var(--cab-line);
+  color: var(--ink);
+}
+html[data-shell="cabinet"] .cab-arc-key[data-danger="true"] {
+  --cab-plate: var(--ad-warn-bg);
+  border-color: var(--ad-warn-border);
+  color: var(--ad-warn-ink);
+}
+html[data-shell="cabinet"] .cab-arc-key:hover:not(:disabled) {
+  background: var(--cab-plate);
+  box-shadow: 8px 8px 0 var(--cab-shadow);
+  transform: none;
+}
+html[data-shell="cabinet"] .cab-arc-key.is-lit,
+html[data-shell="cabinet"] .cab-arc-key.is-lit:hover:not(:disabled) {
+  border-color: var(--cab-candy-line);
+  background: var(--mint);
+  color: var(--cab-candy-ink);
+}
+html[data-shell="cabinet"] .cab-arc-key.is-lit,
+html[data-shell="cabinet"] .cab-arc-key.is-lit:hover:not(:disabled),
+html[data-shell="cabinet"] .cab-arc-key:active:not(:disabled) {
+  box-shadow: none;
+  transform: translate(4px, 4px);
+}
+html[data-shell="cabinet"] .cab-arc-key:disabled {
+  box-shadow: none;
+  cursor: default;
+}
+html[data-shell="cabinet"] .cab-arc-fill {
+  position: absolute;
+  inset: 0;
+  background: var(--yellow);
+  transform: scaleX(var(--hold, 0));
+  transform-origin: left center;
+}
+html[data-shell="cabinet"] .cab-arc-no {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 3px solid currentColor;
+  border-radius: 50%;
+  font: 600 22px/1 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+html[data-shell="cabinet"] .cab-arc-label {
+  position: relative;
+  min-width: 0;
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.25;
+  text-align: center;
+  white-space: normal;
+}
+html[data-shell="cabinet"] .cab-arc-key:is([data-key="2"], [data-key="3"], [data-key="6"], [data-key="7"]) .cab-arc-label {
+  font-size: 18px;
+}
+/* Over a filling bar every plate needs the same dark candy text. */
+html[data-shell="cabinet"] .cab-arc-key[data-holding="true"],
+html[data-shell="cabinet"] .cab-arc-key[data-holding="true"]:hover:not(:disabled) {
+  border-color: var(--cab-candy-line);
+  background: #fffdf9;
+  color: #2b2438;
+}
+
+/* ---------- First-run alignment guide ---------- */
+html[data-shell="cabinet"] .cab-align-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: none;
+  pointer-events: none;
+}
+html[data-shell="cabinet"][data-cab-state="align"] .cab-align-overlay {
+  display: block;
+}
+/* Yellow dashes on a solid dark band: readable on any zone colour. */
+html[data-shell="cabinet"] .cab-align-ring {
+  position: absolute;
+  inset: 0;
+  border: 16px solid #14101f;
+  border-radius: 50%;
+}
+html[data-shell="cabinet"] .cab-align-ring::after {
+  content: "";
+  position: absolute;
+  inset: -12px;
+  border: 8px dashed var(--yellow);
+  border-radius: 50%;
+}
+html[data-shell="cabinet"] .cab-align-cross::before,
+html[data-shell="cabinet"] .cab-align-cross::after {
+  content: "";
+  position: absolute;
+  border: 4px solid #14101f;
+  background: var(--yellow);
+}
+html[data-shell="cabinet"] .cab-align-cross::before {
+  left: calc(50% - 8px);
+  top: calc(50% - 160px);
+  width: 16px;
+  height: 320px;
+}
+html[data-shell="cabinet"] .cab-align-cross::after {
+  left: calc(50% - 160px);
+  top: calc(50% - 8px);
+  width: 320px;
+  height: 16px;
+}
+html[data-shell="cabinet"] .cab-align-card {
+  position: absolute;
+  left: 50%;
+  top: calc(50% + 184px);
+  display: grid;
+  gap: 12px;
+  width: 640px;
+  padding: 20px 28px;
+  border: 4px solid var(--cab-line);
+  border-radius: 28px;
+  background: var(--ad-surface);
+  box-shadow: 8px 8px 0 var(--cab-shadow);
+  color: var(--ink);
+  text-align: center;
+  transform: translateX(-50%);
+}
+html[data-shell="cabinet"] .cab-align-card h2 {
+  font-size: 32px;
+}
+html[data-shell="cabinet"] .cab-align-card p {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.5;
+}
+html[data-shell="cabinet"] .cab-align-readout {
+  display: flex;
+  justify-content: center;
+  gap: 16px;
+}
+html[data-shell="cabinet"] .cab-align-readout output {
+  min-width: 200px;
+  padding: 8px 16px;
+  border: 3px solid var(--cab-candy-line);
+  border-radius: 999px;
+  background: var(--mint);
+  color: var(--cab-candy-ink);
+  font: 500 22px/1.4 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==================== CANDY DARK ====================
+   Neutral parts already follow --cab-line / --cab-shadow / --ad-*. These are the
+   places where a generic dark rule in style.css would win, or a light literal
+   needs its dark counterpart. */
+html[data-shell="cabinet"][data-theme="dark"] body {
+  background: var(--bg);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-status[data-tone="ok"] {
+  border-color: #4ea892;
+  color: #d4f7ec;
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-status[data-tone="ok"]::before {
+  border-color: #4ea892;
+  background: #4ea892;
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-win-btn {
+  background: var(--dm-surface-2);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-win-btn:hover:not(:disabled) {
+  background: var(--cab-hover);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-win-btn[data-win="close"]:hover:not(:disabled) {
+  background: var(--pink);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-level[aria-current="true"] .cab-level-track {
+  border-color: #b9a6ff;
+}
+html[data-shell="cabinet"][data-theme="dark"] :is(.cab-circle-content, dialog) [data-cab-focus="true"] {
+  outline-color: #b9a6ff;
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-arc-key[data-key="5"]:not([data-danger="true"]) {
+  --cab-plate: var(--dm-surface-2);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-tune-value {
+  background: var(--dm-surface-2);
+}
+
+/* ==================== REDUCED MOTION ==================== */
+@media (prefers-reduced-motion: reduce) {
+  html[data-shell="cabinet"] :is(.cab-win-btn, .cab-menu-tile, .cab-arc-key) {
+    transition: none;
+  }
+  html[data-shell="cabinet"] .cab-win-btn:active:not(:disabled),
+  html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"],
+  html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"]:hover:not(:disabled),
+  html[data-shell="cabinet"] .cab-menu-tile:active:not(:disabled),
+  html[data-shell="cabinet"] .cab-arc-key.is-lit,
+  html[data-shell="cabinet"] .cab-arc-key.is-lit:hover:not(:disabled),
+  html[data-shell="cabinet"] .cab-arc-key:active:not(:disabled) {
+    transform: none;
+  }
+  html[data-shell="cabinet"] .cab-jelly-slot :is(.preset-jelly, .preset-jelly-body),
+  html[data-shell="cabinet"] #latency-meter .meter-core {
+    animation: none;
+    transition: none;
+  }
+}

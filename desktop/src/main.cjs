@@ -7,7 +7,13 @@ const {
   screen,
   Menu,
 } = require("electron");
-const { portraitZoom, maximizedCabinet } = require("./display-layout.cjs");
+const {
+  portraitZoom,
+  cabinetGeometry,
+  displaySignature,
+  matchCabinetDisplay,
+  resolveWindowShell,
+} = require("./display-layout.cjs");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -35,7 +41,8 @@ let pendingLighting = null,
   syncingLighting = false;
 let lastLightingRetry = 0;
 let queuedLighting = null;
-async function storedPreferences() {
+let cabinetMode = { enabled: false, display: null };
+async function storedPreferences(forUpdate = false) {
   try {
     const value = JSON.parse(
       await fs.readFile(
@@ -47,7 +54,9 @@ async function storedPreferences() {
       ...value,
       lightingConfigured: value.lightingConfigured ?? true,
     });
-  } catch {
+  } catch (error) {
+    // Never replace unreadable lighting preferences during a window-only edit.
+    if (forUpdate && error.code !== "ENOENT") throw error;
     return preferences();
   }
 }
@@ -311,17 +320,23 @@ handle("save-preferences", async (value) => {
 // Saves are serialized and each uses its own temp file, so two overlapping
 // saves can neither interleave bytes nor rename each other's half-written file.
 let preferenceWrites = Promise.resolve();
-function writePreferences(clean) {
+function writePreferences(clean, nextMode) {
   const task = preferenceWrites.then(async () => {
+    // Merge inside the queue so either kind of save sees the preceding write.
+    const value = {
+      ...(clean ?? (await storedPreferences(true))),
+      cabinetMode: nextMode ?? cabinetMode,
+    };
     const dir = app.getPath("userData");
     await fs.mkdir(dir, { recursive: true });
     const tmp = path.join(dir, `preferences.${randomUUID()}.tmp`);
     try {
-      await fs.writeFile(tmp, JSON.stringify(clean, null, 2), {
+      await fs.writeFile(tmp, JSON.stringify(value, null, 2), {
         encoding: "utf8",
         flag: "wx",
       });
       await fs.rename(tmp, path.join(dir, "preferences.json"));
+      cabinetMode = value.cabinetMode;
     } finally {
       await fs.rm(tmp, { force: true }).catch(() => {});
     }
@@ -522,9 +537,19 @@ handle("enter-boot", async () => {
   };
   return true;
 });
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
   const smoke = process.argv.includes("--smoke-test");
+  const saved = (await storedPreferences()).cabinetMode;
+  const sig = saved?.display;
+  if (
+    saved?.enabled === true &&
+    sig?.portrait === true &&
+    Number.isInteger(sig.id) &&
+    sig.height > sig.width &&
+    sig.width > 0
+  )
+    cabinetMode = { enabled: true, display: sig };
   const { workArea } = screen.getPrimaryDisplay();
   win = new BrowserWindow({
     show: !smoke,
@@ -557,43 +582,147 @@ app.whenReady().then(() => {
   win.webContents.session.setPermissionRequestHandler((_w, _p, cb) =>
     cb(false),
   );
+  const currentDisplay = () => screen.getDisplayMatching(win.getBounds());
+  // Only exit fullscreen we entered ourselves. A TEST overlay may also be
+  // fullscreen, independently of the user's cabinet preference.
+  let activeId = null;
+  let lastTargetId = null;
   const sendWindowState = () => {
     if (win.isDestroyed()) return;
-    const display = screen.getDisplayMatching(win.getBounds());
+    const display = currentDisplay();
+    const fullScreen = win.isFullScreen();
+    const maximized = win.isMaximized();
+    const { shell, areaKind } = resolveWindowShell({
+      display,
+      isFullScreen: fullScreen,
+      isMaximized: maximized,
+      cabinetRequested: fullScreen && activeId === display.id,
+    });
     win.webContents.send("window-state", {
-      maximized: win.isMaximized(),
-      cabinet: maximizedCabinet(
-        display.workArea,
+      maximized,
+      fullScreen,
+      shell,
+      portrait: display.size.height > display.size.width,
+      cabinetEnabled: cabinetMode.enabled,
+      cabinet: cabinetGeometry(
+        display[areaKind],
         win.getContentBounds(),
         win.webContents.getZoomFactor(),
-        win.isMaximized(),
+        fullScreen || maximized,
       ),
     });
   };
+  const leaveCabinet = () => {
+    if (activeId === null) return;
+    activeId = null;
+    if (win.isFullScreen()) win.setFullScreen(false);
+  };
+  const updateLayout = () => {
+    if (win.isDestroyed()) return;
+    let display = currentDisplay();
+    if (
+      activeId !== null &&
+      (display.id !== activeId || !displaySignature(display).portrait)
+    ) {
+      leaveCabinet();
+      display = currentDisplay();
+    }
+    const { width, height } = display.size;
+    const zoom = portraitZoom(width, height);
+    win.setMinimumSize(height > width ? 480 : 1000, 640);
+    if (Math.abs(win.webContents.getZoomFactor() - zoom) > 0.001)
+      win.webContents.setZoomFactor(zoom);
+    sendWindowState();
+  };
+  const syncCabinet = (requested = false) => {
+    if (win.isDestroyed()) return;
+    const savedSig = cabinetMode.enabled ? cabinetMode.display : null;
+    const target = matchCabinetDisplay(screen.getAllDisplays(), savedSig);
+    // A metrics change on an unrelated monitor must not undo a manual move.
+    const restore =
+      target &&
+      target.id !== activeId &&
+      (requested || target.id !== lastTargetId);
+    lastTargetId = target?.id ?? null;
+    if (activeId !== lastTargetId) leaveCabinet();
+    if (
+      restore &&
+      resolveWindowShell({
+        display: target,
+        cabinetRequested: requested,
+        savedSig,
+      }).shouldFullScreen
+    ) {
+      if (win.isMaximized()) win.unmaximize();
+      // Set the normal bounds before Windows chooses the fullscreen monitor
+      // and DPI. Keep the restored window inside the target work area.
+      const area = target.workArea;
+      win.setMinimumSize(480, 640);
+      const normal = win.getBounds();
+      const width = Math.min(normal.width, area.width);
+      const height = Math.min(normal.height, area.height);
+      win.setBounds({
+        x: area.x + Math.floor((area.width - width) / 2),
+        y: area.y + Math.floor((area.height - height) / 2),
+        width,
+        height,
+      });
+      if (currentDisplay().id === target.id) {
+        activeId = target.id;
+        win.setFullScreen(true);
+      }
+    }
+    updateLayout();
+  };
+  const setCabinetMode = async (enabled) => {
+    const display = displaySignature(currentDisplay());
+    if (!display.portrait) return { ok: false, reason: "landscape" };
+    await writePreferences(null, {
+      enabled,
+      display: enabled ? display : null,
+    });
+    syncCabinet(enabled);
+    return { ok: true };
+  };
+  handle("enter-cabinet-mode", () => setCabinetMode(true));
+  handle("exit-cabinet-mode", () => setCabinetMode(false));
+  handle("toggle-cabinet-mode", () => setCabinetMode(activeId === null));
+  handle("minimize-window", () => win.minimize());
+  handle("close-window", () => win.close());
   win.on("maximize", sendWindowState);
   win.on("unmaximize", sendWindowState);
+  win.on("enter-full-screen", updateLayout);
+  win.on("leave-full-screen", () => {
+    activeId = null;
+    updateLayout();
+  });
   if (!smoke) {
-    let zoomTimer;
-    const applyZoom = () => {
-      if (win.isDestroyed()) return;
-      const { width, height } = screen.getDisplayMatching(win.getBounds()).size;
-      const zoom = portraitZoom(width, height);
-      win.setMinimumSize(height > width ? 480 : 1000, 640);
-      if (Math.abs(win.webContents.getZoomFactor() - zoom) > 0.001)
-        win.webContents.setZoomFactor(zoom);
-      sendWindowState();
-    };
+    let zoomTimer, displayTimer;
     const scheduleZoom = () => {
       clearTimeout(zoomTimer);
-      zoomTimer = setTimeout(applyZoom, 200);
+      zoomTimer = setTimeout(updateLayout, 200);
+    };
+    const scheduleDisplays = () => {
+      clearTimeout(displayTimer);
+      displayTimer = setTimeout(syncCabinet, 800);
+    };
+    const removed = (_event, display) => {
+      if (display.id === lastTargetId) lastTargetId = null;
+      scheduleDisplays();
     };
     win.on("move", scheduleZoom);
     win.on("resize", scheduleZoom);
-    screen.on("display-metrics-changed", scheduleZoom);
-    win.webContents.once("did-finish-load", () => {
-      applyZoom();
-      sendWindowState();
+    screen.on("display-added", scheduleDisplays);
+    screen.on("display-removed", removed);
+    screen.on("display-metrics-changed", scheduleDisplays);
+    win.once("closed", () => {
+      clearTimeout(zoomTimer);
+      clearTimeout(displayTimer);
+      screen.off("display-added", scheduleDisplays);
+      screen.off("display-removed", removed);
+      screen.off("display-metrics-changed", scheduleDisplays);
     });
+    win.webContents.on("did-finish-load", () => syncCabinet());
   }
   win.loadFile(page);
   if (process.argv.includes("--smoke-test")) {

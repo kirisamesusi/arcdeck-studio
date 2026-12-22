@@ -1,0 +1,381 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const read = (name) => fs.readFileSync(path.join(__dirname, "../desktop/src", name), "utf8");
+const states = require("../desktop/src/cabinet-states.js");
+const input = require("../desktop/src/cabinet-input.js");
+const shell = read("cabinet-shell.js");
+const views = read("cabinet-views.js");
+const css = read("cabinet.css").replace(/\/\*[\s\S]*?\*\//g, "");
+const html = read("index.html").replace(/<!--[\s\S]*?-->/g, "");
+const matches = (source, re) => Array.from(source.matchAll(re), (m) => m[1]);
+
+// Split only outside :is(...), attribute selectors, colour functions and strings.
+function split(value, delimiter) {
+  let depth = 0, quote, start = 0;
+  const parts = [];
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (c === "\\") i++;
+    else if (quote) {
+      if (quote === c) quote = null;
+    } else if (c === '"' || c === "'") quote = c;
+    else if ("([".includes(c)) depth++;
+    else if (")]".includes(c)) depth--;
+    else if (!depth && delimiter.test(c)) {
+      parts.push(value.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  assert.ok(!depth && !quote, value);
+  return [...parts, value.slice(start).trim()];
+}
+
+function checkRule(body) {
+  for (const declaration of split(body, /;/).filter(Boolean)) {
+    const colon = declaration.indexOf(":");
+    assert.ok(colon > 0, declaration);
+    const name = declaration.slice(0, colon).trim().toLowerCase();
+    const value = declaration.slice(colon + 1).replace(/\s*!important\s*$/i, "").trim();
+    assert.doesNotMatch(name, /(?:^|-)backdrop-filter$/);
+    if (/^font(-family)?$/.test(name) && value !== "inherit")
+      assert.match(value, /["']Noto Sans SC["']\s*,\s*["']Microsoft YaHei["']\s*,\s*sans-serif$/i);
+    if (!/^(?:-webkit-)?box-shadow$/.test(name) || value === "none") continue;
+    for (const item of split(value, /,/)) {
+      const tokens = split(item, /\s/).filter(Boolean);
+      if (tokens.includes("inset")) continue;
+      const lengths = tokens.filter((t) => /^[+-]?(?:\d|\.\d)|^(?:calc|min|max|clamp)\(/i.test(t));
+      assert.ok(lengths.length >= 2, item);
+      assert.match(lengths[2] ?? "0", /^[+-]?(?:0+(?:\.0*)?|\.0+)(?:[a-z]+)?$/i, item);
+      // A variable in the blur slot is unverifiable. A final colour token is OK.
+      if (lengths.length === 2) assert.ok(tokens.length <= 3, item);
+    }
+  }
+}
+function selectors(source) {
+  const result = [], stack = [];
+  let start = 0;
+  for (const { index } of source.matchAll(/[{}]/g)) {
+    const text = source.slice(start, index).trim();
+    start = index + 1;
+    const parent = stack.at(-1);
+    if (source[index] === "}") {
+      assert.ok(stack.pop(), "unexpected }");
+      if (parent === "rule") checkRule(text);
+      else assert.equal(text, "");
+    } else if (/^@media\b/i.test(text)) stack.push("media");
+    else if (/^@(?:-webkit-)?keyframes\b/i.test(text)) stack.push("frames");
+    else {
+      assert.notEqual(parent, "rule", text);
+      for (const selector of split(text, /,/)) {
+        if (parent === "frames") assert.match(selector, /^(from|to|\d+(?:\.\d+)?%)$/);
+        else {
+          assert.ok(selector.startsWith('html[data-shell="cabinet"]'), selector);
+          result.push(selector);
+        }
+      }
+      stack.push("rule");
+    }
+  }
+  assert.equal(stack.length, 0);
+  assert.equal(source.slice(start).trim(), "");
+  return result;
+}
+
+test("cabinet CSS scopes each selector, including media rules, and uses crisp shadows and CJK fallbacks", () => {
+  assert.ok(selectors(css).length > 0);
+  assert.doesNotMatch(css, /\bbackdrop-filter\s*:/i);
+  assert.match(css, /\[data-cab-disc="false"\][^{]*\.touch-stage[^{]*\{[^}]*display:\s*none/);
+  const scoped = 'html[data-shell="cabinet"] .a';
+  assert.throws(() => selectors("@media screen {" + scoped + ", body {color:red}}"));
+  assert.throws(() => checkRule("box-shadow: inset 0 0 3px red, rgb(1, 2, 3) 0 0 2px"));
+  assert.throws(() => checkRule('font: 12px "Noto Sans SC", sans-serif'));
+});
+
+test("cabinet scripts respect CSP without inline styles or dynamic compilation", () => {
+  for (const name of ["states", "input", "views", "shell"]) {
+    const source = read("cabinet-" + name + ".js");
+    assert.doesNotMatch(source, /\bstyle\s*=\s*\\?["'`]|\bsetAttribute\s*\(\s*["'`]style["'`]|\b(?:eval\s*\(|new\s+Function\b)|\bstyle\.cssText\s*=/i, name);
+  }
+});
+
+test("styles and classic scripts load once, in dependency order", () => {
+  const links = matches(html, /<link\b(?=[^>]*\brel=["']stylesheet["'])[^>]*\bhref=["']([^"']+)["']/gi);
+  assert.deepEqual(links, ["style.css", "cabinet.css"]);
+  const scripts = matches(html, /(<script\b[^>]*>)/gi);
+  const chain = ["cabinet-states.js", "cabinet-input.js", "renderer.js", "cabinet-views.js", "cabinet-shell.js"];
+  const src = scripts.map((tag) => tag.match(/\bsrc=["']([^"']+)["']/i)?.[1]);
+  assert.deepEqual(src.slice(-chain.length), chain);
+  assert.deepEqual(src.filter((name) => chain.includes(name)), chain);
+  for (const tag of scripts.slice(-chain.length)) assert.doesNotMatch(tag, /\b(?:async|defer|module)\b/i);
+});
+
+test("all state bindings, combo actions and input notifications have handlers", () => {
+  const cases = new Set(matches(shell, /\bcase\s+["']([^"']+)["']\s*:/g));
+  const actions = new Set(matches(read("cabinet-input.js"), /\bonAction\(["']([^"']+)["']/g));
+  function visit(obj) {
+    for (const [name, value] of Object.entries(obj)) {
+      if (["tap", "hold", "implicitHold"].includes(name)) actions.add(value);
+      else if (value && typeof value === "object") visit(value);
+    }
+  }
+  visit(states);
+  for (const name of Object.keys(states.STATES)) {
+    const token = new RegExp('(?:["\\x27]' + name + '["\\x27]|\\b' + name + '\\s*:)');
+    assert.match(views, token, name);
+    // The wait states are generated by startConditionGate, exercised below.
+    if (name.endsWith("-wait")) {
+      const m = mount();
+      m.click("menu.show");
+      m.click("menu.pick", { index: 1 });
+      m.click("calibration.pick", { index: states.CALIBRATION_ITEMS.indexOf(name.slice(0, -5)) });
+      if (name === "zero-drift-wait") m.key(4);
+      assert.equal(m.state().stateName, name);
+      m.exit();
+    } else assert.ok(token.test(shell), name);
+  }
+  for (const action of actions) {
+    // The input engine consumes force and emits gate.ready with the active kind.
+    if (action === "gate.force") assert.match(read("cabinet-input.js"), /action === "gate\.force"[^}]*sample\(t, true\)/);
+    else assert.ok(cases.has(action), action);
+  }
+});
+
+test("view callbacks, including factory-generated actions, reach the shell", () => {
+  const sent = [
+    ...matches(views, /\b(?:onUiAction|act)\(\s*["']([\w.-]+)["'](?!\s*\+)/g),
+    ...matches(views, /\bwin\(["'](\w+)["']/g).map((id) => "win." + id),
+    ...matches(views, /\b(?:yes|no):\s*\[["']([\w.]+)["']/g),
+    ...matches(views, /\b(?:tiles|tabs)\([^\n]*?,\s*["']([\w]+\.(?:pick|group))["']/g),
+  ];
+  assert.ok(sent.includes("menu.pick") && sent.includes("win.close") && sent.includes("dirty.confirm"));
+  const handlers = new Set(matches(shell, /(?:\bcase\s+|action === )["']([^"']+)["']/g));
+  for (const action of sent) assert.ok(handlers.has(action), action);
+});
+
+test("view classes have actual CSS selectors and native references exist", () => {
+  const defined = new Set(matches(selectors(css).join("\n"), /\.(cab-[\w-]+)/g));
+  const classes = matches(views, /(?:\bclass:\s*|\bdiv\(|,\s*)["'](cab-[\w-]+)["']/g);
+  assert.ok(classes.includes("cab-arc-key") && classes.includes("cab-top"));
+  for (const name of classes) assert.ok(defined.has(name), name);
+  for (const id of matches(shell + views, /\$\(["']([\w-]+)["']\)/g))
+    assert.ok(html.includes('id="' + id + '"'), id);
+});
+
+// Exercise the real controller and input engine with a deterministic clock.
+// The DOM boundary records each actual listener, cancellation and view call.
+function mount() {
+  const calls = [], frames = new Map(), nodes = new Map();
+  let enter, receive, click, state, time = 0, serial = 0;
+  const snap = {
+    page: "overview", connected: true, backend: "curva", epoch: 1,
+    faultZones: [], disabledZones: [], mappedCodes: ["KeyD"], primeThresholds: [],
+  };
+  const listeners = new Set();
+  class Target extends EventTarget {
+    addEventListener(name, fn, options) {
+      super.addEventListener(name, fn, options);
+      const entry = { name, fn };
+      listeners.add(entry);
+      options.signal.addEventListener("abort", () => listeners.delete(entry));
+    }
+  }
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, {
+      id, dataset: {}, isConnected: true, matches: () => false,
+      closest() { return this; },
+      setAttribute() {}, removeAttribute() {},
+      click() { calls.push(id); },
+    });
+    return nodes.get(id);
+  };
+  const document = Object.assign(new Target(), {
+    documentElement: { dataset: {} }, body: {}, getElementById: node,
+    hasFocus: () => true, querySelector: () => null,
+  });
+  const actions = {
+    setPage(page) { snap.page = page; },
+    toast(message) { calls.push(message); },
+    beginTune() {}, finishTune() {}, getZoneSensitivity: () => 10,
+    selectZone: (zone) => calls.push(zone),
+  };
+  const bridge = {
+    actions, getSnapshot: () => ({ ...snap }), onCabinetEnter(fn) { enter = fn; },
+    subscribe(fn) { receive = fn; return () => calls.push("unsubscribe"); },
+  };
+  const controls = [];
+  const noop = () => {};
+  const window = Object.assign(new Target(), {
+    __arcdeckCabinetBridge: bridge, ArcDeckCabinetStates: states, ArcDeckCabinetInput: input,
+    localStorage: { getItem: () => '{"topY":0,"circleY":0,"circleScale":1}' },
+    ArcDeckCabinetViews: { createCabinetDOM({ onUiAction }) {
+      click = onUiAction;
+      return {
+        elements: { content: { contains: () => true } },
+        applyGeometry: noop, renderTopBar: noop, renderArcKeys: noop, renderZoneHoldRing: noop,
+        renderEdgeArcs: noop, renderTopBody: noop, updateLiveLevels: noop,
+        renderCircleContent(ctx) { state = ctx; },
+        getFocusables: () => controls, destroy: () => calls.push("destroy"),
+      };
+    } },
+  });
+  vm.runInNewContext(shell, {
+    window, document, AbortController, queueMicrotask, performance: { now: () => time },
+    MutationObserver: class { observe() {} disconnect() { calls.push("disconnect"); } },
+    requestAnimationFrame(fn) { frames.set(++serial, fn); return serial; },
+    cancelAnimationFrame(id) { assert.ok(frames.delete(id)); },
+  });
+  enter({ shell: "cabinet" });
+  return {
+    document, window, frames, calls, listeners, snap, controls, node, receive, click, actions,
+    state: () => state, key: (key) => click("arc.click", { key }),
+    exit: () => receive("window-state", { shell: "desktop" }),
+    hold(zone, ms, buttons = 0) {
+      const active = Array.from({ length: 34 }, (_, i) => i === zone);
+      for (const end = time + ms; time <= end; time += 100)
+        receive("telemetry", { active, buttons });
+    },
+  };
+}
+
+test("desktop transition aborts listeners, cancels the latest frame and disposes exactly once", async () => {
+  const m = mount();
+  const root = m.document.documentElement;
+  assert.equal(root.dataset.shell, "cabinet");
+  for (const name of ["keydown", "beforeinput", "blur", "focus", "visibilitychange"])
+    assert.ok([...m.listeners].some((entry) => entry.name === name), name);
+  const [[id, frame]] = m.frames;
+  m.frames.delete(id);
+  frame(500);
+  m.exit();
+  await Promise.resolve();
+  assert.ok(!("shell" in root.dataset));
+  assert.equal(m.listeners.size, 0);
+  assert.equal(m.frames.size, 0);
+  assert.deepEqual(m.calls.sort(), ["destroy", "disconnect", "unsubscribe"]);
+});
+
+test("sticky zone crosses tune at 3 s, alerts at 10 s and dismisses until released", () => {
+  const m = mount();
+  m.hold(7, 3000);
+  assert.equal(m.state().stateName, "tune");
+  m.hold(7, 6900);
+  assert.equal(m.state().stateName, "sticky-alert");
+  assert.equal(m.state().stickyZone, 7);
+  m.click("sticky.dismiss");
+  m.hold(7, 11000);
+  assert.equal(m.state().stateName, "overview");
+  m.exit();
+});
+
+test("zone navigation wraps in both directions and stops when all 34 are excluded", async () => {
+  const m = mount();
+  m.snap.disabledZones = [33];
+  m.snap.faultZones = [32];
+  m.hold(0, 3000);
+  m.key(6);
+  m.key(3);
+  assert.deepEqual(m.calls, [0, 31, 0]);
+  m.snap.disabledZones = Array.from({ length: 34 }, (_, i) => i);
+  m.receive("state");
+  await Promise.resolve();
+  m.key(3);
+  assert.equal(m.state().stateName, "overview");
+  m.exit();
+});
+
+test("a shrinking form keeps the highlighted target actionable", async () => {
+  const m = mount();
+  m.controls.push(m.node("first"), m.node("second"));
+  m.click("menu.show");
+  m.click("menu.pick", { index: 2 });
+  m.key(3);
+  m.controls.pop();
+  m.receive("state");
+  await Promise.resolve();
+  m.key(4);
+  assert.deepEqual(m.calls, ["first"]);
+  m.exit();
+});
+
+test("save and exit chains exactly once, only after a successful write on the same connection", async () => {
+  for (const outcome of ["success", "failure", "disconnect", "unmount"]) {
+    const m = mount();
+    let finish;
+    m.snap.dirty = true;
+    m.actions.saveChanges = () => new Promise((resolve) => { finish = resolve; });
+    m.actions.exitCabinetMode = () => m.calls.push("exit");
+    m.click("win.exit");
+    m.click("dirty.confirm");
+    assert.equal(finish, undefined, "short clicks cannot save");
+    m.hold(null, 2500, 8);
+    assert.equal(typeof finish, "function");
+    if (outcome === "disconnect") {
+      m.snap.epoch++;
+      m.snap.connected = false;
+      m.receive("connection");
+    }
+    if (outcome === "unmount") m.exit();
+    finish(outcome !== "failure");
+    await new Promise(setImmediate);
+    assert.equal(m.calls.filter((v) => v === "exit").length, Number(outcome === "success"));
+    if (outcome === "failure") assert.equal(m.state().stateName, "dirty-confirm");
+    if (outcome === "disconnect") assert.equal(m.state().stateName, "overview");
+    if (outcome !== "unmount") m.exit();
+  }
+});
+
+test("COM click is intercepted once and native approval needs a fresh hardware hold", async () => {
+  const m = mount();
+  const adapt = m.node("adapt-com"), dialog = m.node("com-confirm");
+  let previews = 0;
+  adapt.click = () => {
+    const event = new Event("click", { cancelable: true });
+    Object.defineProperty(event, "target", { value: adapt });
+    if (m.document.dispatchEvent(event)) {
+      previews++;
+      dialog.open = true;
+      m.receive("state");
+    }
+  };
+  m.click("menu.pick", { index: 2 });
+  adapt.click();
+  assert.equal(m.state().stateName, "com-uac-confirm");
+  assert.equal(previews, 0);
+  m.key(4);
+  await Promise.resolve();
+  assert.equal(previews, 1);
+  assert.equal(m.state().stateName, "modal-confirm");
+  m.key(4);
+  assert.deepEqual(m.calls, []);
+  m.hold(null, 2500, 8);
+  assert.deepEqual(m.calls, ["com-confirm-apply"]);
+  dialog.open = false;
+  m.receive("state");
+  await Promise.resolve();
+  assert.equal(m.state().stateName, "settings");
+  m.exit();
+});
+
+test("advanced editing lock disarms exit until key 5 is released and held again", async () => {
+  const m = mount();
+  m.click("menu.pick", { index: 5 });
+  m.key(4);
+  m.hold(null, 2000, 16);
+  m.snap.uiLocked = true;
+  m.receive("state");
+  await Promise.resolve();
+  m.hold(null, 1000, 16);
+  m.snap.uiLocked = false;
+  m.receive("state");
+  await Promise.resolve();
+  m.hold(null, 3000, 16);
+  assert.equal(m.state().stateName, "advanced");
+  m.hold(null, 0);
+  m.hold(null, 2500, 16);
+  assert.equal(m.state().stateName, "menu");
+  m.exit();
+});

@@ -17,6 +17,11 @@ const allowed = new Set([
   "load-preferences",
   "save-preferences",
   "toggle-maximize",
+  "enter-cabinet-mode",
+  "exit-cabinet-mode",
+  "toggle-cabinet-mode",
+  "minimize-window",
+  "close-window",
   "com-capabilities",
   "com-current",
   "com-preview",
@@ -33,6 +38,11 @@ const events = new Set([
   "lighting-status",
 ]);
 contextBridge.exposeInMainWorld("arcdeckHost", {
+  enterCabinetMode: () => ipcRenderer.invoke("enter-cabinet-mode"),
+  exitCabinetMode: () => ipcRenderer.invoke("exit-cabinet-mode"),
+  toggleCabinetMode: () => ipcRenderer.invoke("toggle-cabinet-mode"),
+  minimizeWindow: () => ipcRenderer.invoke("minimize-window"),
+  closeWindow: () => ipcRenderer.invoke("close-window"),
   call: (name, ...args) => {
     if (!allowed.has(name)) return Promise.reject(Error("当前宿主不支持此操作"));
     return ipcRenderer.invoke(name, ...args);

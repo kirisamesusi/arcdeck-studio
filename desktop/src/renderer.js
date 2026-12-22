@@ -368,6 +368,7 @@ async function run(fn) {
 // which visible controls are usable right now (Caps forces hidden ones off).
 function controls() {
   Caps.syncCapabilities(document, caps, updateControls);
+  cabinetEmit?.("state");
 }
 function updateControls() {
   const rp = connected && !!draft,
@@ -646,7 +647,7 @@ function updatePrimeStream(forceStop = false) {
     (!!primeTest ||
       fieldCheckActive() ||
       ((page === "overview" || page === "config" || meter.active) &&
-        (meter.active || Date.now() - lastInteraction < PRIME_IDLE_MS))) &&
+        (meter.active || cabinetEmit || Date.now() - lastInteraction < PRIME_IDLE_MS))) &&
     Date.now() - primeStreamFailed > PRIME_RETRY_MS;
   if (want === primeStreamWanted) return;
   primeStreamWanted = want;
@@ -673,8 +674,15 @@ function updatePrimeStream(forceStop = false) {
       }
     });
 }
+let cabinetEmit, cabinetWindowState = null, startCabinet;
+// A modal would make the lower disc (including cancel) inert.
+function showToolDialog(dialog) {
+  if (cabinetEmit && dialog.dataset.cabSlot === "top") dialog.show();
+  else dialog.showModal();
+}
 function choosePage(name) {
   if (onlineUpdate.active) return;
+  const previous = page;
   if (name !== "overview" && presetDrag) cancelPresetDrag();
   if (listening !== null) {
     listening = null;
@@ -713,6 +721,7 @@ function choosePage(name) {
   updatePrimeStream();
   updateReaderPolling();
   if (name === "update") renderOnlineUpdate();
+  if (page !== previous) cabinetEmit?.("page", page);
 }
 function addSVG(tag, attrs, parent) {
   const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -1094,7 +1103,7 @@ function makeUI() {
     const zone = [...svg.querySelectorAll("path.zone")].find((path) =>
       path.isPointInFill(point),
     );
-    if (zone) selectTouch(Number(zone.parentElement.dataset.index));
+    if (zone) selectTouch(Number(zone.parentElement.dataset.index), !cabinetEmit);
     else clearIdleTouchSelection();
   });
   addSVG(
@@ -1201,7 +1210,7 @@ function makeUI() {
           g.blur();
           return;
         }
-        selectTouch(i);
+        selectTouch(i, !cabinetEmit);
       }
     });
   }
@@ -1603,7 +1612,8 @@ function makePrimePanels() {
           suppressPresetClickCount > 0)
       )
         return;
-      runAfterInline(() => applyPreset(level));
+      if (cabinetEmit) cabinetEmit("preset", level);
+      else runAfterInline(() => applyPreset(level));
     });
     track.append(b);
   }
@@ -1702,7 +1712,8 @@ function makePrimePanels() {
       renderPresetBar();
       return;
     }
-    runAfterInline(() => applyPreset(level));
+    if (cabinetEmit) cabinetEmit("preset", level);
+    else runAfterInline(() => applyPreset(level));
   };
   const onPointerEnd = (e, commit) => {
     if (suppressedPresetPointers.delete(e.pointerId)) {
@@ -1904,11 +1915,11 @@ function clearIdleTouchSelection() {
   refreshSelection();
   return true;
 }
-function selectTouch(i) {
+function selectTouch(i, focusEditor = true) {
   if (touchSelection !== i) document.activeElement?.blur();
   touchSelection = i;
   refreshSelection();
-  if (connected && page === "overview") {
+  if (focusEditor && connected && page === "overview") {
     const editor = $(
       (caps.has("touch-prime") ? "zone-prime-" : "zone-threshold-") + i,
     );
@@ -2816,6 +2827,7 @@ function onPrimeLevels(frame) {
   primeLevels = frame;
   primeReceived = Date.now();
   renderPrimeLevels();
+  cabinetEmit?.("telemetry", { active: frame.active, live: touchFrame });
   if (primeTest && !frame.raw) refreshPrimeTestRaw(primeTest);
   if (meter.active && prime) {
     const aDown = !!frame.active?.slice(0, 8).some(Boolean);
@@ -3061,7 +3073,7 @@ function openOptimiser(mode = "prime") {
   $("opt-start").hidden = false;
   text("opt-start", "开始");
   text("opt-cancel", "取消");
-  $("prime-optimiser").showModal();
+  showToolDialog($("prime-optimiser"));
   controls();
 }
 function stopOptimiser({ force = false, resumeStream = true } = {}) {
@@ -4967,6 +4979,7 @@ async function pairingTouch() {
   );
 }
 function onConnection(s) {
+  if ($("com-confirm").open) $("com-confirm").close("cancel");
   $("fw-history-drawer").close();
   $("fw-flash-confirm").close();
   // P2-04: PRIME params live in board RAM until saved; a drop (USB reset,
@@ -4992,7 +5005,7 @@ function onConnection(s) {
   $("curva-optical-ready").checked = false;
   $("curva-optical-channel").value = "1";
   currentCom = null;
-  recomputeCaps();
+  recomputeCaps(false);
   resetReader();
   document.body.dataset.backend = backend;
   text("backend-badge", connected ? Caps.LABELS[backend] : "未连接");
@@ -5127,6 +5140,8 @@ function onConnection(s) {
   if (comTracked()) refreshCurrentCom().catch(() => {});
   // An open unsaved-changes dialog lists the previous link: rebuild it.
   answerUnsaved("recheck");
+  cabinetEmit?.("connection", { connected, backend });
+  cabinetEmit?.("capabilities", [...caps]);
 }
 // Hosts that can adapt Windows ports for this backend (§1.3).
 function comTracked() {
@@ -5156,13 +5171,14 @@ function setCurrentCom(value) {
   renderComTargets();
   controls();
 }
-function recomputeCaps() {
+function recomputeCaps(notify = true) {
   caps = Caps.capabilities(backend, {
     ...api.capabilities,
     nfcComReady: connected && nfcComReady(),
   });
   // Curva firmware older than the PSoC link commands has no rate setting.
   if (backend === "curva" && connInfo?.psocLink !== 1) caps.delete("psoc-link");
+  if (notify) cabinetEmit?.("capabilities", [...caps]);
 }
 // ---- Curva per-zone disable switch (P2-02) ----
 function curvaDisableSupport() {
@@ -5571,6 +5587,15 @@ function snapshot(s) {
     onMeterButtonFrame(!!(s.buttons & 0xff), nowMs);
   }
   if (fieldCheckActive()) fieldCheckFromSnapshot(s, curvaStreamBatch);
+  if (cabinetEmit) {
+    // Do not treat a keys-only HID report as a fresh empty touch frame.
+    const frame = { buttons: s.buttons };
+    if (backend === "curva" && touchFrame) {
+      frame.active = touchFrame.active;
+      frame.live = touchFrame;
+    }
+    cabinetEmit("telemetry", frame);
+  }
   if (curvaFrameWaiter) {
     const w = curvaFrameWaiter;
     curvaFrameWaiter = null;
@@ -5598,7 +5623,7 @@ function ensureInput(id) {
     throw Error("请输入 1～999 的整数");
   return Number(el.value);
 }
-async function applyThresholds(indices, display) {
+async function applyThresholds(indices, display, restoreRaw = null, preview = false) {
   if (!indices.length) throw Error("请先选择至少一个分区");
   // Disabled zones (65535 on the device or in the draft) are never
   // re-enabled by a batch write; only their own switch restores them.
@@ -5609,18 +5634,21 @@ async function applyThresholds(indices, display) {
   if (!targets.length)
     throw Error("所选分区均已禁用；如需恢复请先在分区开关中取消禁用");
   const epoch = editEpoch,
-    raw = M.thresholdRaw(display),
+    // A displayed Curva value can represent several distinct raw thresholds.
+    raw = restoreRaw !== null && M.thresholdDisplay(restoreRaw) === display
+      ? restoreRaw : M.thresholdRaw(display),
     next = structuredClone(config);
   targets.forEach((i) => (next.threshold[i] = raw));
   const before = [...config.threshold];
   const actual = await api.call("action", "apply", next);
   if (epoch !== editEpoch || !connected || !draft) return;
   config = structuredClone(actual);
-  rebaseCurvaAfterEdit(before, actual.threshold);
+  if (!preview) rebaseCurvaAfterEdit(before, actual.threshold);
   otherRamDirty = true;
   targets.forEach((i) => (draft.threshold[i] = actual.threshold[i]));
   renderThresholds();
   refreshSelection();
+  if (preview) return;
   toast(
     "已应用到 " +
       targets.length +
@@ -6666,7 +6694,7 @@ function openCurvaZeroDrift(options) {
   setCurvaZdPhase("idle", "准备", "请双手离开面板");
   renderCurvaZdCount(3);
   resetCurvaZdResult();
-  if (!dlg.open) dlg.showModal();
+  if (!dlg.open) showToolDialog(dlg);
   controls();
 }
 function startCurvaZeroDrift() {
@@ -7619,7 +7647,7 @@ function openFieldCheck() {
   $("fc-drill").setAttribute("aria-pressed", "false");
   text("fc-drill", "自动演练");
   resetFieldCheck();
-  dialog.showModal();
+  showToolDialog(dialog);
   updatePrimeStream();
   if (!fieldCheck.raf) fieldCheck.raf = requestAnimationFrame(fieldCheckFrame);
 }
@@ -7753,6 +7781,7 @@ bind("bind-board", async () => {
 });
 $("com-prime-role").addEventListener("change", renderComTargets);
 bind("adapt-com", async () => {
+  const epoch = editEpoch;
   if (pendingInline.size) throw Error("请等待灵敏度修改完成后再适配端口");
   if (config && Number($("role").value) !== config.role)
     throw Error("1P／2P 还有未应用的编辑，请先应用参数、保存并复位设备");
@@ -7765,6 +7794,7 @@ bind("adapt-com", async () => {
     const preview = backend === "prime-touch-only"
       ? await api.call("com-preview", Number($("com-prime-role").value))
       : await api.call("com-preview");
+    if (epoch !== editEpoch) return;
     // The preview's own reader port decides the 4th slot (plan.nfc is only
     // planned when the module is ready and Windows lists a live MI_09).
     setCurrentCom({
@@ -7774,7 +7804,7 @@ bind("adapt-com", async () => {
       plan: preview.plan,
       nfcReady: preview.nfcReady,
     });
-    if (!(await confirmCom(preview))) {
+    if (!(await confirmCom(preview)) || epoch !== editEpoch) {
       showComStatus({ message: "已取消，端口未修改。" });
       return;
     }
@@ -7982,13 +8012,18 @@ async function applyRp2040() {
 }
 const sameConfig = (a, b) =>
   Object.keys(a).every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k]));
-async function saveRp2040() {
+async function saveRp2040(verify = false) {
   const epoch = editEpoch,
     c = currentDraft(),
     actual = await api.call("action", "read");
   if (!sameConfig(c, actual)) throw Error("还有未应用的编辑，请先应用参数");
+  if (epoch !== editEpoch) return;
   await api.call("action", "save");
-  if (epoch === editEpoch) savedConfig = structuredClone(actual);
+  if (epoch !== editEpoch) return;
+  if (verify && !sameConfig(actual, await api.call("action", "read")))
+    throw Error("保存后设备读回与写入值不一致");
+  if (epoch !== editEpoch) return;
+  savedConfig = structuredClone(actual);
   otherRamDirty = false;
   inlineSavePending = false;
   psocLinkNote = "";
@@ -8007,11 +8042,12 @@ bind("apply-config", async () => {
   if (!bad)
     toast(`已应用 ${zones.length} 个分区并读回核对；保存后断电保留。`);
 });
-bind("save-config", async () => {
-  if (!caps.has("touch-prime")) return saveRp2040();
+async function saveConfig(verify = false) {
+  if (!caps.has("touch-prime")) return saveRp2040(verify);
   if (primeChanges().length) throw Error("还有未应用的编辑，请先应用参数");
   if (await savePrimeParams(editEpoch)) toast("PRIME 参数已保存到触摸板 Flash");
-});
+}
+bind("save-config", saveConfig);
 bind("keys-apply", applyRp2040);
 bind("keys-save", saveRp2040);
 bind("export-config", async () => {
@@ -8673,7 +8709,7 @@ function openLatencyMeter() {
   if (!connected) return;
   stopLatencyMeter(false);
   resetMeterUi();
-  $("latency-meter").showModal();
+  showToolDialog($("latency-meter"));
 }
 function finishLatencyMeter() {
   if (meter.rafId) {
@@ -10374,6 +10410,7 @@ api.on("lighting-status", (state) => {
   renderLightingNote();
 });
 api.on("window-state", (state) => {
+  cabinetWindowState = state;
   $("toggle-maximize").setAttribute("aria-pressed", String(state.maximized));
   $("toggle-maximize").title = state.maximized ? "还原窗口" : "最大化窗口";
   $("toggle-maximize").setAttribute("aria-label", $("toggle-maximize").title);
@@ -10387,6 +10424,8 @@ api.on("window-state", (state) => {
       document.documentElement.style.setProperty(name, value + "px");
     else document.documentElement.style.removeProperty(name);
   }
+  cabinetEmit?.("window-state", state);
+  if (state.shell === "cabinet" && !cabinetEmit) startCabinet?.(state);
 });
 setInterval(() => {
   if (connected && received && Date.now() - received > 500) clearLive();
@@ -10437,3 +10476,245 @@ run(async () => {
   showPreferences();
   await refresh();
 }).finally(() => void checkOnlineUpdate());
+
+// The shell owns its DOM and input state. No snapshot work on the desktop
+// telemetry path until the first subscription, or after the last unsubscribe.
+window.__arcdeckCabinetBridge = (() => {
+  const listeners = new Set();
+  function emit(type, payload) {
+    for (const listener of listeners) {
+      try {
+        listener(type, structuredClone(payload));
+      } catch (error) {
+        console.error("Cabinet listener", error);
+      }
+    }
+  }
+  function subscribe(listener) {
+    listeners.add(listener);
+    cabinetEmit = emit;
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size) cabinetEmit = undefined;
+    };
+  }
+
+  // Invert the same HID mapping used by the desktop binding editor.
+  const codes = new Map();
+  function mappedCode(usage) {
+    if (!codes.size) {
+      const candidates = [
+        ...Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZ", (c) => "Key" + c),
+        ...Array.from("0123456789", (c) => "Digit" + c),
+        ...Array.from({ length: 12 }, (_, i) => "F" + (i + 1)),
+        ..."Enter Escape Backspace Tab Space Minus Equal BracketLeft BracketRight Backslash Semicolon Quote Backquote Comma Period Slash".split(" "),
+        ..."Insert Home PageUp Delete End PageDown ArrowRight ArrowLeft ArrowDown ArrowUp".split(" "),
+      ];
+      for (const code of candidates) codes.set(M.keyUsage(code), code);
+    }
+    return codes.get(usage) ?? null;
+  }
+  function getDialogState() {
+    const dialog = document.activeElement?.closest("dialog[open]") ?? document.querySelector("dialog[open]");
+    return dialog ? { id: dialog.id, dialog } : null;
+  }
+  function getSnapshot(ownedDialog) {
+    const ctx = curvaZoneCtx(),
+      faults = M.curvaFaultZoneSet(curvaIsoStale ? null : ctx?.status, ctx?.thresholds),
+      keys = config?.key?.slice(0, 8) ?? [],
+      dirtyCount = M.unsavedItems(unsavedState(last, true)).length,
+      focused = document.activeElement;
+    for (const zone of ctx?.isolation.zones ?? []) faults.add(zone);
+    return {
+      connected, backend, page, dirty: dirtyCount > 0, dirtyCount,
+      last: structuredClone(last), epoch: editEpoch, selectedZone: touchSelection,
+      live: structuredClone(touchFrame), meterActive: meter.active,
+      windowState: structuredClone(cabinetWindowState),
+      activePreset: activePresetLevel(),
+      faultZones: [...faults],
+      disabledZones: ctx ? names.flatMap((_, i) => curvaZoneOff(i) ? [i] : []) : [],
+      mappedCodes: keys.map(mappedCode),
+      keyNames: keys.map(M.keyName),
+      zoneNames: [...names],
+      thresholds: ctx?.thresholds.slice() ?? [],
+      primeThresholds: prime?.thresholds.slice() ?? [],
+      curvaMode: ctx?.status?.mode ?? null,
+      uiLocked: !!(primeTest || listening !== null || onlineUpdate.active || primeFlashing ||
+        (comAdapting && ownedDialog !== "com-confirm") ||
+        (page === "advanced" && (busy || focused?.matches("select, input, textarea"))) ||
+        [...document.querySelectorAll("dialog[open]")].some((el) => el.id !== ownedDialog) ||
+        focused?.isContentEditable || focused?.matches(
+          "textarea, input:is(:not([type]), [type=text], [type=number], [type=search], [type=email], [type=password], [type=url], [type=tel])",
+        )),
+    };
+  }
+
+  const validZone = (i) => Number.isInteger(i) && i >= 0 && i < names.length;
+  function getZoneSensitivity(i) {
+    if (!validZone(i)) return null;
+    if (!presetAvailable()) return null;
+    if (caps.has("touch-prime")) return prime?.thresholds[i] ?? null;
+    if (caps.has("touch-curva") && config && !curvaZoneOff(i) && !curvaZoneOff(i, draft))
+      return M.thresholdDisplay(config.threshold[i]);
+    return null;
+  }
+
+  // Coalesce repeats per zone. Never use the auto-saving inline editors for
+  // a preview. A revert replaces a queued value and follows any in-flight write.
+  const pending = new Map(), originals = new Map();
+  let writing = null, writingEpoch;
+  async function flushRam(epoch) {
+    try {
+      while (pending.size) {
+        await sleep(60);
+        if (epoch !== editEpoch || !presetAvailable()) return false;
+        const [[index, { threshold, revert }]] = pending;
+        pending.delete(index);
+        if (getZoneSensitivity(index) === threshold &&
+            (!revert || originals.get(index)?.epoch !== epoch)) continue;
+        const ok = await run(async () => {
+          if (caps.has("touch-prime")) {
+            const zones = [{ index, threshold }];
+            const { actual, bad } = await writePrimeZones(zones, false);
+            if (epoch !== editEpoch) return false;
+            otherRamDirty = true;
+            adoptPrime(actual, zones);
+            return !bad;
+          }
+          if (originals.get(index)?.epoch !== epoch)
+            originals.set(index, { epoch, raw: config.threshold[index] });
+          const raw = revert ? originals.get(index).raw : null;
+          await applyThresholds([index], threshold, raw, true);
+          if (revert) originals.delete(index);
+          return epoch === editEpoch && getZoneSensitivity(index) === threshold;
+        });
+        if (!ok) return false;
+      }
+      return true;
+    } finally {
+      pending.clear();
+      writing = null;
+    }
+  }
+  function queueSensitivity(index, threshold, revert) {
+    if (writing && writingEpoch !== editEpoch) return Promise.resolve(false);
+    if (getZoneSensitivity(index) === null) return Promise.resolve(false);
+    writingEpoch = editEpoch;
+    pending.set(index, { threshold, revert });
+    return (writing ??= flushRam(editEpoch));
+  }
+  async function afterRam(fn, needsDevice = true) {
+    const epoch = editEpoch;
+    if (writing && !(await writing)) return false;
+    if (epoch !== editEpoch || (needsDevice && $(caps.has("touch") ? "save-config" : "keys-save").disabled))
+      return false;
+    return !!(await runAfterInline(async () => {
+      if (epoch !== editEpoch) return false;
+      return (await fn(epoch)) !== false && epoch === editEpoch;
+    }));
+  }
+
+  // Cabinet previews never use applyPreset(), which persists immediately.
+  // Keep the exact custom thresholds, gates and gains for a lossless cancel.
+  function capturePreset() {
+    if (!presetAvailable()) return null;
+    if (caps.has("touch-prime")) {
+      if (primeChanges().length) return null;
+      return { epoch: editEpoch, zones: prime.thresholds.map((threshold, index) => ({
+        index, threshold, gate: prime.gates[index], gain: prime.gains[index],
+      })) };
+    }
+    if (M.curvaSensitivityEdited(config.threshold, draft.threshold)) return null;
+    return { epoch: editEpoch, raw: [...config.threshold], picked: curvaPickedLevel() };
+  }
+  function previewPreset(level, restore) {
+    if (!presetAvailable() || (restore ? restore.epoch !== editEpoch :
+      !Number.isInteger(level) || Math.abs(level) > 5)) return Promise.resolve(false);
+    return afterRam(async (epoch) => {
+      if (caps.has("touch-prime")) {
+        const gates = factoryGates(prime.fw);
+        const zones = restore?.zones ?? P.presetThresholds(level).map((threshold, index) => ({
+          index, threshold, gate: gates[index], gain: P.FACTORY.gains[index],
+        }));
+        const { actual, bad } = await writePrimeZones(zones, false);
+        if (epoch !== editEpoch) return false;
+        otherRamDirty = true;
+        adoptPrime(actual, zones);
+        return !bad;
+      }
+      const threshold = restore?.raw ?? M.curvaPresetThresholds(curvaEffectiveBase(), level);
+      const actual = await api.call("action", "apply", { ...config, threshold });
+      if (epoch !== editEpoch) return false;
+      config = structuredClone(actual);
+      draft.threshold = [...actual.threshold];
+      otherRamDirty = true;
+      curvaPresetLevel = { key: curvaBaseKey(), level: restore ? restore.picked : level };
+      renderThresholds();
+      return threshold.every((value, i) => actual.threshold[i] === value);
+    });
+  }
+
+  const actions = Object.freeze({
+    setPage(name) {
+      if (typeof name === "string" && $("page-" + name)?.classList.contains("page"))
+        choosePage(name);
+    },
+    enterCabinetMode: () => api.call("enter-cabinet-mode"),
+    exitCabinetMode: () => api.call("exit-cabinet-mode"),
+    toggleCabinetMode: () => api.call("toggle-cabinet-mode"),
+    minimizeWindow: () => api.call("minimize-window"),
+    closeWindow: () => api.call("close-window"),
+    selectZone(index) {
+      if (validZone(index)) selectTouch(index, false);
+    },
+    getZoneSensitivity,
+    beginTune() { originals.clear(); },
+    finishTune() {
+      if (originals.size && config && backend === "curva") {
+        const before = [...config.threshold];
+        for (const [i, entry] of originals)
+          if (entry.epoch === editEpoch) before[i] = entry.raw;
+        rebaseCurvaAfterEdit(before, config.threshold);
+        renderPresetBar();
+      }
+      originals.clear();
+    },
+    setZoneSensitivityRam: (index, value) => queueSensitivity(index, value, false),
+    revertZoneSensitivity: (index, snapshotValue) => queueSensitivity(index, snapshotValue, true),
+    getPresetLevel: activePresetLevel,
+    capturePreset,
+    applyPresetLevel: (level) => previewPreset(level),
+    revertPreset: (restore) => previewPreset(null, restore),
+    saveToDeviceFlash: () => afterRam(() => saveConfig(true)),
+    saveChanges: () => afterRam(async () => {
+      await saveUnsavedItems(M.unsavedItems(unsavedState(last, true)));
+    }, false),
+    openFieldCheck,
+    closeFieldCheck,
+    resetFieldCheck: () => $("fc-reset").click(),
+    openLatencyMeter: () => $("open-latency-meter").click(),
+    startLatencyMeter: () => $("meter-start").click(),
+    applyLatencyMeter: () => $("meter-apply").click(),
+    closeLatencyMeter: () => $("meter-close").click(),
+    openZeroDrift: () => $("curva-zero-drift-btn").click(),
+    openAutoCalibrate: () => $(caps.has("touch-prime") ? "prime-optimise" : "curva-calibrate-auto").click(),
+    getDialogState,
+    toast,
+  });
+  $("cabinet-mode-btn").addEventListener("click", async () => {
+    try {
+      const result = await actions.enterCabinetMode();
+      if (result?.ok === false && result.reason === "landscape")
+        toast("请先将窗口移至竖屏显示器再开启机台全屏模式", true);
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
+  // Piggyback on the existing window-state handler. No desktop subscription
+  // or cloned telemetry while the shell is absent.
+  function onCabinetEnter(start) {
+    startCabinet = start;
+    if (cabinetWindowState?.shell === "cabinet") start(cabinetWindowState);
+  }
+  return Object.freeze({ getSnapshot, subscribe, actions, onCabinetEnter });
+})();
