@@ -52,6 +52,11 @@
     "studio-update-start",
     "firmware-online-flash",
     "update-job-status",
+    // Native window close interception (io/studio_close.hpp)
+    "close-guard",
+    "hold-close",
+    "cancel-close",
+    "close-window",
   ]);
   const EVENTS = Object.freeze([
     "snapshot",
@@ -64,7 +69,15 @@
     "lighting-status",
     "prime-levels",
     "prime-flash-progress",
+    "close-requested",
   ]);
+  /* DEV_PREVIEW_START */
+  // The window belongs to the real host even while a mock device is previewed.
+  const WINDOW_OPS = new Set([
+      "toggle-maximize", "close-guard", "hold-close", "cancel-close", "close-window",
+    ]),
+    WINDOW_EVENTS = new Set(["window-state", "close-requested"]);
+  /* DEV_PREVIEW_END */
   // Ops that wait on the user (dialogs, UAC) or on long device work.
   const LONG_OPS = new Set([
     "bind-board",
@@ -263,7 +276,7 @@
       if (
         activeAdapter &&
         cell.adapter !== activeAdapter &&
-        !(name === "window-state" && cell.adapter === realAdapter)
+        !(WINDOW_EVENTS.has(name) && cell.adapter === realAdapter)
       )
         return;
       deliver(name, data);
@@ -283,7 +296,7 @@
         if (!OPS.includes(op)) throw Error("未知操作");
         const adapter = await facade.ready;
         /* DEV_PREVIEW_START */
-        if (op === "toggle-maximize" && realAdapter)
+        if (WINDOW_OPS.has(op) && realAdapter)
           return realAdapter.call(op, args);
         if (activeAdapter) return activeAdapter.call(op, args);
         /* DEV_PREVIEW_END */

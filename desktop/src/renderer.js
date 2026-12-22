@@ -285,6 +285,7 @@ const readerInitialState = () => ({
   modeBusy: false,
   prefBusy: false,
   light: null, // last NfcLightDto
+  lightSaved: null, // last NfcLightDto that was in Flash
   lightLoading: false,
   lightDraft: M.nfcLightDefaults(),
   lightEffect: "breathe",
@@ -310,6 +311,15 @@ let prefs = M.preferences(),
   toastTimer;
 const pendingInline = new Map(),
   selected = new Set();
+// Unsaved-changes guard: what this connection last saw saved in Flash (null =
+// never seen clean), PRIME advanced fields applied to RAM only, the advanced
+// form as last rendered, and the resolver of the open #unsaved-dialog.
+const primeRamFields = new Set();
+let savedConfig = null,
+  savedPrime = null,
+  advancedShown = null,
+  unsavedAnswer = null,
+  nativeCloseGuard = false;
 function text(id, value) {
   $(id).textContent = value;
 }
@@ -2191,6 +2201,10 @@ function renderPresetBar() {
 function renderPrime() {
   const d = primeDraft,
     touch = caps.has("touch-prime");
+  if (prime && !prime.dirty && !primePresetUncertain) {
+    savedPrime = primeParams(prime);
+    primeRamFields.clear();
+  }
   for (let i = 0; i < 34; i++) {
     for (const f of PRIME_FIELDS) {
       const el = $(`prime-${f}-${i}`);
@@ -3936,6 +3950,7 @@ function renderAdvanced() {
   set("prime-quiet", a?.baseTune?.quietPct);
   $("prime-agc").checked = !!a?.agc;
   set("prime-recipe", a?.recipe);
+  advancedShown = a ? advancedForm() : null;
   controls();
 }
 function intOf(id, label) {
@@ -3943,6 +3958,87 @@ function intOf(id, label) {
     v = Number(el.value);
   if (el.value === "" || !Number.isInteger(v)) throw Error(label + "应为整数");
   return v;
+}
+// Advanced drawer: device key → label, its inputs and the value to write.
+const zoneIds = (prefix, count) => Array.from({ length: count }, (_, i) => prefix + i);
+const ADVANCED_FIELDS = {
+  reportRateHz: {
+    label: "报点率上限",
+    ids: ["prime-rate"],
+    value: () => intOf("prime-rate", "报点率"),
+  },
+  filterShift: {
+    label: "全局滤波",
+    ids: ["prime-filter"],
+    value: () => Number($("prime-filter").value),
+  },
+  adaptive: {
+    label: "自适应滤波",
+    ids: ["prime-adaptive"],
+    value: () => $("prime-adaptive").checked,
+  },
+  zoneFilter: {
+    label: "单区滤波",
+    ids: zoneIds("prime-zf-", 34),
+    value: () => zoneIds("prime-zf-", 34).map((id) => Number($(id).value)),
+  },
+  aDelay: {
+    label: "A 区延迟",
+    ids: zoneIds("prime-ad-", 8),
+    // Blank = unknown / not written (0x5B may report only 7 of 8 values).
+    value: () =>
+      zoneIds("prime-ad-", 8).map((id, i) =>
+        $(id).value === "" ? null : intOf(id, "A" + (i + 1) + " 延迟"),
+      ),
+  },
+  baseline: {
+    label: "基线动态追踪",
+    ids: ["prime-baseline", "prime-baseline-step"],
+    value: () => ({
+      enabled: $("prime-baseline").checked,
+      step: intOf("prime-baseline-step", "基线步进"),
+    }),
+  },
+  baseTune: {
+    label: "基线调节",
+    ids: ["prime-idle-div", "prime-touch-div", "prime-quiet"],
+    value: () => ({
+      idleDiv: intOf("prime-idle-div", "空闲除数"),
+      touchDiv: intOf("prime-touch-div", "触摸除数"),
+      quietPct: intOf("prime-quiet", "静默比例"),
+    }),
+  },
+  agc: { label: "硬件 AGC", ids: ["prime-agc"], value: () => $("prime-agc").checked },
+  recipe: {
+    label: "触摸芯片灵敏度",
+    ids: ["prime-recipe"],
+    value: () => Number($("prime-recipe").value),
+  },
+  accLut: {
+    label: "ACC LUT",
+    ids: [...zoneIds("prime-acc-lo-", 34), ...zoneIds("prime-acc-hi-", 34)],
+    value: () =>
+      Array.from({ length: 34 }, (_, i) => [
+        intOf("prime-acc-lo-" + i, names[i] + " ACC lo"),
+        intOf("prime-acc-hi-" + i, names[i] + " ACC hi"),
+      ]),
+  },
+};
+const advancedEntries = (...keys) => keys.map((key) => [key, ADVANCED_FIELDS[key].value()]);
+// Raw input values per key, so an unreadable field compares equal to itself.
+function advancedForm() {
+  return Object.fromEntries(
+    Object.entries(ADVANCED_FIELDS).map(([key, { ids }]) => [
+      key,
+      ids.map((id) => ($(id).type === "checkbox" ? $(id).checked : $(id).value)).join(","),
+    ]),
+  );
+}
+// Keys edited in the open drawer but not applied yet.
+function advancedDrafts() {
+  if (!primeAdvanced || !advancedShown) return [];
+  const form = advancedForm();
+  return Object.keys(form).filter((key) => form[key] !== advancedShown[key]);
 }
 // Validates every entry before writing any of them.
 async function applyAdvanced(entries) {
@@ -3955,6 +4051,7 @@ async function applyAdvanced(entries) {
     if (epoch !== editEpoch || !connected || !prime || !primeDraft) return;
     primeAdvanced = next;
     prime.dirty = primeDraft.dirty = true;
+    primeRamFields.add(ADVANCED_FIELDS[key].label);
     otherRamDirty = true;
   }
   if (epoch !== editEpoch || !connected) return;
@@ -4577,7 +4674,7 @@ async function pollOnlineUpdate(task) {
     task.polling = false;
   }
 }
-async function startOnlineUpdate(kind, release, device = null, resume = null) {
+async function startOnlineUpdate(kind, release, device = null, resume = null, policy = "") {
   const task = {
     ...device,
     kind,
@@ -4593,8 +4690,12 @@ async function startOnlineUpdate(kind, release, device = null, resume = null) {
   updateReaderPolling();
   controls();
   try {
-    const args = kind === "studio" ? [release.offerId] : [release.offerId, device.serial];
-    if (resume?.drill) args.push({ resume: resume.jobId });
+    const args = kind === "studio"
+      ? [release.offerId]
+      : M.firmwareFlashArgs(release.offerId, device.serial, {
+          policy,
+          resume: resume?.drill ? resume.jobId : null,
+        });
     const reply = await api.call(kind === "studio" ? "studio-update-start" : "firmware-online-flash", ...args);
     if (!reply?.jobId) throw Error("宿主未返回更新任务编号");
     applyUpdateJob(task, task.early.get(reply.jobId) || reply);
@@ -4901,6 +5002,8 @@ function onConnection(s) {
   psocLinkNote = "";
   // Drop every piece of state that belongs to the other hardware family.
   config = draft = null;
+  savedConfig = savedPrime = advancedShown = null;
+  primeRamFields.clear();
   document
     .querySelectorAll("#topology .sensor.is-disabled, tr.zone-off")
     .forEach((el) => el.classList.remove("is-disabled", "zone-off"));
@@ -5022,6 +5125,8 @@ function onConnection(s) {
   if (page === "advanced") draw();
   updateReaderPolling();
   if (comTracked()) refreshCurrentCom().catch(() => {});
+  // An open unsaved-changes dialog lists the previous link: rebuild it.
+  answerUnsaved("recheck");
 }
 // Hosts that can adapt Windows ports for this backend (§1.3).
 function comTracked() {
@@ -5444,6 +5549,7 @@ function snapshot(s) {
     curvaFrameFaultAt = Date.now();
   received = Date.now();
   last = s;
+  noteSavedConfig(s);
   if (backend === "curva" && connCaps.curvaOpticalLab && Object.hasOwn(s, "curvaOptical")) {
     const wasArmed = !!curvaOptical?.selected;
     curvaOptical = M.curvaOpticalEvidence(curvaOptical, s.curvaOptical);
@@ -5553,7 +5659,8 @@ function collectPreferences() {
     lightColor: $("light-color").value,
     lightBrightness: Number($("light-brightness").value),
     lightBrightnessScale: 100,
-    lightIdleMinutes: Number($("light-timeout").value),
+    // Stored minutes outside the listed options leave the select blank.
+    lightIdleMinutes: Number($("light-timeout").value) || prefs.lightIdleMinutes,
     lightIdleMode: $("light-keep-on").checked ? selectedEffect : "sleep",
     lightingConfigured: prefs.lightingConfigured,
   });
@@ -7610,6 +7717,7 @@ bind("connect", async () => {
   await api.call("connect", $("ports").value);
 });
 bind("disconnect", async () => {
+  if ((await confirmUnsaved("disconnect")) === "cancel" || !connected) return;
   // Hand the reader back before the management port closes.
   if (
     reader.scanOn ||
@@ -7872,16 +7980,15 @@ async function applyRp2040() {
   otherRamDirty = true;
   toast("参数已应用并读回核对；保存后断电保留。");
 }
+const sameConfig = (a, b) =>
+  Object.keys(a).every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k]));
 async function saveRp2040() {
-  const c = currentDraft(),
+  const epoch = editEpoch,
+    c = currentDraft(),
     actual = await api.call("action", "read");
-  if (
-    !Object.keys(c).every(
-      (k) => JSON.stringify(c[k]) === JSON.stringify(actual[k]),
-    )
-  )
-    throw Error("还有未应用的编辑，请先应用参数");
+  if (!sameConfig(c, actual)) throw Error("还有未应用的编辑，请先应用参数");
   await api.call("action", "save");
+  if (epoch === editEpoch) savedConfig = structuredClone(actual);
   otherRamDirty = false;
   inlineSavePending = false;
   psocLinkNote = "";
@@ -8172,55 +8279,15 @@ $("prime-advanced-open").addEventListener("click", togglePrimeAdvanced);
 $("prime-advanced-cancel").addEventListener("click", closePrimeAdvanced);
 bind("prime-advanced-confirm", openPrimeAdvanced);
 bind("prime-rate-apply", () =>
-  applyAdvanced([["reportRateHz", intOf("prime-rate", "报点率")]]),
+  applyAdvanced(advancedEntries("reportRateHz")),
 );
 bind("prime-filter-apply", () =>
-  applyAdvanced([
-    ["filterShift", Number($("prime-filter").value)],
-    ["adaptive", $("prime-adaptive").checked],
-  ]),
+  applyAdvanced(advancedEntries("filterShift", "adaptive")),
 );
-bind("prime-zfilter-apply", () =>
-  applyAdvanced([
-    [
-      "zoneFilter",
-      Array.from({ length: 34 }, (_, i) => Number($("prime-zf-" + i).value)),
-    ],
-  ]),
-);
-bind("prime-adelay-apply", () =>
-  applyAdvanced([
-    [
-      "aDelay",
-      // Blank = unknown / not written (0x5B may report only 7 of 8 values).
-      Array.from({ length: 8 }, (_, i) =>
-        $("prime-ad-" + i).value === ""
-          ? null
-          : intOf("prime-ad-" + i, "A" + (i + 1) + " 延迟"),
-      ),
-    ],
-  ]),
-);
+bind("prime-zfilter-apply", () => applyAdvanced(advancedEntries("zoneFilter")));
+bind("prime-adelay-apply", () => applyAdvanced(advancedEntries("aDelay")));
 bind("prime-base-apply", () =>
-  applyAdvanced([
-    [
-      "baseline",
-      {
-        enabled: $("prime-baseline").checked,
-        step: intOf("prime-baseline-step", "基线步进"),
-      },
-    ],
-    [
-      "baseTune",
-      {
-        idleDiv: intOf("prime-idle-div", "空闲除数"),
-        touchDiv: intOf("prime-touch-div", "触摸除数"),
-        quietPct: intOf("prime-quiet", "静默比例"),
-      },
-    ],
-    ["agc", $("prime-agc").checked],
-    ["recipe", Number($("prime-recipe").value)],
-  ]),
+  applyAdvanced(advancedEntries("baseline", "baseTune", "agc", "recipe")),
 );
 $("prime-acclut-default").addEventListener("click", () => {
   P.FACTORY.accLut.forEach(([lo, hi], i) => {
@@ -8229,17 +8296,7 @@ $("prime-acclut-default").addEventListener("click", () => {
   });
   toast("已填入出厂 ACC LUT；点击“应用 ACC LUT”写入。");
 });
-bind("prime-acclut-apply", () =>
-  applyAdvanced([
-    [
-      "accLut",
-      Array.from({ length: 34 }, (_, i) => [
-        intOf("prime-acc-lo-" + i, names[i] + " ACC lo"),
-        intOf("prime-acc-hi-" + i, names[i] + " ACC hi"),
-      ]),
-    ],
-  ]),
-);
+bind("prime-acclut-apply", () => applyAdvanced(advancedEntries("accLut")));
 bind("prime-fw-choose", choosePrimeFirmware);
 bind("prime-fw-flash", flashPrime);
 $("prime-flash-ack").addEventListener(
@@ -8473,6 +8530,7 @@ async function applyHardwareDelay(
     } else {
       otherRamDirty = true;
       if (prime) prime.dirty = true;
+      primeRamFields.add(ADVANCED_FIELDS.aDelay.label);
     }
     primeTouchDelayMs = t;
     primeTouchDelayUniform = true;
@@ -8481,6 +8539,7 @@ async function applyHardwareDelay(
       const el = $("prime-ad-" + i);
       if (el) el.value = String(t);
     }
+    if (advancedShown) advancedShown.aDelay = advancedForm().aDelay;
     renderPrime();
     anySaved = true;
   }
@@ -9477,6 +9536,10 @@ function readerLightFromDto(dto) {
     sleepMinutes: dto.sleepMinutes,
   };
 }
+function adoptReaderLight(dto) {
+  reader.light = dto;
+  if (dto?.supported && dto.dirty === false) reader.lightSaved = dto;
+}
 async function loadReaderLight() {
   if (!readerLinked() || reader.lightLoading) return;
   const epoch = reader.epoch;
@@ -9485,7 +9548,7 @@ async function loadReaderLight() {
   try {
     const dto = await api.call("action", "nfc-light-get");
     if (epoch !== reader.epoch) return;
-    reader.light = dto;
+    adoptReaderLight(dto);
     reader.lightApplyError = "";
     if (dto?.supported) {
       try {
@@ -9548,7 +9611,7 @@ async function flushReaderLight() {
   try {
     const dto = await flight;
     if (epoch !== reader.epoch) return;
-    reader.light = dto;
+    adoptReaderLight(dto);
     reader.lightSent = json;
     reader.lightApplyError = "";
   } catch (e) {
@@ -9568,16 +9631,16 @@ async function flushReaderLight() {
     }
   }
 }
-async function saveReaderLight() {
-  if (reader.lightSaving || !readerLinked() || !reader.light?.supported) return;
+// Applies the latest edits and writes them to Flash; throws unless saved.
+// Without a loaded light (page never opened) only the device RAM is saved.
+async function persistReaderLight() {
   const epoch = reader.epoch;
-  reader.lightSaving = true;
-  renderReader();
-  try {
+  if (reader.light?.supported) {
     // Push the latest edits to RAM before persisting them.
     clearTimeout(reader.lightTimer);
     reader.lightTimer = 0;
     while (reader.lightFlight) await reader.lightFlight.catch(() => {});
+    if (epoch !== reader.epoch) return;
     clearTimeout(reader.lightTimer);
     reader.lightTimer = 0;
     if (JSON.stringify(readerLightRequest()) !== reader.lightSent) {
@@ -9587,14 +9650,23 @@ async function saveReaderLight() {
     if (reader.lightPending) await flushReaderLight();
     if (epoch !== reader.epoch) return;
     if (reader.lightApplyError) throw Error(reader.lightApplyError);
-    const dto = await api.call("action", "nfc-light-save");
-    if (epoch !== reader.epoch) return;
-    reader.light = dto;
-    if (dto?.supported === false)
-      toast("当前固件不支持读卡器灯光，请升级手台固件。", true);
-    else if (dto?.saved === false)
-      toast("灯光已应用；手台正忙（游戏或按键占用中），请稍后再保存。", true);
-    else toast("读卡器灯光已保存到设备");
+  }
+  const dto = await api.call("action", "nfc-light-save");
+  if (epoch !== reader.epoch) return;
+  if (reader.light) adoptReaderLight(dto);
+  if (dto?.supported === false)
+    throw Error("当前固件不支持读卡器灯光，请升级手台固件。");
+  if (dto?.saved === false)
+    throw Error("灯光已应用；手台正忙（游戏或按键占用中），请稍后再保存。");
+  toast("读卡器灯光已保存到设备");
+}
+async function saveReaderLight() {
+  if (reader.lightSaving || !readerLinked() || !reader.light?.supported) return;
+  const epoch = reader.epoch;
+  reader.lightSaving = true;
+  renderReader();
+  try {
+    await persistReaderLight();
   } catch (e) {
     if (epoch === reader.epoch) toast(e.message, true);
   } finally {
@@ -9782,33 +9854,468 @@ bind("fw-confirm-export", async () => {
 });
 $("fw-confirm-go").addEventListener("click", () => {
   const confirmation = onlineUpdate.confirmation;
-  void runAfterInline(() => {
-    const firmware = currentFirmwareUpdate();
-    if (primeFlashing || !$("fw-flash-confirm").open || !validFirmwareConfirmation(confirmation, firmware))
-      return;
+  void runAfterInline(async () => {
+    const valid = () => !primeFlashing && $("fw-flash-confirm").open &&
+      validFirmwareConfirmation(confirmation, currentFirmwareUpdate());
+    if (!valid()) return;
+    const { ok, policy } = await confirmFirmwareFlash();
+    if (!ok) return;
+    // The device or the offer may have changed while the dialog was open.
+    if (!valid()) throw Error("设备或更新状态已变化，请重新确认刷机");
     return startOnlineUpdate("firmware", confirmation.release, {
       ...confirmation,
-      label: firmware.target.label,
-    });
+      label: currentFirmwareUpdate().target.label,
+    }, null, policy);
   });
 });
 $("fw-online-retry").addEventListener("click", () => {
   if ($("fw-online-retry").disabled) return;
   const task = onlineUpdate.firmware;
-  void runAfterInline(() => {
-    const firmware = currentFirmwareUpdate();
-    if (primeFlashing || !sameFirmwareDevice(task) || !firmwareUpdateReady(firmware) || last?.game) return;
-    const entry = firmware.view.history.find((release) => release.version === task.release.version);
-    const check = M.firmwareFlashCheck(firmware.view, entry?.offerId, { acknowledged: true });
-    if (check.ok) return startOnlineUpdate("firmware", check.entry, task, task.job);
+  void runAfterInline(async () => {
+    const release = () => {
+      const firmware = currentFirmwareUpdate();
+      if (primeFlashing || !sameFirmwareDevice(task) || !firmwareUpdateReady(firmware) || last?.game) return null;
+      const entry = firmware.view.history.find((item) => item.version === task.release.version);
+      const check = M.firmwareFlashCheck(firmware.view, entry?.offerId, { acknowledged: true });
+      return check.ok ? check.entry : null;
+    };
+    if (!release()) return;
+    const epoch = editEpoch;
+    const { ok, policy } = await confirmFirmwareFlash();
+    if (!ok) return;
+    const entry = epoch === editEpoch ? release() : null;
+    if (!entry) throw Error("设备或更新状态已变化，请重新确认刷机");
+    return startOnlineUpdate("firmware", entry, task, task.job, policy);
   });
 });
 $("fw-flash-lock").addEventListener("cancel", (event) => event.preventDefault());
 $("studio-update-dialog").addEventListener("cancel", (event) => {
   if (onlineUpdate.active?.kind === "studio") event.preventDefault();
 });
+// ---------- Unsaved changes: listed before flash / disconnect / close ----------
+// Collects what the page knows for M.unsavedItems(); the model does the diffs.
+// Firmware without a section flag reports null: use the last read-back then.
+const sectionDirty = (flag, fallback) =>
+  typeof flag === "boolean" ? flag : fallback === true;
+function noteSavedConfig(s) {
+  if (s?.dirty === false && config) savedConfig = structuredClone(config);
+}
+// Drafts including the overview editors' values that are not flushed yet.
+function pendingConfigDraft() {
+  const next = currentDraft();
+  for (const [i, display] of pendingInline)
+    next.threshold[i] =
+      display === M.thresholdDisplay(config.threshold[i])
+        ? config.threshold[i]
+        : M.thresholdRaw(display);
+  return next;
+}
+function pendingPrimeDraft() {
+  const next = primeParams(primeDraft);
+  for (const [i, threshold] of pendingPrime) next.thresholds[i] = threshold;
+  return next;
+}
+function delayDrafts() {
+  const drafts = [],
+    add = (touch, label, from, to) => {
+      if (to !== from) drafts.push({ touch, label, from, to });
+    },
+    touch = clampDelayUi($("delay-touch-input").value),
+    button = clampDelayUi($("delay-button-input").value),
+    rp = caps.has("rp2040") && rpDelay?.supported;
+  if (rp && caps.has("touch-curva") && curvaTouchDelayDirty)
+    add(true, "A 区触摸延迟", rpDelay.touchDelayMs, touch);
+  if (caps.has("touch-prime") && primeTouchDelaySupported && primeTouchDelayDirty)
+    add(true, "A 区触摸延迟", primeTouchDelayUniform ? primeTouchDelayMs : null, touch);
+  if (rp && buttonDelayDirty)
+    add(false, "主按键延迟", rpDelay.buttonDelayMs, button);
+  return drafts;
+}
+function preferencesState() {
+  try {
+    return { base: prefs, draft: collectPreferences() };
+  } catch {
+    return { invalid: true };
+  }
+}
+function unsavedState(s, withPrefs) {
+  const rp = connected && caps.has("rp2040"),
+    curva = rp && backend === "curva",
+    light = reader.light?.supported ? reader.light : null,
+    state = {};
+  if (rp && config && draft)
+    state.main = {
+      keysOnly: !curva,
+      dirty: sectionDirty(s?.dirty, otherRamDirty || inlineSavePending),
+      base: savedConfig,
+      running: config,
+      draft: pendingConfigDraft(),
+    };
+  if (connected && caps.has("touch-prime") && prime && primeDraft)
+    state.prime = {
+      dirty:
+        prime.dirty === true ||
+        primePresetUncertain ||
+        (inlineSavePending && s?.dirty !== true),
+      base: savedPrime,
+      running: prime,
+      draft: pendingPrimeDraft(),
+      applied: [...primeRamFields],
+      forms: advancedDrafts().map((key) => ADVANCED_FIELDS[key].label),
+    };
+  if (rp)
+    state.lighting = {
+      dirty: sectionDirty(s?.lightingDirty, lightingStatus?.saved === false),
+      details: lightingStatus?.lightColor
+        ? [`颜色 ${lightingStatus.lightColor.toUpperCase()} · 亮度 ${lightingStatus.lightBrightness}%，尚未写入 Flash`]
+        : [],
+    };
+  if (connected)
+    state.delay = {
+      dirty: rp && sectionDirty(s?.delayDirty, rpDelay?.saved === false),
+      drafts: delayDrafts(),
+      running: rpDelay?.supported
+        ? [
+            ...(curva ? [{ label: "A 区触摸延迟", value: rpDelay.touchDelayMs }] : []),
+            { label: "主按键延迟", value: rpDelay.buttonDelayMs },
+          ]
+        : [],
+    };
+  if (readerLinked())
+    state.nfcLight = {
+      dirty: sectionDirty(s?.nfcLightDirty, light?.dirty),
+      base: reader.lightSaved && readerLightFromDto(reader.lightSaved),
+      running: light && readerLightFromDto(light),
+      draft: light && readerLightFromDto(reader.lightDraft),
+    };
+  if (curva)
+    state.ito = {
+      dirty: sectionDirty(s?.itoDirty, curvaItoStatus?.dirty),
+      mode: curvaItoStatus?.mode,
+    };
+  if (curva && caps.has("psoc-link"))
+    state.link = {
+      dirty: s?.linkDirty === true,
+      baud: psocActiveBaud,
+      draft: psocLinkReady ? Number($("psoc-baud").value) : null,
+    };
+  // Software preferences live in this page: only closing it can lose them.
+  if (withPrefs) state.prefs = preferencesState();
+  return state;
+}
+const hasUnsaved = () => M.unsavedItems(unsavedState(last, true)).length > 0;
+// `reread`: after a save the last pushed snapshot may still say "dirty".
+async function collectUnsaved(kind, reread) {
+  const epoch = editEpoch;
+  let fresh = null;
+  if (connected && caps.has("rp2040")) {
+    // Older firmware has no reader-light flag; the host would refuse the flash.
+    if (kind === "flash" && last?.nfcLightDirty == null && !reader.light)
+      await loadReaderLight();
+    if (reread) fresh = await api.call("action", "snapshot").catch(() => null);
+    if (epoch !== editEpoch) fresh = null;
+    noteSavedConfig(fresh);
+  }
+  return M.unsavedItems(unsavedState(fresh || last, kind === "close"));
+}
+// Number fields report their edit on blur; the inline editors are read from
+// pendingInline / pendingPrime instead (their blur would start a device write).
+function commitActiveEdit() {
+  const el = document.activeElement;
+  if (el?.matches("input, select") && !el.matches(".zone-threshold, .zone-prime-threshold"))
+    el.blur();
+}
+
+async function saveUnsavedConfig() {
+  const epoch = editEpoch;
+  draft.threshold = pendingConfigDraft().threshold;
+  clearTimeout(inlineTimer);
+  pendingInline.clear();
+  const next = currentDraft();
+  if (!sameConfig(next, config)) {
+    const before = [...config.threshold],
+      actual = await api.call("action", "apply", next);
+    if (epoch !== editEpoch) return;
+    otherRamDirty = true;
+    if (!sameConfig(next, actual)) {
+      config = structuredClone(actual);
+      renderThresholds();
+      throw Error("设备读回与写入值不一致");
+    }
+    rebaseCurvaAfterEdit(before, actual.threshold);
+    fill(actual);
+  }
+  await saveRp2040();
+}
+async function saveUnsavedPrime() {
+  const epoch = editEpoch;
+  if (primePresetUncertain) {
+    const actual = await api.call("prime-read");
+    if (epoch !== editEpoch) return;
+    adoptPrime(actual);
+  }
+  primeDraft.thresholds = pendingPrimeDraft().thresholds;
+  clearTimeout(primeInlineTimer);
+  pendingPrime.clear();
+  const zones = primeChanges(),
+    entries = advancedEntries(...advancedDrafts());
+  if (zones.length) {
+    const { actual, bad } = await writePrimeZones(zones, false);
+    if (epoch !== editEpoch) return;
+    otherRamDirty = true;
+    setPrime(actual);
+    if (bad) throw Error("触摸板读回与写入值不一致");
+  }
+  if (entries.length) await applyAdvanced(entries);
+  if (epoch === editEpoch) await savePrimeParams(epoch);
+}
+async function saveUnsavedDelay() {
+  const epoch = editEpoch,
+    drafts = delayDrafts();
+  if (drafts.length)
+    await applyHardwareDelay(
+      Number($("delay-touch-input").value),
+      Number($("delay-button-input").value),
+      {
+        touchChanged: drafts.some((d) => d.touch),
+        buttonChanged: drafts.some((d) => !d.touch),
+      },
+    );
+  if (epoch !== editEpoch || (drafts.length && rpDelay?.saved !== false)) return;
+  await api.call("action", "delay-save");
+  if (epoch !== editEpoch || !rpDelay) return;
+  rpDelay = { ...rpDelay, saved: true, dirty: false };
+  renderDelayStatus();
+}
+async function saveUnsavedLighting() {
+  const epoch = editEpoch;
+  await api.call("action", "lighting-save");
+  if (epoch !== editEpoch || !lightingStatus) return;
+  lightingStatus = { ...lightingStatus, saved: true, dirty: false };
+  renderLightingNote();
+}
+async function saveUnsavedIto() {
+  const epoch = editEpoch;
+  if (!Number.isInteger(curvaItoStatus?.mode)) await refreshCurvaIto();
+  const mode = curvaItoStatus?.mode;
+  if (epoch !== editEpoch) return;
+  if (!Number.isInteger(mode)) throw Error("未能读取当前触摸模式");
+  const status = await api.call("action", "curva-ito-mode", { mode, save: true });
+  if (epoch !== editEpoch) return;
+  curvaItoEpoch++;
+  curvaItoStatus = status;
+  syncCurvaTouchMode();
+  renderCurvaHealth();
+}
+async function saveUnsavedLink() {
+  const epoch = editEpoch,
+    baud = Number($("psoc-baud").value);
+  let active = psocActiveBaud;
+  if (psocLinkReady && active && baud !== active)
+    active = (
+      await M.saveCurvaReceive(
+        (name, arg) => api.call("action", name, arg),
+        config.psocFormat,
+        baud,
+      )
+    ).baud;
+  else await api.call("action", "psoc-link-save");
+  if (epoch !== editEpoch) return;
+  psocActiveBaud = active;
+  psocLinkNote = "";
+  renderPsocLinkStatus();
+}
+const UNSAVED_SAVERS = {
+  main: saveUnsavedConfig,
+  prime: saveUnsavedPrime,
+  lighting: saveUnsavedLighting,
+  delay: saveUnsavedDelay,
+  nfcLight: persistReaderLight,
+  ito: saveUnsavedIto,
+  link: saveUnsavedLink,
+  prefs: savePreferences,
+};
+// One module at a time; the first failure stops and names its module.
+async function saveUnsavedItems(items) {
+  if (last?.game && items.some(({ id }) => id !== "prefs"))
+    throw Error("游戏运行中，请先退出游戏再保存到设备");
+  const epoch = editEpoch;
+  for (const [i, { id, title }] of items.entries()) {
+    setUnsavedStatus(`正在保存 ${i + 1}/${items.length}：${title}…`);
+    try {
+      await UNSAVED_SAVERS[id]();
+    } catch (e) {
+      throw Error(`「${title}」保存失败：${curvaErrorText(e)}`);
+    }
+    if (epoch !== editEpoch) throw Error("保存过程中设备连接已变化，请重新核对");
+  }
+}
+
+const UNSAVED_BUTTONS = ["unsaved-cancel", "unsaved-discard", "unsaved-save"];
+function setUnsavedStatus(message, tone = "") {
+  $("unsaved-status").dataset.tone = tone;
+  text("unsaved-status", message);
+}
+function answerUnsaved(choice) {
+  const resolve = unsavedAnswer;
+  if (!resolve) return;
+  unsavedAnswer = null;
+  for (const id of UNSAVED_BUTTONS) $(id).disabled = true;
+  resolve(choice);
+}
+function unsavedListItem({ title, draft: unapplied, details }) {
+  const item = document.createElement("li"),
+    head = document.createElement("div"),
+    list = document.createElement("ul");
+  head.className = "unsaved-item-head";
+  head.append(
+    Object.assign(document.createElement("strong"), { textContent: title }),
+    Object.assign(document.createElement("small"), {
+      textContent: unapplied ? "含未应用的编辑" : "已应用，未保存",
+    }),
+  );
+  list.append(
+    ...details.map((line) =>
+      Object.assign(document.createElement("li"), { textContent: line }),
+    ),
+  );
+  item.append(head, list);
+  return item;
+}
+function askUnsaved(kind, items, error) {
+  const dialog = $("unsaved-dialog"),
+    copy = M.unsavedPrompt(kind, items);
+  text("unsaved-title", copy.title);
+  text("unsaved-count", copy.count);
+  text("unsaved-summary", copy.summary);
+  text("unsaved-save", copy.save);
+  text("unsaved-discard", copy.discard);
+  $("unsaved-list").replaceChildren(...items.map(unsavedListItem));
+  setUnsavedStatus(error, error ? "error" : "");
+  for (const id of UNSAVED_BUTTONS) $(id).disabled = false;
+  if (!dialog.open) dialog.showModal();
+  $("unsaved-cancel").focus();
+  return new Promise((resolve) => (unsavedAnswer = resolve));
+}
+// "clean" | "saved" | "discard" | "cancel". `locked` = the caller runs inside
+// run(); otherwise another operation owns `busy` and saving waits for it.
+async function confirmUnsaved(kind, { locked = true } = {}) {
+  let saved = false,
+    lost = "";
+  commitActiveEdit();
+  try {
+    return await M.resolveUnsaved({
+      collect: () => collectUnsaved(kind, saved),
+      ask: (items, error) => {
+        if (!lost) return askUnsaved(kind, items, error);
+        toast(lost, true);
+        return "cancel";
+      },
+      save: async (items) => {
+        if (!locked && (busy || onlineUpdate.active))
+          throw Error("设备操作尚未完成，请稍后重试");
+        const epoch = editEpoch;
+        saved = true;
+        if (!locked) {
+          busy = true;
+          controls();
+        }
+        try {
+          await saveUnsavedItems(items);
+        } catch (e) {
+          if (epoch !== editEpoch) lost = e.message;
+          throw e;
+        } finally {
+          if (!locked) {
+            busy = false;
+            controls();
+          }
+        }
+      },
+    });
+  } finally {
+    unsavedAnswer = null;
+    if ($("unsaved-dialog").open) $("unsaved-dialog").close();
+  }
+}
+for (const [id, choice] of [
+  ["unsaved-cancel", "cancel"],
+  ["unsaved-discard", "discard"],
+  ["unsaved-save", "save"],
+])
+  $(id).addEventListener("click", () => answerUnsaved(choice));
+$("unsaved-dialog").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  answerUnsaved("cancel");
+});
+// Chromium lets a second Esc close the dialog without a cancel event.
+$("unsaved-dialog").addEventListener("close", () => {
+  if (!$("unsaved-dialog").open) answerUnsaved("cancel");
+});
+
+// Checked right before `firmware-online-flash`: { ok, policy }. The firmware
+// may only change hands with nothing unsaved, or with an explicit discard.
+async function confirmFirmwareFlash() {
+  const choice = await confirmUnsaved("flash");
+  return {
+    ok: choice !== "cancel",
+    // Hosts without the policy argument keep replaying the running config.
+    policy: !api.capabilities?.discardFirmwareChanges
+      ? ""
+      : choice === "discard" ? "discard" : "saved",
+  };
+}
+
+// ---- window close ----
+async function resolveClose() {
+  if (inlineFlushPromise) await inlineFlushPromise.catch(() => {});
+  const choice = busy
+    ? await confirmUnsaved("close", { locked: false })
+    : // run() reports a failure itself and returns undefined: never close then.
+      ((await run(() => confirmUnsaved("close"))) ?? "cancel");
+  if (choice === "discard") {
+    // A queued inline edit must not reach the device after "不保存".
+    clearTimeout(inlineTimer);
+    clearTimeout(primeInlineTimer);
+    pendingInline.clear();
+    pendingPrime.clear();
+  }
+  return choice;
+}
+const closeFlow = M.createCloseFlow({
+  call: (op, requestId) => api.call(op, requestId),
+  pending: () => {
+    commitActiveEdit();
+    return hasUnsaved();
+  },
+  resolve: resolveClose,
+  blocked: () =>
+    primeFlashing
+      ? "PRIME 固件写入中，请等待完成后再关闭窗口"
+      : onlineUpdate.active
+        ? "更新进行中，请等待完成后再关闭窗口"
+        : $("unsaved-dialog").open
+          ? "请先处理当前的未保存改动提示"
+          : "",
+  onError: (e) => toast(curvaErrorText(e), true),
+});
+api.on("close-requested", (event) => void closeFlow.request(event));
+async function enableCloseGuard() {
+  if (api.capabilities?.closeGuard !== true) return;
+  const native = api.kind !== "mock"; // a browser tab still needs beforeunload
+  try {
+    await api.call("close-guard");
+    nativeCloseGuard = native;
+  } catch {
+    // Keep the beforeunload fallback.
+  }
+}
+// Fallback for hosts without the close handshake. Electron shows no prompt
+// for beforeunload (the window would just refuse to close), so unsaved
+// changes only hold back real browser tabs there.
 window.addEventListener("beforeunload", (event) => {
-  if (!onlineUpdate.active) return;
+  const guarded = nativeCloseGuard || /\bElectron\//.test(navigator.userAgent);
+  if (!onlineUpdate.active && (guarded || !hasUnsaved())) return;
   event.preventDefault();
   event.returnValue = true;
 });
@@ -9913,6 +10420,7 @@ run(async () => {
   // Host capabilities (desktop vs. future Web tuning page) decide which
   // desktop-only cards exist even before a device is connected.
   await api.ready;
+  void enableCloseGuard();
   if (api.capabilities?.testBuild === true)
     document.querySelector("footer > span:first-of-type").textContent = M.STUDIO_VERSION + " +test";
   recomputeCaps();

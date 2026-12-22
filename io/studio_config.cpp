@@ -162,14 +162,22 @@ Json decode_config(std::span<const uint8_t> data) {
 }
 
 Json decode_snapshot(std::span<const uint8_t> bytes, uint32_t capabilities) {
-  if (bytes.size() != 164) throw std::runtime_error("设备状态长度无效");
+  if (bytes.size() != 164 && bytes.size() != 165) throw std::runtime_error("设备状态长度无效");
   const auto flags = bytes[22];
+  const bool sections = bytes.size() == 165;
+  const auto extra = sections ? bytes[164] : 0;
+  if ((extra & 16) && !(extra & 8))
+    throw std::runtime_error("设备配置状态标志无效");
   const auto age = le(bytes, 16, 4), frames = le(bytes, 4, 4);
   Array active;
   for (size_t i = 0; i < 34; ++i) active.emplace_back(bool(bytes[159 + i / 8] & (1 << (i % 8))));
   Json snapshot = Object{{"uptime", le(bytes, 0, 4)}, {"frames", frames}, {"errors", le(bytes, 8, 4)},
     {"overflow", le(bytes, 12, 4)}, {"age", age}, {"buttons", le(bytes, 20, 2)},
     {"calibrated", bool(flags & 1)}, {"maintenance", bool(flags & 2)}, {"dirty", bool(flags & 4)},
+    {"lightingDirty", sections ? Json(bool(extra & 1)) : Json(nullptr)},
+    {"delayDirty", sections ? Json(bool(extra & 2)) : Json(nullptr)},
+    {"nfcLightDirty", sections ? Json(bool(extra & 4)) : Json(nullptr)},
+    {"itoDirty", (extra & 8) ? Json(bool(extra & 16)) : Json(nullptr)},
     {"linkDirty", (flags & 32) ? Json(bool(flags & 16)) : Json(nullptr)},
     {"game", bool(flags & 8)}, {"raw", values(bytes, 23, 34, 2)}, {"baseline", values(bytes, 91, 34, 2)},
     {"active", std::move(active)}, {"psocOnline", frames > 0 && age <= 100}, {"curvaStream", nullptr}};
@@ -501,6 +509,7 @@ Json decode_nfc_status(std::span<const uint8_t> data) {
 
   return Object{{"supported", true}, {"module", nfc_modules[data[0]]}, {"mode", nfc_modes[data[1]]},
     {"pollPref", nfc_poll_prefs[data[2]]}, {"studioScan", bool(data[3])}, {"eventSeq", event_seq},
+    {"dirty", (flags & 8) ? Json(bool(flags & 4)) : Json(nullptr)},
     {"cardPresent", bool(flags & 1)}, {"gameActive", bool(flags & 2)}, {"card", std::move(card)}};
 }
 

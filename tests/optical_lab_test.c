@@ -78,22 +78,22 @@ static void test_main_keys(void) {
     tick(ms, A3, true);
     assert(keys.present == (A3 | A6) && buttons == A6 && !keys.floating);
   }
-  // Idle starts a fresh 1500 ms interval. A concurrent function switch
+  // Idle starts a fresh 5000 ms interval (including a 4.5 s hold). A concurrent function switch
   // and queued samples for another main key must survive removal.
-  for (unsigned ms = 6500; ms < 8000; ++ms) {
+  for (unsigned ms = 6500; ms < 11500; ++ms) {
     tick(ms, A3 | FUNCTION, false);
     assert(keys.present == (A3 | A6) && (buttons & A6));
   }
   memset(delay_ring, A3 | A6, sizeof delay_ring);
-  tick(8000, A3 | FUNCTION, false);
+  tick(11500, A3 | FUNCTION, false);
   assert(keys.present == A3 && buttons == FUNCTION && candidate == FUNCTION);
   for (unsigned i = 0; i < INPUT_DELAY_SLOTS; ++i)
     assert(delay_ring[i] == A3);
-  for (unsigned ms = 8001; ms <= 8100; ++ms) {
+  for (unsigned ms = 11501; ms <= 11600; ++ms) {
     tick(ms, A3, false);
     assert(keys.present == A3 && !(buttons & A6) && !(candidate & A6));
   }
-  for (unsigned ms = 8101; ms <= 8103; ++ms)
+  for (unsigned ms = 11601; ms <= 11603; ++ms)
     tick(ms, A3 | A6, true);
   assert(keys.present == (A3 | A6) && !buttons);
 
@@ -111,11 +111,11 @@ static void test_main_keys(void) {
   assert(keys.present == (A3 | A6) && keys.floating_since[5] == start + 3700);
   tick(start + 3701, A3 | A6, false);
   assert(!keys.floating);
-  for (unsigned i = 3702; i < 5250; ++i) {
+  for (unsigned i = 3702; i < 8750; ++i) {
     tick(start + i, A3, false);
     assert(keys.present == (A3 | A6));
   }
-  tick(start + 5250, A3, false);
+  tick(start + 8750, A3, false);
   assert(keys.present == A3);
   main_keys_configure(&keys, 0xff ^ A6);
   assert(keys.present == (A3 | A6)); // Active-low channels always pass.

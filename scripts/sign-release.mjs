@@ -16,6 +16,9 @@
 //   --key         Ed25519 private key PEM
 //                 (default C:\Users\admin\.arcdeck-signing\ed25519-private.pem)
 //   --expires-days  manifest lifetime (default 365)
+//   --min-curva-version / --min-prime-version <x.y.z>  lowest formal firmware
+//                 published per board (default 0.2.5). A release may roll back
+//                 by up to two entries in its retained, verified history.
 //   --fw-history <n>  keep up to n older firmware releases per target from the
 //                 existing <out>/manifest.json (deduplicated by version, newest
 //                 first after the current one, recommended:false, only when the
@@ -255,12 +258,13 @@ const validFwEntry = (r) =>
 // download portal and Studio's downgrade list keep showing them. An entry is
 // only carried over (as recommended:false) when its UF2 is still in <out> with
 // the signed SHA-256 and it has every field the client validates.
-function previousFirmware(out, list, target, currentVersion, limit) {
+function previousFirmware(out, list, target, currentVersion, limit, floor) {
   if (!(limit > 0) || !Array.isArray(list)) return [];
   const kept = [];
   for (const r of list) {
     if (!validFwEntry(r)) continue;
-    if (r.version === currentVersion || kept.some((k) => k.version === r.version)) continue;
+    if (compareFw(r.version, floor) < 0 || compareFw(r.version, currentVersion) >= 0) continue;
+    if (kept.some((k) => k.version === r.version)) continue;
     const local = path.join(out, ...r.path.split("/"));
     if (!fs.existsSync(local)) {
       console.warn(`[sign] history ${target}@${r.version} dropped: ${r.path} missing in --out`);
@@ -360,6 +364,16 @@ function main() {
   const fwHistory = o["fw-history"] === undefined ? 20 : Number(o["fw-history"]);
   if (!Number.isSafeInteger(fwHistory) || fwHistory < 0) throw new Error("--fw-history must be a non-negative integer");
 
+  const HARD_FLOOR = "0.2.5";
+  const floors = { "curva-zero": o["min-curva-version"] ?? HARD_FLOOR, "prime-keys": o["min-prime-version"] ?? HARD_FLOOR };
+  for (const [target, floor] of Object.entries(floors)) {
+    if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(floor) ||
+        !floor.split(".").every((part) => Number.isSafeInteger(Number(part))))
+      throw new Error('invalid minimum firmware version for ' + target + ': ' + floor);
+    if (compareFw(floor, HARD_FLOOR) < 0)
+      throw new Error('minimum firmware version for ' + target + ' cannot be below ' + HARD_FLOOR + ': ' + floor);
+  }
+
   const keyPath = o.key || DEFAULT_KEY;
   let privateKey;
   try {
@@ -399,6 +413,8 @@ function main() {
         `${fw.name} is a prerelease/test firmware (${fw.version}); refusing to write it to the formal manifest. ` +
           "Remove it from the firmware directory, or pass --allow-prerelease with a separate test --out / --manifest-name",
       );
+    if (!fw.version.includes("-") && compareFw(fw.version, floors[target]) < 0)
+      throw new Error(target + "@" + fw.version + " is below minimum firmware version " + floors[target]);
     return { target, fw, sha256: hashes(fw.file).sha256 };
   });
   const fwItems = picks.map((p) => ({ kind: "firmware", target: p.target, version: p.fw.version, sha256: p.sha256 }));
@@ -437,13 +453,13 @@ function main() {
     const dest = path.join(out, ...rel.split("/"));
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     const oldList = Array.isArray(oldFirmware[target]) ? oldFirmware[target] : [];
-    const history = previousFirmware(out, oldList, target, fw.version, fwHistory);
+    const history = previousFirmware(out, oldList, target, fw.version, fwHistory, floors[target]);
     fs.copyFileSync(fw.file, dest);
     const h = hashes(dest);
     // Same version with the same bytes as already published (firmware not
     // rebuilt): keep its signed compatibility fields and changelog.
     const prev = oldList.find((r) => validFwEntry(r) && r.version === fw.version && r.sha256 === h.sha256);
-    firmware[target] = [
+    const releases = [
       {
         version: fw.version,
         recommended: true,
@@ -451,7 +467,6 @@ function main() {
         ...h,
         minStudioVersion: prev ? prev.minStudioVersion : version,
         minProtocol: prev ? prev.minProtocol : 1,
-        minDowngradeVersion: prev ? prev.minDowngradeVersion : fw.version,
         changelog: fwLog.length
           ? fwLog
           : prev
@@ -464,6 +479,11 @@ function main() {
       },
       ...history,
     ];
+    // Recompute even on re-signing. Older manifests pinned each entry to itself.
+    firmware[target] = releases.map((release, i) => ({
+      ...release,
+      minDowngradeVersion: releases[Math.min(i + 2, releases.length - 1)].version,
+    }));
   }
 
   const expires = new Date(Date.now() + days * 86400000).toISOString().replace(/\.\d{3}Z$/, "Z");

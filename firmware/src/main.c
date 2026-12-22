@@ -641,6 +641,15 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
   case 2:
     snapshot(out, now);
     len = TOUCH_SNAPSHOT_SIZE;
+    // Optional section flags. Empty cmd2 and both streaming layouts stay unchanged.
+    if (n == 1 && p[0] == 1) {
+      uint8_t flags = (light_dirty ? 1u : 0u) | (delay_dirty ? 2u : 0u) |
+                      (nfc_light_dirty() ? 4u : 0u);
+#if !ARCDECK_PRIME_KEYS
+      flags |= 8u | (touch.mode != persisted_touch.mode ? 16u : 0u);
+#endif
+      out[len++] = flags;
+    }
     break;
   case 3:
     config_encode(&config, out);
@@ -867,6 +876,8 @@ static void manage(uint8_t cmd, uint8_t seq, const uint8_t *p, uint16_t n,
       status = 2;
     else {
       nfc_reader_status(out, now);
+      // Bit 3 advertises bit 2. Only the NFC light policy is persistent.
+      out[35] |= 8u | (nfc_light_dirty() ? 4u : 0u);
       len = NFC_STATUS_SIZE;
     }
     break;

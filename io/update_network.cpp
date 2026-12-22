@@ -314,51 +314,81 @@ Bytes download_update(const UpdateOffer &offer, std::stop_token stop, const Down
     if (valid(cached)) { progress(size, size); return cached; }
   }
 
-  const std::array<UpdateSource, 2> download_sources{
-      offer.source,
-      offer.source == UpdateSource::primary ? UpdateSource::github : UpdateSource::primary};
-  std::string last_error;
-  const auto deadline = GetTickCount64() + 600000;
-  for (size_t s = 0; s < download_sources.size(); ++s) {
-    const auto source = download_sources[s];
+  const auto fetch = [&](UpdateSource source, ULONGLONG deadline, Bytes &bytes, std::wstring &etag) {
+    Request request(source, path, deadline, stop, false);
+    const auto headers = bytes.empty() ? L"" :
+      L"Range: bytes=" + std::to_wstring(bytes.size()) + L"-\r\nIf-Range: " + etag + L"\r\n";
+    const auto status = request.send(headers);
+    if (status == 200) {
+      bytes.clear();
+      etag = request.header(WINHTTP_QUERY_ETAG);
+      if (!strong_etag(etag)) etag.clear();
+    } else if (status == 206 && !bytes.empty()) {
+      const auto expected = L"bytes " + std::to_wstring(bytes.size()) + L"-" + std::to_wstring(size - 1) +
+        L"/" + std::to_wstring(size);
+      if (request.header(WINHTTP_QUERY_CONTENT_RANGE) != expected || request.header(WINHTTP_QUERY_ETAG) != etag) {
+        etag.clear();
+        throw HttpError("断点续传响应不匹配");
+      }
+    } else throw HttpError("制品 HTTP " + std::to_string(status));
+    request.read(bytes, size, progress);
+  };
+  auto bytes = download_from_sources(offer, stop, fetch, GetTickCount64, Sleep);
+  update_cancel_point(stop);
+  write_update_atomic(cache, bytes);
+  return bytes;
+}
+
+Bytes download_from_sources(const UpdateOffer &offer, std::stop_token stop, const DownloadAttempt &fetch,
+                            const std::function<ULONGLONG()> &now, const std::function<void(DWORD)> &sleep) {
+  constexpr ULONGLONG total_ms = 600000, source_ms = 300000, attempt_ms = 150000;
+  const auto size = offer.release.get("bytes").integer();
+  const auto &hash = offer.release.get("sha256").string();
+  const auto deadline = now() + total_ms;
+  const auto alternate = offer.source == UpdateSource::primary ? UpdateSource::github : UpdateSource::primary;
+  std::string errors;
+  const char *integrity_error = nullptr;
+  for (const auto source : {offer.source, alternate}) {
+    const auto source_deadline = std::min(deadline, now() + source_ms);
+    // Never resume a partial response against a different origin.
     Bytes bytes;
     std::wstring etag;
+    const auto record = [&](const char *message) {
+      if (!errors.empty()) errors += " | ";
+      errors += std::string(source_name(source)) + ": " + message;
+    };
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
-      if (attempt) for (unsigned i = 0; i < (1u << attempt); ++i) {
+      // Retry backoff counts against this origin's budget.
+      if (attempt) for (unsigned i = 0; i < 2; ++i) {
         update_cancel_point(stop);
-        Sleep(250);
+        const auto tick = now();
+        if (tick >= source_deadline) break;
+        sleep(DWORD(std::min<ULONGLONG>(250, source_deadline - tick)));
       }
+      update_cancel_point(stop);
+      const auto started = now();
+      if (started >= source_deadline) break;
       if (etag.empty() || bytes.size() >= size) bytes.clear();
       try {
-        Request request(source, path, std::min<ULONGLONG>(deadline, GetTickCount64() + 300000), stop, false);
-        const auto headers = bytes.empty() ? L"" :
-          L"Range: bytes=" + std::to_wstring(bytes.size()) + L"-\r\nIf-Range: " + etag + L"\r\n";
-        const auto status = request.send(headers);
-        if (status == 200) {
-          bytes.clear();
-          etag = request.header(WINHTTP_QUERY_ETAG);
-          if (!strong_etag(etag)) etag.clear();
-        } else if (status == 206 && !bytes.empty()) {
-          const auto expected = L"bytes " + std::to_wstring(bytes.size()) + L"-" + std::to_wstring(size - 1) +
-            L"/" + std::to_wstring(size);
-          if (request.header(WINHTTP_QUERY_CONTENT_RANGE) != expected || request.header(WINHTTP_QUERY_ETAG) != etag) {
-            etag.clear();
-            throw HttpError("断点续传响应不匹配");
-          }
-        } else throw HttpError("制品 HTTP " + std::to_string(status));
-        request.read(bytes, size, progress);
-        if (bytes.size() != size) throw HttpError("制品下载未完成");
-        if (!valid(bytes)) throw UpdateFailure("hash-mismatch", "制品 SHA-256 校验失败");
+        fetch(source, std::min(source_deadline, started + attempt_ms), bytes, etag);
         update_cancel_point(stop);
-        write_update_atomic(cache, bytes);
+        if (bytes.size() != size) throw HttpError("制品下载未完成");
+        if (sha256(bytes) != hash) throw UpdateFailure("hash-mismatch", "制品 SHA-256 校验失败");
         return bytes;
       } catch (const HttpError &e) {
-        last_error = std::string(source_name(source)) + ": " + e.what();
-        if (GetTickCount64() >= deadline) throw;
+        record(e.what());
+      } catch (const UpdateFailure &e) {
+        if (std::string_view(e.code) != "hash-mismatch" && std::string_view(e.code) != "size-mismatch") throw;
+        integrity_error = e.code;
+        record(e.what());
+        OutputDebugStringW(wide(errors + "\n").c_str());
+        break; // A corrupt response must not be resumed or cached.
       }
     }
   }
-  throw HttpError(last_error.empty() ? "制品下载失败" : last_error);
+  update_cancel_point(stop);
+  if (integrity_error) throw UpdateFailure(integrity_error, errors.c_str());
+  throw HttpError(errors.empty() ? "制品下载失败" : errors);
 }
 
 bool bad_studio_version(std::string_view version) {

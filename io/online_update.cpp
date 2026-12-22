@@ -196,7 +196,7 @@ void write_bootsel(const Path &root, const FirmwareUpdateTarget &target, uint64_
 }
 
 std::string reconnect_firmware(const FirmwareUpdateTarget &target, std::string_view version,
-                               const ConfigRestorePlan &plan) {
+                               const std::optional<ConfigRestorePlan> &plan) {
   const auto deadline = GetTickCount64() + 25000;
   do {
     const auto board = locate_board(target.board);
@@ -213,11 +213,13 @@ std::string reconnect_firmware(const FirmwareUpdateTarget &target, std::string_v
       if (info.get("version").string() != version)
         throw UpdateFailure("version-mismatch", "重连后固件版本与清单不符");
       require_idle(channel, target);
-      return restore_planned_config(channel, target, plan, info);
+      if (!plan) return "固件版本与板卡已核对，已跳过配置回放，保留设备启动时加载的设置";
+      return restore_planned_config(channel, target, *plan, info);
     }
     Sleep(150);
   } while (GetTickCount64() < deadline);
-  throw UpdateFailure("reconnect-timeout", "同序列号板卡未及时重连，配置备份已保留");
+  throw UpdateFailure("reconnect-timeout", plan ? "同序列号板卡未及时重连，配置备份已保留"
+                                                : "同序列号板卡未及时重连，未回放配置");
 }
 
 Path create_updater_directory() {
@@ -334,6 +336,28 @@ Json read_studio_board_info(Management &channel, const Board &board) {
   return info;
 }
 
+FirmwareFlashOptions firmware_flash_options(const Json &args) {
+  const auto count = args.array().size();
+  if (count < 2 || count > 4) throw std::runtime_error("刷机参数数量无效");
+  FirmwareFlashOptions options;
+  if (count >= 3) options.force_reflash = args.at(2).boolean();
+  if (count == 4) {
+    const auto &policy = args.at(3).string();
+    if (policy == "discard") options.policy = FirmwareConfigPolicy::discard;
+    else if (policy == "saved") options.policy = FirmwareConfigPolicy::saved;
+    else throw std::runtime_error("刷机配置选项无效");
+  }
+  return options;
+}
+
+void require_saved_sections(const Json &snapshot) {
+  for (const auto *key : {"dirty", "linkDirty", "itoDirty", "lightingDirty", "delayDirty", "nfcLightDirty"}) {
+    const auto &flag = snapshot.get(key);
+    if (!flag.null() && flag.boolean())
+      throw UpdateFailure("unsaved-changes", "设备仍有未保存的设置，请先保存或选择放弃改动");
+  }
+}
+
 void check_firmware_offer(const FirmwareUpdateTarget &target, const UpdateOffer &offer,
                           const std::map<std::string, UpdateOffer> &offers, bool force_reflash) {
   if (offer.target != (target.kind == 1 ? "curva-zero" : "prime-keys"))
@@ -378,28 +402,38 @@ std::string flash_online_firmware(const FirmwareUpdateTarget &target, const Upda
   require_idle(channel, target);
   if (bootsel_volume()) throw UpdateFailure("bootsel-present", "请先移除已处于 BOOTSEL 的设备");
 
-  const auto config = channel.request(3);
-  const auto delay = read_delay(channel);
   const auto &version = offer.release.get("version").string();
-  const auto &current_version = info.get("version").string();
-  const auto schema = info.get("schema").integer();
-  // Manifests predating configSchema keep the single v1 layout.
-  const auto &declared = offer.release.get("configSchema");
-  const auto target_schema = declared.null() ? schema : declared.integer(1);
+  // Discard must neither seed a future downgrade backup with RAM nor replay an older backup.
+  std::optional<ConfigRestorePlan> plan;
+  if (target.policy != FirmwareConfigPolicy::discard) {
+    const auto config = channel.request(3);
+    const auto delay = read_delay(channel);
+    // Recheck the two sections we actually back up after reopening the management port.
+    if (target.policy == FirmwareConfigPolicy::saved) {
+      auto state = decode_snapshot(channel.request(2));
+      state["delayDirty"] = delay && (*delay)[6];
+      require_saved_sections(state);
+    }
+    const auto &current_version = info.get("version").string();
+    const auto schema = info.get("schema").integer();
+    // Manifests predating configSchema keep the single v1 layout.
+    const auto &declared = offer.release.get("configSchema");
+    const auto target_schema = declared.null() ? schema : declared.integer(1);
 
-  // Decide the restore source before anything changes on the board: a backup taken under
-  // the target version wins on downgrade; the current config is replayed only if compatible.
-  const auto backup = app_data() / L"backups" / original.serial;
-  std::filesystem::create_directories(backup);
-  if (!plain_update_path(backup, true) || !plain_update_path(backup.parent_path(), true))
-    throw UpdateFailure("config-backup", "固件备份目录无效");
-  auto candidates = target_config_backups(backup, original, target.kind, target_schema, version);
-  write_update_atomic(backup / (wide(token()) + L".json"),
-    config_backup_record(utf8(original.serial), info.get("product").string(), target.kind, schema,
-                         current_version, config, delay));
-  prune_config_backups(backup, utf8(original.serial));
-  const auto plan = plan_config_restore(std::move(candidates), ConfigSnapshot{current_version, {}, config, delay},
-                                        version, schema, target_schema);
+    // Decide the restore source before anything changes on the board: a backup taken under
+    // the target version wins on downgrade; the current config is replayed only if compatible.
+    const auto backup = app_data() / L"backups" / original.serial;
+    std::filesystem::create_directories(backup);
+    if (!plain_update_path(backup, true) || !plain_update_path(backup.parent_path(), true))
+      throw UpdateFailure("config-backup", "固件备份目录无效");
+    auto candidates = target_config_backups(backup, original, target.kind, target_schema, version);
+    write_update_atomic(backup / (wide(token()) + L".json"),
+      config_backup_record(utf8(original.serial), info.get("product").string(), target.kind, schema,
+                           current_version, config, delay));
+    prune_config_backups(backup, utf8(original.serial));
+    plan = plan_config_restore(std::move(candidates), ConfigSnapshot{current_version, {}, config, delay},
+                               version, schema, target_schema);
+  }
 
   progress("download", 0, offer.release.get("bytes").integer());
   const auto bytes = download_update(offer, stop, [&](size_t done, size_t total) { progress("download", done, total); });

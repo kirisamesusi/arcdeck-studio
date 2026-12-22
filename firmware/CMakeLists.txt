@@ -8,7 +8,7 @@ set(CMAKE_C_STANDARD 11)
 pico_sdk_init()
 option(ARCDECK_PRIME_KEYS "Build the Prime Zero Keys firmware" OFF)
 option(ARCDECK_OPTICAL_LAB "Allow session-only Curva main-key weak-pull checks" OFF)
-set(FW_VERSION "0.2.6")
+set(FW_VERSION "0.2.7")
 # Capability bits: TOUCH_PSOC, KEYS_14, LED_WS2812, IO_HID (low to high).
 if(ARCDECK_PRIME_KEYS)
   set(FW_PRODUCT_NAME "ArcDeck Prime Zero Keys")

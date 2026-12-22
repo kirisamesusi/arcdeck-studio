@@ -1,6 +1,7 @@
 #include "../io/firmware_image.hpp"
 #include "../io/online_update.hpp"
 #include "../io/studio_config.hpp"
+#include "../io/studio_close.hpp"
 #include "../io/studio_prime.hpp"
 #include "../io/update_manifest.hpp"
 #include "../io/update_zip.hpp"
@@ -51,6 +52,128 @@ void test_firmware_offer() {
   check_firmware_offer(target, offer, {});
   offer.release["version"] = "0.2.0";
   assert(rejected([&] { check_firmware_offer(target, offer, {}, true); }));
+
+  target.info["version"] = "0.2.7";
+  auto running = offer;
+  running.release["recommended"] = false;
+  running.release["version"] = "0.2.7";
+  running.release["minDowngradeVersion"] = "0.2.5";
+  auto latest = running;
+  latest.release["recommended"] = true;
+  latest.release["version"] = "0.2.8";
+  latest.release["minDowngradeVersion"] = "0.2.6";
+  const std::map<std::string, UpdateOffer> offers{{"a", latest}, {"b", running}};
+  offer.release["version"] = "0.2.5";
+  check_firmware_offer(target, offer, offers);
+  offer.release["version"] = "0.2.4";
+  assert(rejected([&] { check_firmware_offer(target, offer, offers, true); }));
+}
+
+void test_close_guard() {
+  CloseGuard guard;
+  assert(!guard.enabled && !guard.expired(10000));
+  guard.enabled = true;
+  const auto first = guard.request(100);
+  assert(first && !guard.request(200) && !guard.expired(5099) && guard.expired(5100));
+  guard.reset();
+  const auto next = guard.request(5200);
+  assert(next != first && !guard.reply(first, false));
+  assert(guard.reply(next, true) && guard.held() && !guard.expired(60000));
+  assert(guard.reply(next, false) && !guard.held() && !guard.reply(next, false));
+  assert(guard.reply(guard.request(61000), false));
+}
+
+void test_flash_settings() {
+  assert(firmware_flash_options(Array{"offer", "serial"}).policy == FirmwareConfigPolicy::legacy);
+  const auto discard = firmware_flash_options(Array{"offer", "serial", true, "discard"});
+  assert(discard.force_reflash && discard.policy == FirmwareConfigPolicy::discard);
+  const auto saved = firmware_flash_options(Array{"offer", "serial", false, "saved"});
+  assert(!saved.force_reflash && saved.policy == FirmwareConfigPolicy::saved);
+  assert(rejected([] { firmware_flash_options(Array{"offer", "serial", false, "unknown"}); }));
+  assert(rejected([] { firmware_flash_options(Array{"offer", "serial", "discard"}); }));
+
+  Bytes data(164);
+  const auto legacy = decode_snapshot(data);
+  for (const auto key : {"itoDirty", "lightingDirty", "delayDirty", "nfcLightDirty"})
+    assert(legacy.get(key).null());
+  data.push_back(0);
+  assert(decode_snapshot(data).get("itoDirty").null()); // Prime Keys
+  data[22] = 32;
+  data[164] = 8;
+  require_saved_sections(decode_snapshot(data));
+  for (const auto &[key, flag] : std::map<std::string, unsigned>{
+         {"lightingDirty", 1}, {"delayDirty", 2}, {"nfcLightDirty", 4}, {"itoDirty", 16}}) {
+    data[164] = 8 | flag;
+    auto state = decode_snapshot(data);
+    assert(state.get(key).boolean() && !state.get("dirty").boolean());
+    assert(rejected([&] { require_saved_sections(state); }));
+    state[key] = false;
+    require_saved_sections(state);
+  }
+  data[164] = 16;
+  assert(rejected([&] { decode_snapshot(data); }));
+  Bytes nfc(36);
+  assert(decode_nfc_status(nfc).get("dirty").null());
+  nfc[35] = 8;
+  assert(!decode_nfc_status(nfc).get("dirty").boolean());
+  nfc[35] = 12;
+  assert(decode_nfc_status(nfc).get("dirty").boolean());
+}
+
+void test_download_sources() {
+  const Bytes good{1, 2, 3};
+  UpdateOffer offer{};
+  offer.source = UpdateSource::primary;
+  offer.release = Object{{"bytes", good.size()}, {"sha256", sha256(good)}};
+  ULONGLONG tick = 100;
+  const auto now = [&] { return tick; };
+  const auto sleep = [&](DWORD ms) { tick += ms; };
+  unsigned calls = 0;
+  const auto stalled = [&](UpdateSource source, ULONGLONG deadline, Bytes &bytes, std::wstring &etag) {
+    const ULONGLONG deadlines[] = {150100, 300100, 450100, 600100};
+    assert(calls < 4 && deadline == deadlines[calls] && deadline - tick <= 150000);
+    assert(source == (calls < 2 ? UpdateSource::primary : UpdateSource::github));
+    if (calls % 2 == 0) assert(bytes.empty() && etag.empty());
+    else assert(bytes.size() == 1 && !etag.empty());
+    ++calls;
+    tick = deadline;
+    bytes.push_back(1);
+    etag = L"\"strong\"";
+  };
+  assert(rejected([&] { download_from_sources(offer, {}, stalled, now, sleep); }, "github"));
+  assert(calls == 4 && tick == 600100);
+
+  for (const auto first : {UpdateSource::primary, UpdateSource::github}) {
+    offer.source = first;
+    calls = 0;
+    const auto corrupt = [&](UpdateSource source, ULONGLONG, Bytes &bytes, std::wstring &etag) {
+      assert(bytes.empty() && etag.empty());
+      assert((calls++ == 0) == (source == first));
+      etag = L"\"bad\"";
+      bytes = source == first ? Bytes{3, 2, 1} : good;
+    };
+    assert(download_from_sources(offer, {}, corrupt, now, sleep) == good && calls == 2);
+  }
+  calls = 0;
+  const auto both_bad = [&](UpdateSource, ULONGLONG, Bytes &bytes, std::wstring &) {
+    ++calls;
+    bytes = {0, 0, 0};
+  };
+  try {
+    download_from_sources(offer, {}, both_bad, now, sleep);
+    assert(false);
+  } catch (const UpdateFailure &e) {
+    assert(calls == 2 && std::string_view(e.code) == "hash-mismatch");
+    assert(std::string_view(e.what()).find("primary") != std::string_view::npos && std::string_view(e.what()).find("github") != std::string_view::npos);
+  }
+  std::stop_source stop;
+  stop.request_stop();
+  try {
+    download_from_sources(offer, stop.get_token(), both_bad, now, sleep);
+    assert(false);
+  } catch (const UpdateFailure &e) {
+    assert(calls == 2 && std::string_view(e.code) == "cancelled");
+  }
 }
 
 void test_update_manifest() {
@@ -912,6 +1035,9 @@ void test_prime_controls() {
 int main() {
   test_update_manifest();
   test_firmware_offer();
+  test_close_guard();
+  test_flash_settings();
+  test_download_sources();
   test_update_zip_paths();
   test_studio_update();
   test_curva_telemetry();

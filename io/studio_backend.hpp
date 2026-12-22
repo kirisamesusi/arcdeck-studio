@@ -39,15 +39,16 @@ class StudioBackend {
   uint64_t stream_started_{}, connection_generation_{};
   CurvaStream curva_stream_;
   Array curva_map_;
-  bool extended_stream_{};
+  bool extended_stream_{}, legacy_snapshot_{};
   uint8_t optical_mask_{};
   bool lighting_pending_{};
-  std::optional<Board> online_reconnect_;
+  struct Reconnect { Board board; bool discard; };
+  std::optional<Reconnect> online_reconnect_;
   std::string studio_update_job_;
   OnlineUpdate online_update_;
 
   Json discovery(bool ports);
-  Json connect(const std::string &path);
+  Json connect(const std::string &path, bool discard = false);
   void disconnect(bool notify = true);
   Json action(const std::string &name, const Json &arg);
   Json curva_touch(std::string_view name, const Json &arg);
@@ -61,6 +62,7 @@ class StudioBackend {
   std::string serial() const;
   unsigned kind() const;
   bool game();
+  Json read_snapshot(DWORD timeout = 750);
   void sync_lighting(const Json &prefs);
 
 public:

@@ -39,7 +39,7 @@ static inline void main_keys_configure(MainKeyPresence *s, uint8_t active_high) 
 static inline uint8_t main_keys_tick(MainKeyPresence *s, uint32_t now,
                                      uint8_t levels, bool busy,
                                      uint8_t (*probe)(uint8_t)) {
-  enum { PROBE_MS = 50, UNPLUG_MS = 1500 };
+  enum { PROBE_MS = 50, UNPLUG_MS = 5000 };
   if (now - s->sample_ms != 1)
     s->low = s->twice_low = 0;
   s->sample_ms = now;

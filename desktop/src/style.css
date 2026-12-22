@@ -7094,8 +7094,56 @@ html[data-theme="dark"] .pill:is([data-state="offline"], [data-state="error"]) {
   margin: 4px 0 10px;
   color: inherit;
 }
-.fw-flash-confirm .dialog-actions {
+.fw-flash-confirm .dialog-actions,
+.unsaved-dialog .dialog-actions {
   flex-wrap: wrap;
+}
+.unsaved-list {
+  display: grid;
+  gap: 10px;
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.unsaved-list > li {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 2px solid var(--ad-border);
+  border-radius: 14px;
+  background: var(--ad-surface-soft);
+}
+.unsaved-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+.unsaved-item-head small {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.unsaved-list ul {
+  margin: 4px 0 0;
+  padding-inline-start: 1.4em;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.unsaved-status {
+  margin: 12px 0 0;
+  overflow-wrap: anywhere;
+}
+.unsaved-status:empty {
+  display: none;
+}
+.unsaved-status[data-tone="error"] {
+  padding: 8px 12px;
+  border: 2px solid var(--ad-warn-border);
+  border-radius: 12px;
+  background: var(--ad-warn-bg);
+  color: var(--ad-warn-ink);
 }
 .fw-flash-lock {
   text-align: center;
@@ -7176,6 +7224,7 @@ html[data-theme="dark"] .fw-flash-lock::backdrop {
   .update-dialog,
   .fw-flash-confirm,
   .fw-flash-lock,
+  .unsaved-dialog,
   .fw-history-drawer {
     position: fixed;
     inset: var(--portrait-tools-top) 0 auto;
@@ -7191,6 +7240,10 @@ html[data-theme="dark"] .fw-flash-lock::backdrop {
   }
   .fw-history-drawer[open] {
     animation-name: update-fade;
+  }
+  /* Never dim the physical touch disc below the visible band (D-1). */
+  .unsaved-dialog::backdrop {
+    background: linear-gradient(#2b243866, #2b243866) top / 100% var(--update-safe-bottom) no-repeat;
   }
   .fw-flash-lock::backdrop {
     background: linear-gradient(#2b2438b3, #2b2438b3) top / 100% var(--update-safe-bottom) no-repeat;
@@ -7238,7 +7291,7 @@ html[data-theme="dark"] .fw-flash-lock::backdrop {
   .update-version button:hover:not(:disabled),
   .update-banner button:hover:not(:disabled),
   #page-update button:hover:not(:disabled),
-  :is(.update-dialog, .fw-history-drawer, .fw-flash-confirm) button:hover:not(:disabled) {
+  :is(.update-dialog, .fw-history-drawer, .fw-flash-confirm, .unsaved-dialog) button:hover:not(:disabled) {
     transform: none;
   }
 }

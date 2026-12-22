@@ -132,11 +132,20 @@ ConfigRestorePlan plan_config_restore(std::vector<ConfigSnapshot> target_backups
 
 // ---- Online update jobs ----
 
+enum class FirmwareConfigPolicy { legacy, saved, discard };
+struct FirmwareFlashOptions {
+  bool force_reflash{};
+  FirmwareConfigPolicy policy{FirmwareConfigPolicy::legacy};
+};
+FirmwareFlashOptions firmware_flash_options(const Json &args);
+void require_saved_sections(const Json &snapshot);
+
 struct FirmwareUpdateTarget {
   Board board;
   unsigned kind;
   Json info;
   std::optional<Prime> touch;
+  FirmwareConfigPolicy policy{FirmwareConfigPolicy::legacy};
 };
 
 class Maintenance {

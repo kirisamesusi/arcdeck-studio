@@ -103,7 +103,7 @@ test("signer publishes the selected Studio EXE or ZIP with signed hashes", async
   fs.writeFileSync(path.join(fixture, "custom setup.exe"), explicitInstaller);
   fs.writeFileSync(path.join(fixture, "custom portable.zip"), explicitZip);
   for (const target of ["curva-zero", "prime-keys"]) {
-    fs.writeFileSync(path.join(fixture, "release", "firmware", `arcdeck-${target}-v1-0.2.0.uf2`), target);
+    fs.writeFileSync(path.join(fixture, "release", "firmware", `arcdeck-${target}-v1-0.2.5.uf2`), target);
   }
 
   const cases = [
@@ -134,7 +134,7 @@ test("signer publishes the selected Studio EXE or ZIP with signed hashes", async
 const PINNED_HEX = "3b4c0797cb914632c59a9a153dc9f06e41bf3eeee9ac7f639db59e0021776260";
 
 // Builds a throw-away repo layout around a copy of the signer that trusts a test key.
-function makeGateFixture(t, { fwVersion = "0.2.0" } = {}) {
+function makeGateFixture(t, { fwVersion = "0.2.5" } = {}) {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "arcdeck-sign-gate-"));
   t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
   const version = "0.1.0-alpha.14";
@@ -187,7 +187,7 @@ test("same version with a different SHA-256 is hard-rejected and leaves the publ
   const fw = g.run(out, 2);
   assert.notEqual(fw.status, 0);
   assert.match(fw.stderr, /different SHA-256/);
-  assert.match(fw.stderr, /curva-zero@0\.2\.0/);
+  assert.match(fw.stderr, /curva-zero@0\.2\.5/);
   assert.deepEqual(snapshot(out), before);
 
   // Studio installer rebuilt under the same version (firmware restored to build A)
@@ -212,6 +212,56 @@ test("same version with the same SHA-256 is an idempotent re-publish", async (t)
   assert.equal(manifest.payload.seq, 2);
   assert.equal(manifest.payload.studio.releases.length, 1);
   assert.equal(manifest.payload.firmware["curva-zero"][0].version, g.fwVersion);
+});
+
+test("re-signing rebuilds two-step floors from retained releases and delists older firmware", async (t) => {
+  const { signManifest, verifyManifest } = await load();
+  const g = makeGateFixture(t, { fwVersion: "0.2.10" });
+  const out = path.join(g.fixture, "out");
+  const file = path.join(out, "manifest.json");
+  const publish = (seq, ...args) => {
+    const result = g.run(out, seq, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.ok(verifyManifest(manifest, g.publicKey));
+    return manifest.payload;
+  };
+  const old = publish(1);
+  for (const [target, list] of Object.entries(old.firmware)) {
+    // Simulate an unordered, self-pinned legacy manifest, with gaps in the version numbers.
+    for (const patch of [1, 5, 3, 7, 4, 6, 2]) {
+      const version = "0.2." + patch;
+      const rel = "firmware/" + target + "/" + version + "/image.uf2";
+      fs.mkdirSync(path.dirname(path.join(out, rel)), { recursive: true });
+      fs.copyFileSync(path.join(out, list[0].path), path.join(out, rel));
+      list.push({ ...list[0], version, path: rel, minDowngradeVersion: version });
+    }
+  }
+  const key = fs.readFileSync(path.join(g.fixture, "signing-key.pem"));
+  fs.writeFileSync(file, JSON.stringify(signManifest(old, key)));
+  const pairs = (list) => list.map((r) => [r.version, r.minDowngradeVersion]);
+  for (const list of Object.values(publish(2).firmware)) {
+    assert.deepEqual(pairs(list), [
+      ["0.2.10", "0.2.6"], ["0.2.7", "0.2.5"], ["0.2.6", "0.2.5"], ["0.2.5", "0.2.5"],
+    ]);
+    assert.deepEqual(list.map((r) => r.recommended), [true, false, false, false]);
+  }
+  const fw = publish(3, "--min-curva-version", "0.2.7", "--min-prime-version", "0.2.6").firmware;
+  assert.deepEqual(pairs(fw["curva-zero"]), [["0.2.10", "0.2.7"], ["0.2.7", "0.2.7"]]);
+  assert.deepEqual(pairs(fw["prime-keys"]), [["0.2.10", "0.2.6"], ["0.2.7", "0.2.6"], ["0.2.6", "0.2.6"]]);
+  for (const list of Object.values(publish(4, "--fw-history", "0").firmware))
+    assert.deepEqual(pairs(list), [["0.2.10", "0.2.10"]]);
+});
+
+test("invalid floors and formal firmware below either floor fail before publication", (t) => {
+  const g = makeGateFixture(t, { fwVersion: "0.2.4" });
+  const out = path.join(g.fixture, "out");
+  for (const args of [[], ["--min-curva-version", "0.2.4"], ["--min-prime-version", "0.2.5-test"]]) {
+    const result = g.run(out, 1, ...args);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /minimum firmware version/);
+    assert.equal(fs.existsSync(out), false);
+  }
 });
 
 test("-test firmware is rejected by the formal manifest unless --allow-prerelease is given", async (t) => {
@@ -274,7 +324,7 @@ test("--allow-prerelease must not write the formal root manifest.json", async (t
 
 test("--fw-dir selects a separate firmware directory (release/firmware-test)", async (t) => {
   const { verifyManifest } = await load();
-  const g = makeGateFixture(t); // release/firmware holds formal 0.2.0 UF2s
+  const g = makeGateFixture(t); // release/firmware holds formal 0.2.5 UF2s
   const testFw = path.join(g.fixture, "release", "firmware-test");
   fs.mkdirSync(testFw, { recursive: true });
   for (const target of ["curva-zero", "prime-keys"])

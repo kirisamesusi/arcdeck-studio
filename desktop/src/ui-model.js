@@ -2380,7 +2380,7 @@
   // ---------- Online update (docs/ONLINE_UPDATE_ARCHITECTURE.md §四/§五) ----------
   // Pure helpers shared by renderer.js (badge, banner, firmware page, 60 s
   // local fallback) and the tests. Nothing here talks to the host.
-  const STUDIO_VERSION = "0.1.0-alpha.21",
+  const STUDIO_VERSION = "0.1.0-alpha.22",
     UPDATE_SKELETON_MS = 5000,
     UPDATE_FALLBACK_MS = 60000,
     UPDATE_REFRESH_COOLDOWN_MS = 10000,
@@ -2608,6 +2608,259 @@
           : "请先勾选确认写入期间不会拔线或断电",
       };
     return { ok: true, downgrade: entry.downgrade, reason: "", entry };
+  }
+  // `firmware-online-flash` arguments. The policy is the fourth argument, so
+  // the third must be present with it: false = no forced reflash, or the
+  // drill's { resume } of a failed job (mock host only).
+  function firmwareFlashArgs(offerId, serial, { policy = "", resume = null } = {}) {
+    const args = [offerId, serial];
+    if (resume) args.push({ resume });
+    if (!policy) return args;
+    if (!["saved", "discard"].includes(policy)) throw Error("刷机配置选项无效");
+    if (!resume) args.push(false);
+    return [...args, policy];
+  }
+  // ---- Unsaved changes: listed before flashing / disconnecting / closing ----
+  const UNSAVED_SHOWN = 8,
+    UNSAVED_UNKNOWN = "设备内存中有未保存的改动，无法逐项比对（可能改于本次连接之前）",
+    UNSAVED_EFFECTS = Object.freeze({
+      sleep: "休眠", solid: "单色", breathe: "呼吸", gradient: "渐变",
+    });
+  const unsavedOnOff = (v) => (v ? "开" : "关"),
+    unsavedEffect = (v) => own(UNSAVED_EFFECTS, v) ?? "未知",
+    unsavedKey = (k) => (k < 8 ? `按键 ${k + 1}` : `功能 ${k - 7}`),
+    unsavedFormat = (v) => (v ? "新格式" : "旧格式");
+  function unsavedLine(label, parts) {
+    if (!parts.length) return [];
+    const more = parts.length > UNSAVED_SHOWN ? ` 等 ${parts.length} 处` : "";
+    return [`${label}：${parts.slice(0, UNSAVED_SHOWN).join("、")}${more}`];
+  }
+  function unsavedCells(from, to, name, show = String) {
+    return to.flatMap((v, i) =>
+      v === from[i] ? [] : [`${name(i)} ${show(from[i])} → ${show(v)}`],
+    );
+  }
+  function unsavedField(from, to, label, show = String) {
+    return from === to ? [] : [`${label}：${show(from)} → ${show(to)}`];
+  }
+  // RP2040 config. Sensitivities use the 1..999 scale; 65535 reads "已禁用".
+  function unsavedConfigChanges(from, to) {
+    if (!from || !to) return [];
+    const sensitivity = (raw) =>
+      curvaZoneDisabled(raw) ? "已禁用" : String(thresholdDisplay(raw));
+    const levels = Array.from({ length: 14 }, (_, k) => k)
+      .filter((k) => ((from.activeHigh ^ to.activeHigh) >> k) & 1)
+      .map((k) => `${unsavedKey(k)} ${(to.activeHigh >> k) & 1 ? "高电平" : "低电平"}`);
+    return [
+      ...unsavedLine("分区灵敏度", unsavedCells(from.threshold, to.threshold, curvaZoneName, sensitivity)),
+      ...unsavedLine("触摸映射", unsavedCells(from.map, to.map, curvaZoneName, (ch) => "CH" + ch)),
+      ...unsavedLine("按键绑定", unsavedCells(from.key, to.key, unsavedKey, keyName)),
+      ...unsavedLine("按键有效电平", levels),
+      ...unsavedField(from.role, to.role, "玩家角色", (r) => r + "P"),
+      ...unsavedField(from.debounceMs, to.debounceMs, "按键去抖", (ms) => ms + " ms"),
+      ...unsavedField(from.psocFormat, to.psocFormat, "触摸数据格式", unsavedFormat),
+    ];
+  }
+  function unsavedPrimeChanges(from, to) {
+    if (!from || !to) return [];
+    return [["thresholds", "PRIME 阈值"], ["gates", "PRIME 死区"], ["gains", "PRIME 增益"]]
+      .flatMap(([field, label]) =>
+        unsavedLine(label, unsavedCells(from[field], to[field], curvaZoneName)));
+  }
+  function unsavedPreferenceChanges(from, to) {
+    if (!from || !to) return [];
+    const mask = Array.from({ length: 14 }, (_, k) => k)
+      .filter((k) => ((from.manualMask ^ to.manualMask) >> k) & 1)
+      .map((k) => `${unsavedKey(k)} ${(to.manualMask >> k) & 1 ? "已连接" : "未连接"}`);
+    return [
+      ...unsavedField(from.presenceMode, to.presenceMode, "按键识别方式",
+        (m) => (m === "manual" ? "手动指定" : "自动识别")),
+      ...unsavedLine("手动指定的按键", mask),
+      ...unsavedField(from.lightOnConnect, to.lightOnConnect, "连接检测灯", unsavedOnOff),
+      ...unsavedField(from.lightColor, to.lightColor, "灯光颜色", (c) => String(c).toUpperCase()),
+      ...unsavedField(from.lightBrightness, to.lightBrightness, "灯光亮度", (v) => v + "%"),
+      ...unsavedField(from.lightIdleMode, to.lightIdleMode, "空闲灯效", unsavedEffect),
+      ...unsavedField(from.lightIdleMinutes, to.lightIdleMinutes, "休眠等待", (v) => v + " 分钟"),
+    ];
+  }
+  function unsavedReaderLightChanges(from, to) {
+    if (!from || !to) return [];
+    return [
+      ...unsavedField(from.color, to.color, "颜色", (c) => String(c).toUpperCase()),
+      ...unsavedField(from.brightness, to.brightness, "亮度", (v) => v + "%"),
+      ...unsavedField(from.flashOnTap, to.flashOnTap, "刷卡反馈", unsavedOnOff),
+      ...unsavedField(from.idleMode, to.idleMode, "空闲灯效", unsavedEffect),
+      ...unsavedField(from.sleepMinutes, to.sleepMinutes, "休眠等待", (v) => v + " 分钟"),
+    ];
+  }
+  // One entry per module with something to lose: { id, title, draft, details }.
+  // `dirty` is the device flag (null = the firmware cannot tell); main, prime
+  // and nfcLight also carry base (last seen saved) / running (device RAM) /
+  // draft (page, maybe not applied). `draft: true` = not applied yet.
+  function unsavedItems(state = {}) {
+    const { main, prime, lighting, delay, nfcLight, ito, link, prefs } = state,
+      items = [];
+    const add = (id, title, details, draft = false) =>
+      items.push({ id, title, draft, details: details.length ? details : [UNSAVED_UNKNOWN] });
+    const compare = (id, title, part, diff, { applied: ram = [], forms = [] } = {}) => {
+      if (!part) return;
+      const dirty = part.dirty === true,
+        applied = diff(part.base, part.running),
+        drafts = diff(part.running, part.draft);
+      if (!dirty && !applied.length && !drafts.length && !ram.length && !forms.length) return;
+      const total = part.base ? diff(part.base, part.draft ?? part.running) : drafts;
+      add(
+        id,
+        title,
+        [
+          ...(dirty && !part.base ? [UNSAVED_UNKNOWN] : []),
+          ...(total.length ? total : applied),
+          ...unsavedLine("高级参数（已应用）", ram),
+          ...unsavedLine("高级参数（未应用）", forms),
+        ],
+        drafts.length > 0 || forms.length > 0,
+      );
+    };
+    compare("main", main?.keysOnly ? "按键配置" : "触摸阈值 / 映射 / 按键配置", main, unsavedConfigChanges);
+    compare("prime", "PRIME 触摸板参数", prime, unsavedPrimeChanges, prime ?? {});
+    if (lighting?.dirty === true) add("lighting", "灯光设置", lighting.details ?? []);
+    if (delay && (delay.dirty === true || delay.drafts?.length))
+      add(
+        "delay",
+        "按键与触摸延迟",
+        delay.drafts?.length
+          ? delay.drafts.map(({ label, from, to }) => `${label}：${from ?? "自定义"} → ${to} ms`)
+          : (delay.running ?? []).map(({ label, value }) => `${label}：${value} ms，尚未写入 Flash`),
+        !!delay.drafts?.length,
+      );
+    compare("nfcLight", "读卡器灯光设置", nfcLight, unsavedReaderLightChanges);
+    if (ito?.dirty === true) {
+      const mode = CURVA_TOUCH_MODES[ito.mode]?.label;
+      add("ito", "Curva ITO 触摸模式", mode ? [`当前模式「${mode}」尚未写入 Flash`] : []);
+    }
+    if (link) {
+      const draft = !!link.baud && !!link.draft && link.draft !== link.baud;
+      if (link.dirty === true || draft)
+        add(
+          "link",
+          "PSoC 链路波特率",
+          draft
+            ? [`接收速率：${link.baud} → ${link.draft}`]
+            : link.baud ? [`当前速率 ${link.baud} 尚未写入 Flash`] : [],
+          draft,
+        );
+    }
+    if (prefs?.invalid) add("prefs", "软件偏好设置", ["有无效的输入，请更正后再保存"], true);
+    else {
+      const changes = unsavedPreferenceChanges(prefs?.base, prefs?.draft);
+      if (changes.length) add("prefs", "软件偏好设置", changes, true);
+    }
+    return items;
+  }
+  const UNSAVED_PROMPTS = Object.freeze({
+    flash: Object.freeze({
+      title: "刷机前还有改动没保存",
+      lead: "刷写固件会重启设备，未保存的改动会丢失。",
+      save: "先保存到设备再刷机",
+      discard: "放弃未保存改动直接刷机",
+    }),
+    boot: Object.freeze({
+      title: "进入 BOOTSEL 前还有改动没保存",
+      lead: "进入 BOOTSEL 会重启设备，未保存的改动会丢失。",
+      save: "先保存到设备再继续",
+      discard: "放弃未保存改动直接继续",
+    }),
+    disconnect: Object.freeze({
+      title: "断开前还有改动没保存",
+      lead: "断开后未应用的编辑会丢弃；已应用但未保存的参数断电后丢失。",
+      save: "先保存再断开",
+      discard: "直接断开",
+    }),
+    close: Object.freeze({
+      title: "关闭前还有改动没保存",
+      lead: "关闭后未应用的编辑会丢弃；已应用但未保存的参数断电后丢失。",
+      save: "保存到设备并关闭",
+      discard: "不保存直接关闭",
+    }),
+  });
+  function unsavedPrompt(kind, items) {
+    const copy = own(UNSAVED_PROMPTS, kind);
+    if (!copy) throw Error("未知的确认类型：" + kind);
+    return { ...copy, count: items.length + " 项", summary: copy.lead + "取消不会更改任何内容。" };
+  }
+  // Asks until nothing is left unsaved or the user decides otherwise:
+  // "clean" (nothing to ask) | "saved" | "discard" | "cancel".
+  // ask() may also answer "recheck" when the device changed underneath.
+  async function resolveUnsaved({ collect, ask, save }) {
+    let items = await collect(),
+      error = "";
+    while (items.length) {
+      const choice = await ask(items, error);
+      error = "";
+      if (choice === "recheck") {
+        items = await collect();
+        continue;
+      }
+      if (choice !== "save") return choice === "discard" ? "discard" : "cancel";
+      try {
+        await save(items);
+      } catch (e) {
+        error = e?.message || String(e);
+      }
+      const left = await collect();
+      if (!left.length && !error) return "saved";
+      // Never report a failed save as done, even if nothing reads dirty now.
+      if (left.length) items = left;
+      error ||= "以上改动仍未保存到设备，请退出游戏并松开按键后重试。";
+    }
+    return "clean";
+  }
+  // Native window close (io/studio_close.hpp). A clean page answers with
+  // close-window at once; otherwise the host timeout is held first, then the
+  // user decides. The host may re-issue an ID: the latest one is answered.
+  function createCloseFlow({ call, pending, resolve, blocked = () => "", onError = () => {} }) {
+    let requestId = null,
+      active = false;
+    const reply = (op) => call(op, requestId);
+    async function decide() {
+      const reason = blocked();
+      if (reason) {
+        await reply("cancel-close");
+        throw Error(reason);
+      }
+      if (pending()) {
+        await reply("hold-close");
+        if ((await resolve()) === "cancel") {
+          await reply("cancel-close");
+          return "cancelled";
+        }
+      }
+      await reply("close-window");
+      return "closing";
+    }
+    return {
+      get active() {
+        return active;
+      },
+      async request(event) {
+        if (!Number.isInteger(event?.requestId)) return "ignored";
+        requestId = event.requestId;
+        if (active) {
+          await reply("hold-close").catch(() => {});
+          return "active";
+        }
+        active = true;
+        try {
+          return await decide();
+        } catch (e) {
+          // Stale: the host already settled this request by itself.
+          if (e?.code !== "stale-close") onError(e);
+          return "failed";
+        } finally {
+          active = false;
+        }
+      },
+    };
   }
   const NETWORK_CODES = new Set(["offline", "network", "dns", "tls", "timeout"]);
   // Offline / DNS / TLS / connect failures reveal the local channel at once.
@@ -3196,6 +3449,12 @@
     studioNotice,
     firmwareView,
     firmwareFlashCheck,
+    firmwareFlashArgs,
+    unsavedConfigChanges,
+    unsavedItems,
+    unsavedPrompt,
+    resolveUnsaved,
+    createCloseFlow,
     isNetworkError,
     updateChannelState,
     normalizeJobStatus,

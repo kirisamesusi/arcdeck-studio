@@ -1,0 +1,10 @@
+{
+  "target": "arcdeck-prime-keys-v1",
+  "target_kind": 2,
+  "cap_flags": 14,
+  "family": "0xe48bff56",
+  "flashSize": 2097152,
+  "schema": 1,
+  "version": "0.2.7",
+  "sha256": "2880f39e5c0785cf6b630f6a2a9fd5f4ef32c7bd863771941bdadecff83c67a8"
+}

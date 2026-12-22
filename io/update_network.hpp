@@ -34,6 +34,9 @@ struct UpdateCheck {
 };
 
 using DownloadProgress = std::function<void(size_t, size_t)>;
+using DownloadAttempt = std::function<void(UpdateSource, ULONGLONG, Bytes &, std::wstring &)>;
+Bytes download_from_sources(const UpdateOffer &offer, std::stop_token stop, const DownloadAttempt &fetch,
+                            const std::function<ULONGLONG()> &now, const std::function<void(DWORD)> &sleep);
 UpdateCheck check_online_update(bool force, std::stop_token stop);
 Path update_artifact_cache(const UpdateOffer &offer);
 Bytes download_update(const UpdateOffer &offer, std::stop_token stop, const DownloadProgress &progress);

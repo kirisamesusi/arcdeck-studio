@@ -1,4 +1,5 @@
 #include "studio_backend.hpp"
+#include "studio_close.hpp"
 
 #include <commctrl.h>
 #include <atomic>
@@ -29,6 +30,7 @@ constexpr UINT outgoing_message = WM_APP + 1;
 constexpr UINT file_message = WM_APP + 2;
 constexpr UINT startup_timer = 1;
 constexpr UINT health_timer = 2;
+constexpr UINT close_timer = 3;
 constexpr size_t max_request = 4 * 1024 * 1024;
 
 template<class Interface, class Fn, class... Args>
@@ -130,6 +132,8 @@ class StudioHost {
   std::optional<FileRequest> file_;
   FilePicker picker_;
   bool showing_picker_{}, closing_{};
+  CloseGuard close_guard_;
+  bool fallback_visible_{};
   std::jthread worker_;
 
   void queue(Json message, std::string checked_op = {}) {
@@ -182,12 +186,12 @@ class StudioHost {
     ready_.notify_one();
   }
 
-  void close_window(HWND hwnd) {
+  bool close_window(HWND hwnd) {
     bool pending;
     {
       std::lock_guard guard(mutex_);
       pending = file_.has_value();
-      if (updating_.load() || (!pending && busy_.load())) return;
+      if (updating_.load() || (!pending && busy_.load())) return false;
       closing_ = true;
       if (pending && !showing_picker_ && file_->operation.resume)
         file_->result = FileResult{};
@@ -195,6 +199,60 @@ class StudioHost {
     if (showing_picker_) picker_.cancel();
     else if (pending) ready_.notify_one();
     else DestroyWindow(hwnd);
+    return true;
+  }
+
+  void fallback_close() {
+    KillTimer(window_, close_timer);
+    // A second close while the front-end dialog is open may be cancelled.
+    // Keep that dialog's token valid unless the user actually exits.
+    if (!close_guard_.held()) close_guard_.reset();
+    if (updating_.load() || fallback_visible_) return;
+    fallback_visible_ = true;
+    const int choice = MessageBoxW(window_, L"仍在等待界面确认关闭。直接退出可能丢失未保存的改动，确定退出吗？",
+                                   L"ArcDeck Studio", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+    fallback_visible_ = false;
+    if (choice == IDYES && !close_window(window_))
+      MessageBoxW(window_, L"设备操作尚未完成，请等待完成后再关闭。", L"ArcDeck Studio",
+                  MB_OK | MB_ICONINFORMATION);
+  }
+
+  void request_close() {
+    if (updating_.load() || fallback_visible_) return;
+    // The file picker posts WM_CLOSE again after completing a confirmed close.
+    if (closing_ || !close_guard_.enabled || !navigated_ || smoke_) {
+      close_window(window_);
+      return;
+    }
+    if (close_guard_.held()) { fallback_close(); return; }
+    const auto id = close_guard_.request(GetTickCount64());
+    if (!id) return;
+    if (!SetTimer(window_, close_timer, CloseGuard::timeout_ms, nullptr)) { fallback_close(); return; }
+    event("close-requested", Object{{"requestId", id}});
+  }
+
+  // Executed by flush on the window thread, never inside a WebView callback.
+  void close_control(const Json &request) {
+    const auto id = request.get("id").integer(1);
+    const auto &op = request.get("op").string();
+    const auto &args = request.get("args");
+    try {
+      if (op == "close-guard") {
+        if (!args.array().empty()) throw std::runtime_error("关闭拦截无需参数");
+        close_guard_.enabled = true;
+      } else {
+        if (args.array().size() != 1 || !close_guard_.reply(args.at(0).integer(1), op == "hold-close")) {
+          error_response(id, "关闭请求已失效", "stale-close");
+          return;
+        }
+        KillTimer(window_, close_timer);
+        if (op == "close-window") {
+          if (!close_window(window_)) error_response(id, "设备操作尚未完成，请稍后重试", "busy");
+          return; // Destruction ends the transport; no success response is needed.
+        }
+      }
+      queue(Object{{"v", 1}, {"t", "res"}, {"id", id}, {"ok", true}, {"result", true}});
+    } catch (const std::exception &e) { error_response(id, e.what()); }
   }
 
   void run(std::stop_token stop) {
@@ -248,6 +306,11 @@ class StudioHost {
             if (request.get("v").integer() == 1 && request.get("t").string() == "req") {
               id = request.get("id").integer(1);
               const auto op = request.get("op").string();
+              if (op == "close-guard" || op == "hold-close" || op == "cancel-close" || op == "close-window") {
+                busy_.store(false);
+                queue(request, "close");
+                continue;
+              }
               if (op == "studio-update-start" || op == "firmware-online-flash") {
                 std::lock_guard guard(mutex_);
                 if (file_ || updating_.exchange(true))
@@ -309,6 +372,11 @@ class StudioHost {
     }
     if (!view_) return;
     for (auto &msg : messages) {
+      if (msg.checked_op == "close") {
+        close_control(msg.message);
+        if (closing_) return;
+        continue;
+      }
       // flush() runs on the UI thread: a conversion failure (e.g. invalid UTF-8
       // that slipped into a result) must become an ordinary error response for
       // that request, never an exception escaping the window procedure.
@@ -391,6 +459,18 @@ class StudioHost {
             FAILED(args->get_WebMessageAsJson(&json.value)) || json.text().size() > max_request) return S_OK;
         auto request = utf8(json.text());
         if (request.size() > max_request) return S_OK;
+        // Dispatch window-close handshake ops directly to the UI queue so a long
+        // worker call (e.g. 11s zero-drift or PRIME flash) never stalls close-guard.
+        try {
+          const auto parsed = Json::parse(request);
+          if (parsed.get("v").integer() == 1 && parsed.get("t").string() == "req") {
+            const auto &op = parsed.get("op").string();
+            if (op == "close-guard" || op == "hold-close" || op == "cancel-close" || op == "close-window") {
+              queue(parsed, "close");
+              return S_OK;
+            }
+          }
+        } catch (const std::exception &) {}
         {
           std::lock_guard guard(mutex_);
           if (incoming_.size() >= 64) return E_FAIL;
@@ -446,6 +526,10 @@ class StudioHost {
         return 0;
       }
       case WM_TIMER:
+        if (wp == close_timer) {
+          if (host->close_guard_.expired(GetTickCount64())) host->fallback_close();
+          return 0;
+        }
         if (wp == startup_timer) { host->error(L"ArcDeck Studio 初始化超时，请重新启动。"); return 0; }
         if (wp == health_timer) { host->acknowledge_ready(); return 0; }
         break;
@@ -460,7 +544,7 @@ class StudioHost {
         DestroyWindow(hwnd);
         return 0;
       case WM_CLOSE:
-        host->close_window(hwnd);
+        host->request_close();
         return 0;
       case WM_DESTROY:
         {
@@ -471,6 +555,7 @@ class StudioHost {
         host->picker_.cancel();
         KillTimer(hwnd, startup_timer);
         KillTimer(hwnd, health_timer);
+        KillTimer(hwnd, close_timer);
         PostQuitMessage(host->exit_code_);
         return 0;
       default: break;

@@ -180,7 +180,7 @@ Json StudioBackend::discovery(bool ports) {
   return Object{{"boards", std::move(boards)}, {"primes", std::move(primes)}};
 }
 
-Json StudioBackend::connect(const std::string &path) {
+Json StudioBackend::connect(const std::string &path, bool discard) {
   disconnect(false);
   const auto devices = inventory();
   const Prime *touch = nullptr;
@@ -243,7 +243,8 @@ Json StudioBackend::connect(const std::string &path) {
                               {"curvaWeakBoost", backend_ == "curva" && curva_weak_supported(capabilities_)},
                               {"curvaRebuild", backend_ == "curva" && curva_rebuild_supported(capabilities_)}}}};
     event_("connection", state);
-    if (channel_.connected()) sync_lighting(load_preferences());
+    // On a discard reconnect, read the boot policy without writing PC preferences back.
+    if (channel_.connected()) sync_lighting(discard ? Json(Object{{"lightingConfigured", false}}) : load_preferences());
     if (update_.copied && channel_.connected()) {
       const bool same = board_.serial == update_.serial && info_.get("version").string() == update_.version &&
                         kind() == update_.kind;
@@ -269,7 +270,7 @@ void StudioBackend::disconnect(bool notify) {
   } catch (const std::exception &) {}
   channel_.close();
   capabilities_ = 0;
-  extended_stream_ = false;
+  extended_stream_ = legacy_snapshot_ = false;
   optical_mask_ = 0;
   curva_map_.clear();
   curva_stream_.reset();
@@ -282,6 +283,21 @@ void StudioBackend::disconnect(bool notify) {
   lighting_pending_ = false;
   if (notify) event_("connection", Object{{"connected", false},
     {"capabilities", Object{{"curvaZoneDisable", false}}}});
+}
+
+Json StudioBackend::read_snapshot(DWORD timeout) {
+  if (!legacy_snapshot_) {
+    constexpr std::array<uint8_t, 1> sections{1};
+    try {
+      const auto data = channel_.request(2, sections, timeout);
+      legacy_snapshot_ = data.size() == 164; // Older cmd2 ignored the payload.
+      return decode_snapshot(data, capabilities_);
+    } catch (const DeviceStatus &e) {
+      if (e.status != 2) throw;
+      legacy_snapshot_ = true; // Older cmd2 rejected the payload.
+    }
+  }
+  return decode_snapshot(channel_.request(2, {}, timeout), capabilities_);
 }
 
 bool StudioBackend::game() {
@@ -306,7 +322,12 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
     return state;
   }
   if (name == "read") return decode_config(channel_.request(3));
-  if (name == "snapshot") return decode_snapshot(channel_.request(2), capabilities_);
+  if (name == "snapshot") return read_snapshot();
+  if (name == "lighting-save" || name == "delay-save" || name == "psoc-link-save") {
+    const Maintenance maintenance(channel_);
+    channel_.request(name == "lighting-save" ? 13 : name == "delay-save" ? 20 : 16, {}, 2000);
+    return true;
+  }
   if (name == "lights") { channel_.request(7, byte_array(arg, 27)); return true; }
   if (name == "maintenance") {
     const std::array<uint8_t, 1> mode{uint8_t(arg.boolean())};
@@ -417,10 +438,7 @@ Json StudioBackend::action(const std::string &name, const Json &arg) {
         else throw;
       }
       auto actual = decode_nfc_light(channel_.request(23));
-      if (busy) {
-        actual["saved"] = false;
-        actual["dirty"] = true;
-      }
+      if (busy) actual["saved"] = false; // Preserve the actual cmd23 dirty bit.
       return actual;
     } catch (const DeviceStatus &e) {
       if (e.status == 1) return Object{{"supported", false}};
@@ -530,7 +548,11 @@ Json StudioBackend::curva_touch(std::string_view name, const Json &arg) {
     const auto payload = std::span<const uint8_t>(&flags, flags ? 1 : 0);
     return decode_curva_telemetry(channel_.request(telemetry, payload, timeout), map, capabilities_);
   };
-  if (name != "curva-zero-drift") return read_status(false, 1000).status;
+  if (name != "curva-zero-drift") {
+    auto status = read_status(false, 1000).status;
+    status["dirty"] = read_snapshot().get("itoDirty");
+    return status;
+  }
 
   const bool save = optional_flag("saveRef"), rebuild = optional_flag("rebuild");
   const auto request = curva_calibration_request(capabilities_, rebuild);
@@ -1066,7 +1088,8 @@ Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::f
 #if defined(ARCDECK_TEST_BUILD) && ARCDECK_TEST_BUILD
                             {"testBuild", true},
 #endif
-                            {"rolePreflight", true}, {"bootselVerify", true}, {"onlineUpdate", true}}}};
+                            {"rolePreflight", true}, {"bootselVerify", true}, {"onlineUpdate", true},
+                            {"closeGuard", true}, {"discardFirmwareChanges", true}}}};
   if (op == "update-job-status") return online_update_.status(args.at(0).string());
   if (online_update_.running()) throw UpdateFailure("busy", "在线更新任务正在运行");
   if (op == "update-check") throw std::logic_error("update-check 必须经由异步检查通道");
@@ -1089,9 +1112,9 @@ Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::f
     if (!channel_.connected() || args.at(1).string() != serial() || !valid_serial(board_.serial) ||
         !valid_location(board_.location))
       throw UpdateFailure("device-changed", "当前连接的板卡与请求的序列号不符");
-    const FirmwareUpdateTarget target{board_, kind(), info_, prime_ ? std::optional(prime_->device()) : std::nullopt};
-    // Optional third argument is an explicit recovery request, independent of update-check.
-    const bool force_reflash = args.array().size() == 3 && args.at(2).boolean();
+    const auto [force_reflash, policy] = firmware_flash_options(args);
+    const FirmwareUpdateTarget target{board_, kind(), info_, prime_ ? std::optional(prime_->device()) : std::nullopt,
+                                      policy};
     check_firmware_offer(target, offer, online_update_.offers(), force_reflash);
     if (force_reflash && !compare_update_versions(offer.release.get("version").string(), info_.get("version").string()) &&
         !accept(window_, L"即将对 " + board_.serial + L" 重刷相同版本的固件。仅在修复设备时继续。",
@@ -1099,7 +1122,16 @@ Json StudioBackend::dispatch(std::string_view op, const Json &args, const std::f
       throw UpdateFailure("cancelled", "已取消同版本救援重刷");
     if (game() || (target.touch && prime_game_active(*target.touch)))
       throw UpdateFailure("game-running", "请先退出游戏再更新固件");
-    online_reconnect_ = board_;
+    if (policy == FirmwareConfigPolicy::saved) {
+      auto snapshot = read_snapshot();
+      if (legacy_snapshot_) {
+        snapshot["lightingDirty"] = action("lighting-read", {}).get("dirty");
+        snapshot["delayDirty"] = action("delay-read", {}).get("dirty");
+        snapshot["nfcLightDirty"] = action("nfc-light-get", {}).get("dirty");
+      }
+      require_saved_sections(snapshot);
+    }
+    online_reconnect_ = Reconnect{board_, policy == FirmwareConfigPolicy::discard};
     update_ = {};
     // The job opens its own control channel after Studio has released the COM port.
     disconnect(false);
@@ -1184,11 +1216,11 @@ void StudioBackend::tick() {
     try {
       const auto current = inventory();
       const auto board = std::ranges::find_if(current.boards, [&](const Board &candidate) {
-        return candidate.serial == wanted->serial && candidate.location == wanted->location &&
+        return candidate.serial == wanted->board.serial && candidate.location == wanted->board.location &&
                !candidate.management.empty();
       });
       if (board == current.boards.end()) disconnect();
-      else connect(utf8(board->management));
+      else connect(utf8(board->management), wanted->discard);
     } catch (const std::exception &e) { event_("fault", e.what()); }
   }
   if (prime_) try { prime_->poll(2); }
@@ -1197,7 +1229,7 @@ void StudioBackend::tick() {
   if (!channel_.connected() || now < next_snapshot_) return;
   next_snapshot_ = now + 65;
   try {
-    auto snapshot = decode_snapshot(channel_.request(2, {}, 350), capabilities_);
+    auto snapshot = read_snapshot(350);
     auto stream = channel_.take_stream();
     if (extended_stream_) {
       const auto tick = GetTickCount64();
@@ -1210,7 +1242,7 @@ void StudioBackend::tick() {
         stream.gap = true;
       }
       snapshot["curvaStream"] = curva_stream_.ingest(stream, curva_map_);
-    } else if (!stream.frames.empty() && stream.frames.back().size() == 164 &&
+    } else if (legacy_snapshot_ && !stream.frames.empty() && stream.frames.back().size() == 164 &&
                le(stream.frames.back(), 0, 4) >= snapshot.get("uptime").integer()) {
       snapshot = decode_snapshot(stream.frames.back(), capabilities_);
     }

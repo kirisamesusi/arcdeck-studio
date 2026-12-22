@@ -62,6 +62,16 @@
 //                               fallback first)
 //   &scenario=update-verify-fail / update-reconnect-timeout  firmware fault
 //   hint("update", { mode, fault, delayMs }) switches any of these live.
+//   firmware-online-flash [offerId, serial, false | { resume }, policy]:
+//   "saved" refuses while any section is dirty (code unsaved-changes);
+//   "discard" boots back to the Flash copies; no policy = legacy RAM replay.
+// Unsaved sections (cmd2 section flags; null on curva-old-fw): snapshot.dirty /
+// linkDirty / lightingDirty / delayDirty / nfcLightDirty / itoDirty.
+//   hint("unsaved", { main, link, lighting, delay, nfcLight }) marks sections
+//   as changed before this connection; hint("device-busy", true) refuses every
+//   Flash save (game running / key held), so applies stay in RAM.
+// Native window close (io/studio_close.hpp): hint("close-request") = the user
+// clicked X; `closeState` tells what the host window did.
 // Development aid only; excluded from the release package.
 (function (root) {
   "use strict";
@@ -260,7 +270,7 @@
   // Manifest-shaped entries with host offerIds; nothing is downloaded and no
   // device is written. A drill flash only changes the simulated fwVersion.
   const MOCK_FIRMWARE_VERSION = "0.2.0",
-    DRILL_STUDIO_NEXT = "0.1.0-alpha.22",
+    DRILL_STUDIO_NEXT = "0.1.0-alpha.23",
     DRILL_FIRMWARE_NEXT = "0.2.1",
     DRILL_FIRMWARE_FLOOR = "0.1.9",
     DRILL_TICK_MS = 120,
@@ -462,6 +472,7 @@
             dirty: false,
             saved: true,
           },
+          savedLight: null, // Flash copy while light.dirty (null = same as light)
           com: {
             touch: "COM20",
             lighting: "COM36",
@@ -588,6 +599,7 @@
         boot = bootFields(ito);
       return {
         mode: ito.mode,
+        dirty: itoDirty(ito),
         haveBase: ito.haveBase,
         calibrating: ito.calibrating || (boot.stage >= 1 && boot.stage <= 3),
         faultZones: [...new Set([...ito.faultZones, ...(boot.isolatedZones ?? [])])]
@@ -615,19 +627,122 @@
     function boardState() {
       const key = deviceKey();
       if (!boardStates.has(key)) {
-        const initial = { ...defaults(backend === "curva" && !oldCurvaFw), role: board()?.role || 1 };
+        const initial = { ...defaults(backend === "curva" && !oldCurvaFw), role: board()?.role || 1 },
+          delay = { buttonDelayMs: 0, touchDelayMs: 0 },
+          lighting = { lightColor: "#579bff", lightBrightness: 50 };
+        // Every section has its own RAM copy, Flash copy and dirty flag.
         boardStates.set(key, {
           config: structuredClone(initial),
           savedConfig: structuredClone(initial),
-          delay: { buttonDelayMs: 0, touchDelayMs: 0 },
-          lighting: { lightColor: "#579bff", lightBrightness: 50 },
+          dirty: false,
+          delay: { ...delay },
+          savedDelay: { ...delay },
+          delayDirty: false,
+          lighting: { ...lighting },
+          savedLighting: { ...lighting },
+          lightingDirty: false,
           psocBaud: 230400,
+          savedPsocBaud: 230400,
+          linkDirty: false,
           ito: newIto(),
           // Running RP2040 firmware; a drill flash changes only this field.
           fwVersion: MOCK_FIRMWARE_VERSION,
         });
       }
       return boardStates.get(key);
+    }
+    // ---- Unsaved sections (firmware cmd2 section flags) ----
+    // hint("device-busy"): the firmware refuses maintenance, i.e. every save.
+    let deviceBusy = false;
+    const itoDirty = (ito) =>
+      backend === "curva" && !oldCurvaFw ? ito.mode !== ito.savedMode : null;
+    function requireIdleDevice() {
+      if (deviceBusy) throw Error("设备正忙，请退出游戏并松开按键后重试");
+    }
+    function sectionFlags() {
+      const st = boardState();
+      return {
+        dirty: st.dirty,
+        linkDirty: backend === "curva" && !oldCurvaFw ? st.linkDirty : null,
+        lightingDirty: oldCurvaFw ? null : st.lightingDirty,
+        delayDirty: oldCurvaFw ? null : st.delayDirty,
+        nfcLightDirty: oldCurvaFw ? null : nfcLightOf().dirty,
+        itoDirty: itoDirty(st.ito),
+      };
+    }
+    // Lighting policy and delays: apply saves by itself unless the board is
+    // busy, then the section stays dirty until <section>-save.
+    function applySection(st, field, value) {
+      st[field] = structuredClone(value);
+      if (deviceBusy) st[field + "Dirty"] = true;
+      else saveSection(st, field);
+    }
+    const SAVED_FIELDS = { lighting: "savedLighting", delay: "savedDelay" };
+    function saveSection(st, field) {
+      requireIdleDevice();
+      st[SAVED_FIELDS[field]] = structuredClone(st[field]);
+      st[field + "Dirty"] = false;
+      return true;
+    }
+    const delayState = (st) => ({
+      supported: true,
+      saved: !st.delayDirty,
+      dirty: st.delayDirty,
+      maxDelayMs: 1000,
+      buttonDelayMs: st.delay.buttonDelayMs,
+      touchDelayMs: backend === "curva" ? st.delay.touchDelayMs : 0,
+    });
+    // Reboot after a flash: every section loads its Flash copy. Unless the
+    // user chose "discard", the host replays (and saves) the backed-up config
+    // and delays first; it never backs up the other sections.
+    function rebootBoard(key, policy) {
+      const st = boardStates.get(key),
+        nfcBoard = nfcBoards.get(key);
+      if (policy !== "discard") {
+        st.savedConfig = structuredClone(st.config);
+        st.savedDelay = { ...st.delay };
+      }
+      st.config = structuredClone(st.savedConfig);
+      st.delay = { ...st.savedDelay };
+      st.lighting = structuredClone(st.savedLighting);
+      st.psocBaud = st.savedPsocBaud;
+      st.ito.mode = st.ito.savedMode;
+      st.ito.boostOverride = {};
+      st.dirty = st.delayDirty = st.lightingDirty = st.linkDirty = false;
+      if (nfcBoard) {
+        Object.assign(nfcBoard.light, nfcBoard.savedLight, { dirty: false, saved: true });
+        nfcBoard.savedLight = null;
+      }
+    }
+    // ---- Native window close handshake (io/studio_close.hpp CloseGuard) ----
+    const windowClose = { enabled: false, sequence: 0, pending: 0, held: false, closed: false };
+    function requestClose() {
+      if (runningJob() || windowClose.closed) return; // the host ignores X while updating
+      if (!windowClose.enabled) {
+        windowClose.closed = true;
+        return;
+      }
+      if (windowClose.pending) return; // held: the real host asks natively
+      windowClose.pending = ++windowClose.sequence;
+      emit("close-requested", { requestId: windowClose.pending });
+    }
+    function closeControl(op, args) {
+      if (op === "close-guard") {
+        if (args.length) throw Error("关闭拦截无需参数");
+        windowClose.enabled = true;
+        return true;
+      }
+      if (args.length !== 1 || !args[0] || args[0] !== windowClose.pending)
+        throw Object.assign(Error("关闭请求已失效"), { code: "stale-close" });
+      windowClose.held = op === "hold-close";
+      if (windowClose.held) return true;
+      windowClose.pending = 0;
+      if (op === "close-window") {
+        if (runningJob())
+          throw Object.assign(Error("设备操作尚未完成，请稍后重试"), { code: "busy" });
+        windowClose.closed = true;
+      }
+      return true;
     }
     let reviewedCom = null,
       comTickets = 0;
@@ -693,7 +808,7 @@
       const extra = (r) => ({
         recommended: r.version === newest,
         minDowngradeVersion: DRILL_FIRMWARE_FLOOR,
-        minStudioVersion: "0.1.0-alpha.21",
+        minStudioVersion: "0.1.0-alpha.22",
       });
       const offers = list.map((r) => drillOffer("firmware", target, r, extra(r)));
       // 发布异常 drill: the running version re-published with another hash.
@@ -822,6 +937,7 @@
       // "Reconnect" = the same simulated board, now reporting the new version.
       if (current !== job.path || deviceKey() !== job.device)
         return endJob(job, false, "device-changed", "设备连接已变化，演练已中止（模拟模式未写入设备）");
+      rebootBoard(job.device, job.policy);
       boardStates.get(job.device).fwVersion = job.version;
       emit("connection", state());
       endJob(
@@ -831,7 +947,13 @@
         `演练完成：${targetLabel(job.target)} 已更新到 v${job.version} 并通过重连校验（模拟模式未写入任何设备）`,
       );
     }
-    function firmwareOnlineFlash(offerId, serial, options) {
+    // args like io/online_update.cpp firmware_flash_options: the third is the
+    // forced-reflash boolean (drill: { resume }), the fourth the policy.
+    function firmwareOnlineFlash(offerId, serial, options, policy) {
+      if (options !== undefined && typeof options !== "boolean" && typeof options?.resume !== "string")
+        throw Error("刷机参数无效");
+      if (policy !== undefined && policy !== "saved" && policy !== "discard")
+        throw Error("刷机配置选项无效");
       if (!current || touchOnly()) throw Error("请先连接带 RP2040 的 ArcDeck 设备");
       const offer = updateDrill.offers.get(offerId);
       if (!offer || offer.kind !== "firmware")
@@ -841,6 +963,10 @@
       if (serial !== info().serial) throw Error("设备序列号已变化，请重新检查更新");
       if (UI().compareVersions(offer.version, DRILL_FIRMWARE_FLOOR) === -1)
         throw Error(`低于最低可降级版本 v${DRILL_FIRMWARE_FLOOR}，已拒绝写入`);
+      if (policy === "saved" && Object.values(sectionFlags()).includes(true))
+        throw Object.assign(Error("设备仍有未保存的设置，请先保存或选择放弃改动"), {
+          code: "unsaved-changes",
+        });
       // "重试本步": resume a failed job of the same offer at its failed stage.
       const failed = updateDrill.jobs.get(options?.resume);
       const resumeFrom =
@@ -848,7 +974,7 @@
           ? failed.stageIndex
           : 0;
       boardState(); // the board record the drill will "reconnect" to
-      return startJob("firmware", offerId, offer, { path: current, device: deviceKey() }, resumeFrom);
+      return startJob("firmware", offerId, offer, { path: current, device: deviceKey(), policy }, resumeFrom);
     }
     const board = () => boards.find((b) => b.path === current);
     // Connected straight to a PRIME board (prime-touch-only or DIY pairing).
@@ -932,8 +1058,7 @@
         buttons,
         calibrated: curva,
         maintenance: false,
-        dirty: curva && !!boardState().dirty,
-        linkDirty: curva && !oldCurvaFw ? false : null,
+        ...sectionFlags(),
         game: false,
         psocOnline: curva,
         raw: rawArr,
@@ -1060,6 +1185,7 @@
       updateWaits.clear();
       reviewedCom = null;
       current = null;
+      Object.assign(windowClose, { enabled: false, pending: 0, held: false });
     }
     const unsupported = () => {
       throw Error("模拟模式不支持此操作");
@@ -1197,19 +1323,21 @@
         case "read":
           return structuredClone(st.config);
         case "apply":
+          requireIdleDevice();
           if (backend !== "curva") {
             const keep = ["threshold", "map", "psocFormat"];
             if (keep.some((k) => JSON.stringify(arg[k]) !== JSON.stringify(st.config[k])))
               throw Error("Prime Keys 不支持修改触摸阈值、映射或数据格式");
           }
           st.config = structuredClone(arg);
-          if (backend === "curva") st.dirty = true;
+          st.dirty = true;
           // Old firmware in ITO 稳星 turns the disable sentinel into an
           // always-on noise floor (the UI must notice the read-back mismatch).
           if (backend === "curva" && oldCurvaFw && st.ito.mode === 2)
             st.config.threshold = st.config.threshold.map((v) => (v === 65535 ? 65534 : v));
           return structuredClone(st.config);
         case "save": {
+          requireIdleDevice();
           const b = board();
           st.savedConfig = structuredClone(st.config);
           st.dirty = false;
@@ -1228,22 +1356,32 @@
         case "psoc-link-apply":
           if (backend !== "curva" || ![230400, 222222].includes(arg))
             throw Error("设备不支持此触摸速率");
-          st.psocBaud = arg;
+          requireIdleDevice();
+          st.psocBaud = st.savedPsocBaud = arg;
+          st.linkDirty = false;
           return { supported: true, baud: arg };
-        case "lighting-read":
-          return { supported: true, saved: true, ...structuredClone(st.lighting) };
+        case "psoc-link-save":
+          if (backend !== "curva") throw Error("当前手台没有 PSoC 触摸链路");
+          requireIdleDevice();
+          st.savedPsocBaud = st.psocBaud;
+          st.linkDirty = false;
+          return true;
         case "lighting-apply":
-          st.lighting = structuredClone(arg);
-          return { supported: true, saved: true, ...arg };
-        case "delay-read":
+          applySection(st, "lighting", arg);
+        // falls through: both reply with what the board holds now
+        case "lighting-read":
           return {
             supported: true,
-            saved: true,
-            dirty: false,
-            maxDelayMs: 1000,
-            buttonDelayMs: st.delay.buttonDelayMs,
-            touchDelayMs: backend === "curva" ? st.delay.touchDelayMs : 0,
+            ...structuredClone(st.lighting),
+            saved: !st.lightingDirty,
+            dirty: st.lightingDirty,
           };
+        case "lighting-save":
+          return saveSection(st, "lighting");
+        case "delay-save":
+          return saveSection(st, "delay");
+        case "delay-read":
+          return delayState(st);
         case "delay-apply": {
           const buttonDelayMs = arg?.buttonDelayMs ?? 0;
           const touchDelayMs = backend === "curva" ? (arg?.touchDelayMs ?? 0) : 0;
@@ -1256,14 +1394,8 @@
             touchDelayMs > 1000
           )
             throw Error("输入延迟参数无效（范围 0～1000 ms）");
-          st.delay = { buttonDelayMs, touchDelayMs };
-          return {
-            supported: true,
-            saved: true,
-            dirty: false,
-            maxDelayMs: 1000,
-            ...st.delay,
-          };
+          applySection(st, "delay", { buttonDelayMs, touchDelayMs });
+          return delayState(st);
         }
         case "maintenance":
         case "lights":
@@ -1286,6 +1418,7 @@
             (arg.save !== undefined && typeof arg.save !== "boolean")
           )
             throw Error("Curva 触摸模式参数无效");
+          requireIdleDevice();
           ito.mode = arg.mode;
           if (arg.save === true) ito.savedMode = arg.mode;
           return itoStatus(ito);
@@ -1447,6 +1580,7 @@
             arg.idleMode !== nfcLightOf().idleMode ||
             arg.sleepMinutes !== nfcLightOf().sleepMinutes
           ) {
+            nfcDevice().savedLight ??= structuredClone(nfcLightOf());
             nfcLightOf().color = color;
             nfcLightOf().brightness = arg.brightness;
             nfcLightOf().flashOnTap = arg.flashOnTap;
@@ -1458,6 +1592,9 @@
           return structuredClone(nfcLightOf());
         }
         case "nfc-light-save":
+          // Like the host: a busy board answers saved: false, never throws.
+          if (deviceBusy) return { ...structuredClone(nfcLightOf()), saved: false };
+          nfcDevice().savedLight = null;
           nfcLightOf().dirty = false;
           nfcLightOf().saved = true;
           return structuredClone(nfcLightOf());
@@ -1754,7 +1891,13 @@
           return startJob("studio", offerId, offer);
         }
         case "firmware-online-flash":
-          return firmwareOnlineFlash(args?.[0], args?.[1], args?.[2]);
+          if (args?.length > 4) throw Error("刷机参数数量无效");
+          return firmwareOnlineFlash(args?.[0], args?.[1], args?.[2], args?.[3]);
+        case "close-guard":
+        case "hold-close":
+        case "cancel-close":
+        case "close-window":
+          return closeControl(op, args ?? []);
         case "update-job-status": {
           const job = updateDrill.jobs.get(args?.[0] ?? updateDrill.active);
           if (!job) throw Error("更新任务不存在");
@@ -1765,8 +1908,15 @@
       }
     }
     const host = {
-      capabilities: { desktop: true, prime: touchPrime || diy, mock: true, rolePreflight: true },
+      capabilities: {
+        desktop: true, prime: touchPrime || diy, mock: true, rolePreflight: true,
+        closeGuard: true, discardFirmwareChanges: true,
+      },
       hidLog,
+      get closeState() {
+        const { enabled, pending, held, closed } = windowClose;
+        return { enabled, pending, held, closed };
+      },
       get lastConfigExport() {
         return lastConfigExport;
       },
@@ -1775,6 +1925,17 @@
       hint(kind, data) {
         if (kind === "press") pressed = Number.isInteger(data) ? data : null;
         if (kind === "curva-cal") curvaCal = !!data;
+        if (kind === "close-request") requestClose();
+        if (kind === "device-busy") deviceBusy = data === true;
+        if (kind === "unsaved" && data && typeof data === "object" && current && !touchOnly()) {
+          const st = boardState();
+          for (const [name, field] of [
+            ["main", "dirty"], ["link", "linkDirty"], ["lighting", "lightingDirty"], ["delay", "delayDirty"],
+          ])
+            if (typeof data[name] === "boolean") st[field] = data[name];
+          if (typeof data.nfcLight === "boolean")
+            Object.assign(nfcLightOf(), { dirty: data.nfcLight, saved: !data.nfcLight });
+        }
         if (opticalLab && optical?.selected && kind === "curva-optical") Object.assign(optical, data);
         if ((replacement || opticalLab) && kind === "curva-buttons" && inRange(data, 0, 0x3fff))
           curvaButtons = data;
