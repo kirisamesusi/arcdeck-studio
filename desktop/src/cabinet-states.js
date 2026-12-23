@@ -257,16 +257,18 @@
     },
     { dialog: true },
   );
+  define("dirty-confirm", null, false, "normal", {
+    3: hold("dirty.discard", "长按不保存继续"),
+    4: hold("dirty.confirm", "长按保存并继续"),
+    5: tap("dirty.cancel", "取消"),
+  }, { dialog: true });
   for (const [name, prefix] of [
-    ["dirty-confirm", "dirty"],
     ["com-uac-confirm", "comUac"],
     ["modal-confirm", "modal"],
   ]) {
-    const keys = confirm(prefix);
-    if (prefix === "dirty") keys[3] = tap("dirty.discard", "不保存继续");
-    define(name, null, false, "normal", keys, {
+    define(name, null, false, "normal", confirm(prefix), {
       dialog: true,
-      dangerKey: hold(prefix + ".confirm", prefix === "dirty" ? "长按保存" : "长按确认"),
+      dangerKey: hold(prefix + ".confirm", "长按确认"),
     });
   }
   define(

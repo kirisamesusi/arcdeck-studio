@@ -98,6 +98,7 @@ async function cabinetBridge() {
   const snapshot = () => js("window.__arcdeckCabinetBridge.getSnapshot()");
   const act = (expr) => js("window.__arcdeckCabinetBridge.actions." + expr);
   const initial = await snapshot();
+  assert.deepEqual(initial.dirtyItems, []);
   assert.equal(initial.functionKeys.length, 6);
   assert.deepEqual(initial.functionKeys.map((key) => key.keyName),
     await js("draft.key.slice(8, 14).map(M.keyName)"));
@@ -109,6 +110,7 @@ async function cabinetBridge() {
   assert.equal(initial.readerLighting.error, "");
   await act("setDelay('touch', 501)");
   await act("setDelay('button', -1)");
+  assert.deepEqual((await snapshot()).dirtyItems, ["按键与触摸延迟"]);
   assert.deepEqual((await snapshot()).delays, {
     touchMs: 500, buttonMs: 0, supported: true, touchSupported: true, buttonSupported: true, dirty: true, otherDirty: false,
   });
@@ -234,9 +236,16 @@ async function cabinetControls() {
     document.querySelectorAll(".cab-fn-key.is-on").length`), 0);
   await js(`document.querySelector(".cab-topbar > button").click(); __e2e.pick("settings")`);
   assert.equal(await js("__e2e.focus()"), "group");
+  assert.equal(await js(`document.querySelector(".cab-keybar + .cab-dirty-clean")?.textContent`), "✓ 当前所有设置均已保存");
   await js("__e2e.tap(2); __e2e.tap(3)");
   assert.equal(await js("__e2e.focus()"), "light.color");
-  await js("__e2e.tap(4)");
+  assert.equal(await js(`(() => {
+    const key = document.querySelector('.cab-arc-key[data-key="4"]');
+    key.focus();
+    const ok = getComputedStyle(key).outlineStyle === "none" && key.getBBox().height < 500;
+    __e2e.tap(4);
+    return ok && document.activeElement !== key;
+  })()`), true, "4 has a local bounding box and releases focus on click");
   assert.equal(await js("$('color-picker').open"), false);
   await js(`__e2e.row("light.color").querySelector(".cab-pill-opt").click()`);
   await until("$('color-picker').open", "mouse opens picker");
@@ -246,6 +255,11 @@ async function cabinetControls() {
     true;
   `);
   await until("$('unsaved-dialog').open", "native close guard above picker");
+  await until(`document.querySelector(".cab-keybar + .cab-dirty-list .cab-dirty-chip")`, "unsaved preference on the info card");
+  assert.deepEqual(await js(`[...document.querySelectorAll(".cab-dirty-chip")].map(el => el.textContent)`),
+    await js("__arcdeckCabinetBridge.getSnapshot().dirtyItems"));
+  await js("$('unsaved-discard').click()");
+  assert.equal(await js("$('unsaved-dialog').open"), true, "a click cannot discard native edits");
   assert.equal(await js("__arcdeckCabinetBridge.getSnapshot('unsaved-dialog').uiLocked"), false);
   assert.equal(await js("__arcdeckCabinetBridge.getSnapshot('color-picker').uiLocked"), true);
   await js("cabinetEmit('telemetry', {buttons: 16})");

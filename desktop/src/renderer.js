@@ -10261,8 +10261,9 @@ function askUnsaved(kind, items, error) {
   text("unsaved-title", copy.title);
   text("unsaved-count", copy.count);
   text("unsaved-summary", copy.summary);
-  text("unsaved-save", copy.save);
-  text("unsaved-discard", copy.discard);
+  const cabinet = document.documentElement.dataset.shell === "cabinet";
+  text("unsaved-save", cabinet ? "长按 4 · " + copy.save : copy.save);
+  text("unsaved-discard", cabinet ? "长按 3 · " + copy.discard : copy.discard);
   $("unsaved-list").replaceChildren(...items.map(unsavedListItem));
   setUnsavedStatus(error, error ? "error" : "");
   for (const id of UNSAVED_BUTTONS) $(id).disabled = false;
@@ -10612,6 +10613,7 @@ window.__arcdeckCabinetBridge = (() => {
     for (const zone of ctx?.isolation.zones ?? []) faults.add(zone);
     return {
       connected, backend, page, busy, dirty: dirtyCount > 0, dirtyCount,
+      dirtyItems: items.map(({ title }) => title),
       last: structuredClone(last), epoch: editEpoch, selectedZone: touchSelection,
       live: structuredClone(touchFrame), meterActive: meter.active,
       meter: meter.summary && { ...meter.summary },

@@ -19,17 +19,19 @@
   const flash = "#fw-online-flash, #enter-boot, #install-firmware, #prime-fw-flash, #fw-online-retry";
   const save = "[data-cab-save], #reader-light-save, #save-preferences";
   const guardedButton = flash + ", " + save + ", .cab-pill-action";
-  const holdRows = new Set(["light.save", "readerLight.save", "update.flashOnline", "update.installStudio"]);
+  const holdRows = new Set(["light.save", "readerLight.save", "update.flashOnline", "update.installStudio",
+    "dirty.discard", "dirty.confirm"]);
   const modal = resolve("modal-confirm");
   const dialogViews = {
     "fw-flash-confirm": resolve("firmware-confirm"),
     "studio-update-dialog": resolve("studio-confirm"),
-    "unsaved-dialog": resolve("dirty-confirm", { dangerous: true }),
+    "unsaved-dialog": resolve("dirty-confirm"),
     "color-picker": { ...modal, keys: { 5: modal.keys[5] } },
   };
   const unsavedButtons = {
     "dirty.confirm": "unsaved-save", "dirty.discard": "unsaved-discard", "dirty.cancel": "unsaved-cancel",
   };
+  const unsavedHoldKey = (id) => id === "unsaved-discard" ? 3 : id === "unsaved-save" ? 4 : 0;
   const numeric = 'input[type="number"], input[inputmode="numeric"]';
   const tools = {
     "field-check": "field-check-dialog", "latency-meter": "latency-meter",
@@ -115,7 +117,7 @@
       }
       const nextTarget = list[cursor];
       const id = rowId(nextTarget);
-      const danger = stateName === "dirty-confirm" || stateName === "modal-confirm" ||
+      const danger = stateName === "modal-confirm" ||
         holdRows.has(id) ||
         !!nextTarget?.matches(stateName === "update" ? flash : save);
       // A row can be rebuilt or shifted while a key is held.
@@ -129,7 +131,8 @@
       const { view, activeHold } = input.snapshot();
       views.renderTopBody({ ...common, gateCtx, tuneCtx, keys: view.keys });
       views.updateLiveLevels(snap);
-      renderHold(activeHold);
+      // Periodic snapshot refreshes must not clear the pointer progress between frames.
+      renderHold(activeHold ?? (mouse?.view === view ? mouse.hold : null));
       views.renderEdgeArcs(mask);
     }
     function nativePage(name) {
@@ -242,8 +245,9 @@
           else input.activateKey(key, true, now);
         } else if (elapsed >= (binding.silentMs || 0)) {
           const delay = binding.silentMs || 0;
-          hold = { kind: Number.isInteger(zone) ? "zone" : "key", key, zone, label: binding.label,
+          mouse.hold = { kind: Number.isInteger(zone) ? "zone" : "key", key, zone, label: binding.label,
             progress: (elapsed - delay) / (binding.holdMs - delay) };
+          hold = mouse.hold;
         }
       }
       if (hold || lastHold || paintedView !== current.view) renderHold(hold);
@@ -278,7 +282,7 @@
       if (!snap.dirty || (scope && acceptedDirty === scope) ||
           (scope === "delay" && snap.delays?.otherDirty === false)) return proceed();
       const previous = { name: state(), cursor, groupIndex, phase };
-      pending = { reason: reason + "前还有改动未保存。可长按 4 保存，按 3 不保存继续，按 5 取消。",
+      pending = { reason: reason + "前还有改动未保存。",
         proceed, previous, scope };
       go("dirty-confirm");
     }
@@ -860,7 +864,7 @@
       if (action === "delay.exit") return input.activateKey(5);
       // Only a completed key or pointer hold may dispatch these rows.
       if (holdRows.has(action)) return;
-      if (["sticky.reset", "dirty.confirm", "zeroDrift.confirm", "autoCal.confirm", "delay.meter",
+      if (["sticky.reset", "zeroDrift.confirm", "autoCal.confirm", "delay.meter",
            "delay.reset", "delay.save", "delay.applyRecommended"].includes(action))
         return input.activateKey(4);
       dispatch(action, data);
@@ -877,10 +881,13 @@
     }
     let consumed;
     function pointerDown(event) {
-      if (event.button !== 0 || !event.isPrimary || locked) return;
+      if (event.button !== 0 || !event.isPrimary || (locked && overlay !== "unsaved-dialog")) return;
       consumed = null;
       const element = event.target.closest(".cab-arc-key, button, #topology .sensor");
       if (disabled(element)) return;
+      // A native unsaved prompt can open inside a locked save/exit operation.
+      const nativeKey = unsavedHoldKey(element.id);
+      if (nativeKey && overlay !== "unsaved-dialog") return;
       if (element.matches("#topology .sensor") && state() === "overview") {
         if (!snap.connected || input.snapshot().uiLock || !input.snapshot().foreground) return;
         mouse = { element, zone: Number(element.dataset.index), start: performance.now(),
@@ -889,7 +896,7 @@
       }
       const control = element.matches(guardedButton);
       if (control) pickControl(element);
-      const key = Number(element.dataset.key || (control ? 4 : 0));
+      const key = nativeKey || Number(element.dataset.key || (control ? 4 : 0));
       const { view, foreground, lockUntil } = input.snapshot();
       const binding = view.keys[key];
       if (!binding?.holdMs || !foreground || performance.now() < lockUntil) return;
@@ -898,7 +905,7 @@
     function captureClick(event) {
       const el = event.target.closest("button, select, input, summary, .cab-arc-key, #topology .sensor");
       if (!el || el === allowedClick) return;
-      if (el === consumed || (locked && el.closest(".cab-circle, .cab-top"))) {
+      if (unsavedHoldKey(el.id) || el === consumed || (locked && el.closest(".cab-circle, .cab-top"))) {
         consumed = null;
         event.preventDefault();
         event.stopImmediatePropagation();

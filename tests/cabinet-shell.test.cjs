@@ -183,6 +183,7 @@ function tileDOM(onUiAction) {
     children = [];
     dataset = {};
     attrs = new Map();
+    style = { setProperty() {} };
     classes = new Set();
     classList = { toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name) };
     setAttribute(name, value) {
@@ -191,6 +192,7 @@ function tileDOM(onUiAction) {
     }
     getAttribute(name) { return this.attrs.get(name); }
     removeAttribute(name) { this.attrs.delete(name); }
+    toggleAttribute(name, on) { if (on) this.setAttribute(name, ""); else this.removeAttribute(name); }
     addEventListener(name, fn) { this[name] = fn; }
     append(...children) {
       for (const child of children) {
@@ -228,6 +230,51 @@ function tileDOM(onUiAction) {
   }
   return { ...dom, buttons, paint };
 }
+
+test("all arc fills stay inside local viewports, including the lower 4 and 5 keys", () => {
+  const dom = tileDOM();
+  dom.renderArcKeys(states.resolve("settings"));
+  const plates = dom.elements.circle.querySelectorAll(".cab-arc-key");
+  assert.equal(plates.length, 8);
+  for (const plate of plates) {
+    const [fill] = plate.querySelectorAll(".cab-arc-fill");
+    const svg = fill.parentElement;
+    const [x, y, w, h] = ["x", "y", "width", "height"].map((attr) => Number(svg.getAttribute(attr)));
+    assert.ok(x > 0 && y > 0 && w < 500 && h < 500);
+    assert.equal(svg.getAttribute("viewBox"), `0 0 ${w} ${h}`);
+    assert.equal(Number(fill.getAttribute("width")), w);
+    assert.equal(Number(fill.getAttribute("height")), h);
+    const mid = Number(plate.getAttribute("data-key")) * 45 - 22.5;
+    for (const angle of [mid - 18, mid, mid + 18]) {
+      for (const r of [634, 680]) {
+        const px = 710 + r * Math.sin(angle * Math.PI / 180);
+        const py = 710 - r * Math.cos(angle * Math.PI / 180);
+        assert.ok(x < px && px < x + w && y < py && py < y + h);
+      }
+    }
+  }
+  assert.match(css, /\.cab-arc-key:focus,\s*html\[data-shell="cabinet"\] \.cab-arc-key:focus-visible\s*\{\s*outline: none/);
+});
+
+test("info cards list each dirty title after the keybar, and only show clean when connected", () => {
+  const dom = tileDOM();
+  const top = dom.elements.top;
+  const dirtyItems = ["触摸灵敏度", "灯光设置"];
+  for (const stateName of ["menu", "calibration", "delay-config", "settings", "reader", "update", "advanced", "dirty-confirm"]) {
+    dom.renderTopBody({ stateName, snapshot: { connected: true, dirtyItems } });
+    const [list] = top.querySelectorAll(".cab-dirty-list");
+    assert.ok(list.parentElement.children.at(-2).classes.has("cab-keybar"));
+    assert.equal(list.querySelectorAll(".cab-dirty-label")[0].textContent, "未保存的设置");
+    assert.deepEqual(list.querySelectorAll(".cab-dirty-chip").map((el) => el.textContent), dirtyItems);
+    assert.match(list.querySelectorAll(".cab-dirty-hint")[0].textContent, /长按 4 键 2\.5s 写入设备/);
+    assert.equal(top.querySelectorAll(".cab-dirty-clean").length, 0);
+  }
+  dom.renderTopBody({ stateName: "menu", snapshot: { connected: true, dirtyItems: [] } });
+  assert.equal(top.querySelectorAll(".cab-dirty-list").length, 0);
+  assert.equal(top.querySelectorAll(".cab-dirty-clean")[0].textContent, "✓ 当前所有设置均已保存");
+  dom.renderTopBody({ stateName: "menu", snapshot: { connected: false, dirtyItems: [] } });
+  assert.equal(top.querySelectorAll(".cab-dirty-clean").length, 0);
+});
 
 // Exercise the real controller and input engine with a deterministic clock.
 // The DOM boundary records each actual listener, cancellation and view call.
@@ -299,7 +346,8 @@ function mount({ withTiles = false } = {}) {
       if (withTiles) tiles = tileDOM(onUiAction);
       return {
         elements: { content: { contains: () => true } },
-        applyGeometry: noop, renderTopBar: noop, renderArcKeys: noop, renderZoneHoldRing: noop,
+        applyGeometry: noop, renderTopBar({ activeHold }) { state.activeHold = activeHold; },
+        renderArcKeys: noop, renderZoneHoldRing: noop,
         renderEdgeArcs: noop, renderTopBody: noop, updateLiveLevels(s) { state.liveKeys = s.functionKeys; },
         renderCircleContent(ctx) { state = ctx; tiles?.paint(ctx); },
         resolveTileFromZones: (zones, regions) => tiles.resolveTileFromZones(zones, regions),
@@ -317,6 +365,11 @@ function mount({ withTiles = false } = {}) {
   enter({ shell: "cabinet" });
   return {
     document, window, frames, calls, listeners, snap, controls, node, receive, click, actions, tiles,
+    pointer(type, target) {
+      const event = new Event(type, { cancelable: true });
+      Object.defineProperty(event, "target", { value: target });
+      return document.dispatchEvent(Object.assign(event, { button: 0, isPrimary: true }));
+    },
     touch(...zones) { receive("telemetry", { active: Array.from({ length: 34 }, (_, i) => zones.includes(i)) }); },
     tick(ms) {
       const [[id, frame]] = frames;
@@ -452,6 +505,23 @@ test("old, faulty and disabled contacts never leak into a menu vote", () => {
   m.tap(8, 15, 9);
   assert.equal(m.state().cursor, 2);
   m.exit();
+});
+
+test("release rechecks device and safety flags even before the next scheduled refresh", () => {
+  for (const change of [
+    { faultZones: [8] }, { disabledZones: [8] }, { uiLocked: true },
+    { connected: false }, { backend: "prime-keys-only" }, { epoch: 2 },
+  ]) {
+    const m = menu();
+    m.key(3);
+    m.touch(8);
+    m.tick(30);
+    Object.assign(m.snap, change);
+    m.touch();
+    assert.equal(m.state().stateName, "menu");
+    assert.equal(m.state().cursor, 1);
+    m.exit();
+  }
 });
 
 test("a held tile loses its pressed class immediately on blur, expiry, UI lock or navigation", async () => {
@@ -592,6 +662,64 @@ test("a shrinking form keeps the highlighted target actionable", async () => {
   m.key(4);
   assert.deepEqual(m.calls, ["first"]);
   m.exit();
+});
+
+test("discard card clicks and short mouse holds cannot advance, a full hold advances once", async () => {
+  const m = mount();
+  m.snap.dirty = true;
+  m.actions.exitCabinetMode = () => m.calls.push("exit");
+  m.click("win.exit");
+  const card = tileDOM(m.click);
+  card.renderCircleContent(m.state());
+  const [row] = card.elements.content.querySelectorAll(".cab-align-readout");
+  const button = row.children[1];
+  assert.equal(button.textContent, "长按不保存继续");
+  assert.match(row.parentElement.children[1].textContent, /可长按 4 保存，长按 3 不保存继续，按 5 取消/);
+  button.click();
+  m.key(3);
+  const el = m.node("discard");
+  el.dataset.key = button.getAttribute("data-key");
+  m.pointer("pointerdown", el);
+  m.tick(2499);
+  assert.equal(m.state().activeHold.key, 3);
+  assert.equal(m.state().activeHold.progress, 2499 / 2500);
+  m.pointer("pointerup", el);
+  button.click();
+  m.tick(1);
+  assert.equal(m.state().stateName, "dirty-confirm");
+  assert.deepEqual(m.calls, []);
+  m.pointer("pointerdown", el);
+  m.tick(1250);
+  await Promise.resolve();
+  assert.equal(m.state().activeHold.progress, 0.5, "periodic snapshot keeps the pointer progress visible");
+  m.tick(1249);
+  assert.deepEqual(m.calls, []);
+  m.tick(1);
+  m.pointer("pointerup", el);
+  assert.equal(m.pointer("click", el), false);
+  assert.deepEqual(m.calls, ["exit"]);
+  m.exit();
+});
+
+test("native unsaved buttons block direct clicks and share the hold timer with their keys", async () => {
+  for (const [id, key] of [["unsaved-discard", 3], ["unsaved-save", 4]]) {
+    const m = mount();
+    const el = m.node(id);
+    m.node("unsaved-dialog").open = true;
+    m.receive("state");
+    await Promise.resolve();
+    assert.equal(m.pointer("click", el), false);
+    m.pointer("pointerdown", el);
+    m.tick(2499);
+    assert.equal(m.state().activeHold.key, key);
+    m.pointer("pointercancel", el);
+    m.tick(1);
+    assert.deepEqual(m.calls, []);
+    m.pointer("pointerdown", el);
+    m.tick(2500);
+    assert.deepEqual(m.calls, [id]);
+    m.exit();
+  }
 });
 
 test("save and exit chains exactly once, only after a successful write on the same connection", async () => {
@@ -754,7 +882,7 @@ test("native unsaved choices own the keys above firmware and restore the underly
     await Promise.resolve();
     m.node("unsaved-" + choice).click = () => { unsaved.open = false; m.calls.push(choice); };
     m.hold(null, 2400, mask);
-    if (choice === "save") {
+    if (choice !== "cancel") {
       assert.deepEqual(m.calls, []);
       m.hold(null, 0, mask);
     }
@@ -818,6 +946,10 @@ test("delay writes and calibration check new dirty edits before starting", async
   m.hold(null, 0);
   m.hold(null, 2500, 8);
   m.key(3);
+  assert.equal(m.state().stateName, "dirty-confirm");
+  assert.deepEqual(m.calls, []);
+  m.hold(null, 0);
+  m.hold(null, 2500, 4);
   assert.deepEqual(m.calls, ["save"]);
   m.key(5);
   m.snap.dirty = false;

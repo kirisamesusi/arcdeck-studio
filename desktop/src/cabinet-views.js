@@ -62,7 +62,7 @@
   const EFFECTS = [["solid", "单色"], ["breathe", "呼吸"], ["gradient", "渐变"]];
   const TIMEOUTS = [1, 3, 5, 10, 30].map((n) => [n, n + "分"]);
   const POLLS = [["auto", "自动识别"], ["felica", "优先 FeliCa"], ["typea", "优先 Type-A"]];
-  const HOLD = "长按 4 键 2.5s"; // every holdRows entry of cabinet-shell.js
+  const HOLD = "长按 4 键 2.5s";
   const COM_PORTS = [["com-touch", "触摸"], ["com-lighting", "灯光"], ["com-management", "管理"], ["com-nfc", "读卡器"]];
   const CONFIRM = {
     "auto-cal-confirm": {
@@ -85,7 +85,7 @@
     },
     "dirty-confirm": {
       title: "还有改动没保存",
-      text: "继续操作前请确认，未写入设备的改动会在断电后丢失。",
+      text: "可长按 4 保存，长按 3 不保存继续，按 5 取消。",
       yes: ["dirty.confirm", "长按保存并继续"],
       no: ["dirty.cancel", "取消"],
     },
@@ -461,17 +461,27 @@
       setText(tune.release, "释放 " + release);
       setBar(tune.bar, "--t", (value || 0) / tune.scale);
     }
-    function renderInfo(ctx = {}, keys) {
+    function dirtyStatus({ dirtyItems, connected }) {
+      if (!dirtyItems?.length)
+        return connected ? div("cab-dirty-clean", "✓ 当前所有设置均已保存") : null;
+      return div("cab-dirty-list",
+        h("strong", { class: "cab-dirty-label" }, "未保存的设置"),
+        ...dirtyItems.map((title) => h("span", { class: "cab-dirty-chip" }, title)),
+        h("span", { class: "cab-dirty-hint" }, "在保存确认页长按 4 键 2.5s 写入设备"));
+    }
+    function renderInfo(ctx, keys, snapshot) {
       const [title, text] = INFO[state] ?? ["ArcDeck", ""];
       const native = state === "zero-drift-result" ? $("curva-zd-result-text")?.textContent.trim() : "";
       const rows = Array.isArray(ctx.rows) ? ctx.rows : [];
+      const status = dirtyStatus(snapshot);
       infoPanel.replaceChildren(
         h("p", { class: "cab-caption" }, "ArcDeck 机台模式"),
         h("h1", { class: "cab-zone-name" }, ctx.title || title),
         h("p", { class: "cab-caption" }, ctx.text || native || text),
         h("dl", { class: "cab-facts" }, ...rows.map(([k, v]) =>
           h("div", {}, h("dt", {}, String(k)), h("dd", {}, String(v ?? "—"))))),
-        ...(Object.keys(keys ?? States?.STATES[state]?.keys ?? {}).length ? [keybar(state, keys)] : []));
+        ...(Object.keys(keys ?? States?.STATES[state]?.keys ?? {}).length ? [keybar(state, keys)] : []),
+        ...(status ? [status] : []));
     }
     function renderTopBody({ stateName, snapshot = {}, tuneCtx, gateCtx, calCtx, keys } = {}) {
       menuButton.hidden = stateName !== "overview";
@@ -504,7 +514,7 @@
         if (!frozen) renderOverview(snapshot);
       }
       else if (state === "tune") renderTune(snapshot, tuneCtx);
-      else renderInfo(gateCtx || calCtx || {}, keys);
+      else renderInfo(gateCtx || calCtx || {}, keys, snapshot);
 
     }
 
@@ -528,10 +538,14 @@
       const dir = mid > 90 && mid < 270 ? -1 : 1; // keep lower labels upright
       const danger = !!binding.hold && !binding.tap;
       const d = `M ${at(634, mid - 18)} ${arc(634, mid - 18, mid + 18)} L ${at(680, mid + 18)} ${arc(680, mid + 18, mid - 18)} Z`;
-      // No plate crosses an axis, so its corners are its horizontal extent.
-      const xs = [634, 680].flatMap((r) => [mid - 18, mid + 18].map((a) => Number.parseFloat(at(r, a))));
+      // Keep the progress viewport within this plate, including its 4px stroke.
+      const points = [634, 680].flatMap((r) => [mid - 18, mid, mid + 18].map((a) => at(r, a).split(" ").map(Number)));
+      const xs = points.map(([x]) => x);
+      const ys = points.map(([, y]) => y);
       const x = Math.min(...xs) - 2;
+      const y = Math.min(...ys) - 2;
       const w = Math.max(...xs) + 2 - x;
+      const h = Math.max(...ys) + 2 - y;
       const [nx, ny] = at(657, mid - dir * 14.5).split(" ");
       const labelR = dir > 0 ? 650 : 664;
       const path = s("path", {
@@ -541,19 +555,21 @@
       const go = act("arc.click", { key });
       const g = s("g", {
         class: "cab-arc-key", "data-key": key, "data-danger": danger ? "true" : null,
-        role: "button", tabindex: 0, "aria-label": key + " 键：" + binding.label, onclick: go,
+        role: "button", tabindex: 0, "aria-label": key + " 键：" + binding.label,
+        onclick: () => { g.blur(); go(); },
       },
       path,
       s("clipPath", { id: "cab-clip-" + key }, s("path", { d })),
       // The nested viewport gives .cab-arc-fill's scaleX() a local left edge.
       s("g", { "clip-path": `url(#cab-clip-${key})`, "pointer-events": "none" },
-        s("svg", { x, y: 0, width: w, height: 1420, viewBox: `0 0 ${w} 1420` },
-          s("rect", { class: "cab-arc-fill", width: w, height: 1420, fill: "var(--yellow)" }))),
+        s("svg", { x, y, width: w, height: h, viewBox: `0 0 ${w} ${h}` },
+          s("rect", { class: "cab-arc-fill", width: w, height: h, fill: "var(--yellow)" }))),
       s("circle", { cx: nx, cy: ny, r: 17, fill: "none", stroke: "currentColor", "stroke-width": 3 }),
       s("text", { class: "cab-arc-no", x: nx, y: ny, dy: "0.35em", "text-anchor": "middle", fill: "currentColor" }, String(key)),
       s("path", { id: "cab-label-" + key, fill: "none", d: `M ${at(labelR, mid - dir * 11)} ${arc(labelR, mid - dir * 11, mid + dir * 17)}` }),
       s("text", { class: "cab-arc-label", "text-anchor": "middle", fill: "currentColor" },
         s("textPath", { href: "#cab-label-" + key, startOffset: "50%" }, binding.label)));
+      g.addEventListener("mousedown", (event) => event.preventDefault());
       g.addEventListener("keydown", (event) => {
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
@@ -678,14 +694,14 @@
         div("cab-pill-seg", ...labels.map((label, index) =>
           button(label, act(action, { group: index, index }), "cab-pill-opt",
             { "aria-pressed": String(index === group), "data-cab-group": index }))));
-    function confirmBody(name, extra, pending) {
+    function confirmBody(name, prefix, pending) {
       const def = CONFIRM[name];
       return [
         h(name === "sticky-alert" ? "h2" : "strong", {}, def.title),
-        h("p", {}, extra || def.text),
+        h("p", {}, (prefix || "") + def.text),
         div("cab-align-readout",
           button(pending ? "等待 Windows 授权…" : def.yes[1], act(def.yes[0]), "primary", { disabled: pending, "data-key": 4 }),
-          name === "dirty-confirm" ? button("不保存继续", act("dirty.discard")) : null,
+          name === "dirty-confirm" ? button("长按不保存继续", act("dirty.discard"), null, { "data-key": 3 }) : null,
           button(def.no[1], act(def.no[0]), null, { disabled: pending })),
       ];
     }
@@ -1182,7 +1198,7 @@
       alertCard.hidden = alertKey === null;
       if (alertKey !== null && alertCard.dataset.zone !== alertKey) {
         alertCard.dataset.zone = alertKey;
-        alertCard.replaceChildren(...confirmBody(name, (sticky ?? "有分区") + " " + CONFIRM[name].text));
+        alertCard.replaceChildren(...confirmBody(name, (sticky ?? "有分区") + " "));
       }
       const gate = /-(wait|sampling)$/.exec(name)?.[1];
       hintStrip.hidden = !gate;

@@ -690,6 +690,42 @@ html[data-shell="cabinet"] .cab-key-no {
   font: 600 19px/1 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
 }
 
+html[data-shell="cabinet"] .cab-dirty-list,
+html[data-shell="cabinet"] .cab-dirty-clean {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 3px solid var(--cab-line);
+  border-radius: 20px;
+  background: var(--ad-tint-lavender);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  font: 700 18px/1.4 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+html[data-shell="cabinet"] .cab-dirty-label,
+html[data-shell="cabinet"] .cab-dirty-chip {
+  padding: 5px 14px;
+  border: 3px solid var(--cab-candy-line);
+  border-radius: 999px;
+  background: var(--pink);
+  color: var(--cab-candy-ink);
+  box-shadow: 2px 2px 0 var(--cab-shadow);
+}
+html[data-shell="cabinet"] .cab-dirty-chip {
+  background: var(--yellow);
+}
+html[data-shell="cabinet"] .cab-dirty-chip:nth-of-type(even) {
+  background: var(--sky);
+}
+html[data-shell="cabinet"] .cab-dirty-hint {
+  margin-left: auto;
+}
+html[data-shell="cabinet"] .cab-dirty-clean {
+  justify-content: center;
+  background: var(--ad-tint-mint);
+}
+
 /* ==================== DIALOGS ====================
    #cab-weight matches nothing: inside :is() it lifts these rules to id
    specificity, above style.css's #curva-zero-drift-dialog portrait margins. */
@@ -1507,7 +1543,7 @@ html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"],
 html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"]:hover:not(:disabled) {
   z-index: 3;
   outline: none; /* the double ring replaces it */
-  box-shadow: 0 0 0 4px var(--cab-ring-gap), 0 0 0 11px var(--cab-ring), 12px 12px 0 var(--cab-shadow);
+  box-shadow: 0 0 0 4px var(--cab-ring-gap), 0 0 0 11px var(--cab-ring), 16px 16px 0 var(--cab-shadow);
   transform: translate(-4px, -6px) scale(1.045);
 }
 html[data-shell="cabinet"] .cab-menu-tile:active:not(:disabled) {
@@ -1617,6 +1653,14 @@ html[data-shell="cabinet"] .cab-arc-key {
   color: var(--cab-candy-ink);
   cursor: pointer;
   pointer-events: auto;
+}
+html[data-shell="cabinet"] .cab-arc-key:focus,
+html[data-shell="cabinet"] .cab-arc-key:focus-visible {
+  outline: none;
+}
+html[data-shell="cabinet"] .cab-arc-key:focus-visible > path:first-child {
+  stroke: var(--cab-ring);
+  stroke-width: 7;
 }
 html[data-shell="cabinet"][data-cab-arc="overlay"] .cab-arc-key {
   --ah: 56px;

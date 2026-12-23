@@ -621,12 +621,38 @@ test("meter result selection preserves the lock and separates preview from writi
   assert.deepEqual(r.actions(), ["delay.save", "latency.apply", "delay.applyRecommended"]);
 });
 
+test("dirty choices require a fresh 2500 ms hold on both the card and the native overlay", () => {
+  for (const overlay of [false, true]) {
+    for (const [key, action, label] of [
+      [3, "dirty.discard", "长按不保存继续"],
+      [4, "dirty.confirm", "长按保存并继续"],
+    ]) {
+      const r = replay(overlay ? "menu" : "dirty-confirm");
+      if (overlay) r.input.setDialogView(States.resolve("dirty-confirm"));
+      assert.deepEqual(r.snapshot().view.keys[key], { hold: action, holdMs: 2500, label });
+      r.input.activateKey(key);
+      r.frame([key]);
+      r.until(2499);
+      assert.equal(r.hold().progress, 2499 / 2500);
+      r.frame([]);
+      assert.equal(r.hold(), null);
+      r.frame([key]);
+      r.until(4998);
+      assert.deepEqual(r.actions(), []);
+      r.until(4999);
+      assert.deepEqual(r.actions(), [action]);
+      r.until(7600);
+      r.frame([]);
+      assert.deepEqual(r.actions(), [action]);
+    }
+  }
+});
+
 test("dangerous confirmations replace taps in both input and legends", () => {
   for (const state of [
     "settings",
     "reader",
     "update",
-    "dirty-confirm",
     "com-uac-confirm",
     "modal-confirm",
   ]) {
