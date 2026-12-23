@@ -13,7 +13,7 @@
 1. **一个视觉系统，两套色板**：Candy Pop（亮色，默认）与 Cozy Candy Dark（`html[data-theme="dark"]`）。所有新组件必须同时交付两套主题样式。
 2. **一套数据口径**：Curva 面向用户的灵敏度 / 阈值 / 按压读数一律 `1~999`；原始阈值和 `65535` 永不出现在 UI 上。
 3. **一张能力矩阵**：按后端隔离 DOM 使用 `data-cap` + `capabilities.js`。设备能力与运行状态参与计算 token 或控件可用性。
-4. **两种屏幕形态**：横屏桌面窗口 + 9:16 竖屏机台（底部物理圆盘、中段物理挡板）。任何页面改动必须在两种形态下都验收。
+4. **两种屏幕形态**：横屏桌面窗口 + 9:16 竖屏机台（底部物理圆盘、中段物理挡板）。任何页面改动必须在两种形态下都验收；竖屏机台全屏模式的架构、状态机、8 键规范与避坑红线以 [CABINET_PORTRAIT_ARCHITECTURE.md](CABINET_PORTRAIT_ARCHITECTURE.md) 为准。
 5. **CSP 不放宽**：`index.html` 的 CSP 为 `default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; …`。禁止内联 `<script>` / `<style>`、禁止外链字体与 CDN；动态样式只能通过 `element.style.setProperty()` 写 CSS 变量或切换 class / attribute。
 
 ---
