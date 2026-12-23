@@ -5,6 +5,7 @@
 #include <bit>
 #include <charconv>
 #include <cstdio>
+#include <mutex>
 #include <set>
 #include <sstream>
 
@@ -414,6 +415,73 @@ Json preferences(const Json &value) {
   result.get("lightingConfigured").boolean();
   static_cast<void>(encode_lighting(result));
   return result;
+}
+
+namespace {
+std::mutex &preferences_mutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+Path existing_preferences_path() {
+  auto file = app_data() / L"preferences.json";
+  const auto roaming = environment(L"APPDATA");
+  if (!std::filesystem::exists(file) && !roaming.empty())
+    file = Path(roaming) / L"ArcDeck Studio" / L"preferences.json";
+  return file;
+}
+
+Json read_raw_preferences(bool throw_on_corrupt = false) {
+  const auto file = existing_preferences_path();
+  if (!std::filesystem::exists(file)) return Object{};
+  try {
+    auto parsed = Json::parse(file_text(file, 32768));
+    static_cast<void>(parsed.object());
+    return parsed;
+  } catch (const std::exception &) {
+    if (throw_on_corrupt) throw;
+    return Object{};
+  }
+}
+}
+
+Json load_preferences_file() {
+  std::lock_guard guard(preferences_mutex());
+  try {
+    const auto file = existing_preferences_path();
+    if (!std::filesystem::exists(file)) return preferences();
+    auto saved = Json::parse(file_text(file, 32768));
+    if (saved.get("lightingConfigured").null()) saved["lightingConfigured"] = true;
+    return preferences(saved);
+  } catch (const std::exception &) { return preferences(); }
+}
+
+void save_preferences_file(const Json &prefs) {
+  std::lock_guard guard(preferences_mutex());
+  auto out = prefs;
+  const auto existing = read_raw_preferences(false);
+  if (!existing.get("cabinetMode").null()) out["cabinetMode"] = existing.get("cabinetMode");
+  std::filesystem::create_directories(app_data());
+  write_text_atomic(app_data() / L"preferences.json", out.dump() + "\n");
+}
+
+CabinetModePref load_cabinet_mode_file() {
+  std::lock_guard guard(preferences_mutex());
+  return parse_cabinet_mode(read_raw_preferences(false));
+}
+
+void save_cabinet_mode_file(const CabinetModePref &pref) {
+  std::lock_guard guard(preferences_mutex());
+  auto existing = read_raw_preferences(true);
+  if (existing.object().empty()) {
+    existing = preferences();
+  } else {
+    if (existing.get("lightingConfigured").null()) existing["lightingConfigured"] = true;
+    existing = preferences(existing);
+  }
+  existing["cabinetMode"] = serialize_cabinet_mode(pref);
+  std::filesystem::create_directories(app_data());
+  write_text_atomic(app_data() / L"preferences.json", existing.dump() + "\n");
 }
 
 Bytes encode_lighting(const Json &prefs) {

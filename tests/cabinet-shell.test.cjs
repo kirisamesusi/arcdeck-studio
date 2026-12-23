@@ -1112,3 +1112,16 @@ test("delay-config routes by row identity and requires a fresh 2500 ms hold afte
   assert.deepEqual(m.calls, ["save", "reset"]);
   m.exit();
 });
+
+test("package-release.mjs bundles all cabinet frontend assets", () => {
+  const pkg = fs.readFileSync(path.join(__dirname, "../scripts/package-release.mjs"), "utf8");
+  for (const asset of [
+    "cabinet.css",
+    "cabinet-states.js",
+    "cabinet-input.js",
+    "cabinet-views.js",
+    "cabinet-shell.js",
+  ]) {
+    assert.ok(pkg.includes(`"${asset}"`), `package-release.mjs must bundle ${asset}`);
+  }
+});

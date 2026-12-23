@@ -1,6 +1,7 @@
 #pragma once
 
 #include "firmware_image.hpp"
+#include "studio_layout.hpp"
 
 namespace arcdeck {
 
@@ -38,6 +39,10 @@ Array decode_curva_samples(std::span<const uint8_t> bytes, const Array &map);
 CurvaTouchTelemetry decode_curva_telemetry(std::span<const uint8_t> bytes, const Array &map,
                                            uint32_t capabilities = 0);
 Json preferences(const Json &value = {});
+Json load_preferences_file();
+void save_preferences_file(const Json &prefs);
+CabinetModePref load_cabinet_mode_file();
+void save_cabinet_mode_file(const CabinetModePref &pref);
 Bytes encode_lighting(const Json &prefs);
 Json decode_lighting(std::span<const uint8_t> data);
 Json unsupported_nfc_status();

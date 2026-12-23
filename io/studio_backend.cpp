@@ -64,22 +64,9 @@ public:
   ~BindingLock() { ReleaseMutex(mutex_); }
 };
 
-Json load_preferences() {
-  try {
-    auto file = app_data() / L"preferences.json";
-    const auto roaming = environment(L"APPDATA");
-    if (!std::filesystem::exists(file) && !roaming.empty())
-      file = Path(roaming) / L"ArcDeck Studio" / L"preferences.json";
-    auto saved = Json::parse(file_text(file, 32768));
-    if (saved.get("lightingConfigured").null()) saved["lightingConfigured"] = true;
-    return preferences(saved);
-  } catch (const std::exception &) { return preferences(); }
-}
+Json load_preferences() { return load_preferences_file(); }
 
-void save_preferences(const Json &prefs) {
-  std::filesystem::create_directories(app_data());
-  write_text_atomic(app_data() / L"preferences.json", prefs.dump() + "\n");
-}
+void save_preferences(const Json &prefs) { save_preferences_file(prefs); }
 
 Json current_ports(const Json &scan, const Board &board, bool require_touch = true) {
   const auto parent = std::wstring(L"USB\\VID_AFF1&PID_") + (board.role == 1 ? L"52A5\\" : L"52A6\\") + board.serial;

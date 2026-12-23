@@ -83,6 +83,57 @@ void test_close_guard() {
   assert(guard.reply(guard.request(61000), false));
 }
 
+void test_cabinet_layout() {
+  assert(std::abs(portrait_zoom(1920, 1080) - 1.0) < 1e-9);
+  assert(std::abs(portrait_zoom(1080, 1920) - 0.75) < 1e-9);
+  assert(std::abs(portrait_zoom(1440, 2560) - 1.0) < 1e-9);
+  assert(std::abs(portrait_zoom(720, 1280) - 0.5) < 1e-9);
+
+  const RectDip screen{0, 0, 1080, 1920};
+  const auto geom = cabinet_geometry(screen, screen, 0.75, true);
+  assert(!geom.null());
+  assert(std::abs(geom.get("diameter").number() - 1440.0) < 1e-6);
+  assert(std::abs(geom.get("x").number() - 720.0) < 1e-6);
+  assert(std::abs(geom.get("bottom").number() - 0.0) < 1e-6);
+  assert(geom.get("topVisibleH").integer() == 625);
+  assert(geom.get("beamTop").integer() == 625);
+  assert(geom.get("beamBottom").integer() == 1126);
+  assert(cabinet_geometry({0, 0, 1920, 1080}, {0, 0, 1920, 1080}, 1.0, true).null());
+  assert(cabinet_geometry(screen, screen, 0.75, false).null());
+
+  CabinetModePref pref{true, DisplaySignature{"\\\\.\\DISPLAY2", "MONITOR\\TCL43", 1080, 1920, true}};
+  const auto roundtrip = parse_cabinet_mode(Object{{"cabinetMode", serialize_cabinet_mode(pref)}});
+  assert(roundtrip.enabled && roundtrip.display && roundtrip.display->device == "\\\\.\\DISPLAY2");
+  assert(roundtrip.display->label == "MONITOR\\TCL43" && roundtrip.display->width == 1080);
+
+  const std::vector<DisplayMetrics> displays{
+    {{"\\\\.\\DISPLAY1", "MONITOR\\DELL27", 1920, 1080, false}, {0, 0, 1920, 1080}, {0, 0, 1920, 1040}},
+    {{"\\\\.\\DISPLAY2", "MONITOR\\TCL43", 1080, 1920, true}, {1920, 0, 1080, 1920}, {1920, 0, 1080, 1880}},
+  };
+  const auto *hit = match_cabinet_display(displays, roundtrip);
+  assert(hit && hit->sig.device == "\\\\.\\DISPLAY2");
+
+  // Same device name reassigned to a different portrait panel must not match blindly.
+  const std::vector<DisplayMetrics> swapped{
+    {{"\\\\.\\DISPLAY2", "MONITOR\\OTHER", 1080, 1920, true}, {0, 0, 1080, 1920}, {0, 0, 1080, 1880}},
+  };
+  assert(!match_cabinet_display(swapped, roundtrip));
+
+  // Renamed device path still matches unique label + dimensions.
+  const std::vector<DisplayMetrics> renamed{
+    {{"\\\\.\\DISPLAY3", "MONITOR\\TCL43", 1080, 1920, true}, {0, 0, 1080, 1920}, {0, 0, 1080, 1880}},
+  };
+  const auto *by_label = match_cabinet_display(renamed, roundtrip);
+  assert(by_label && by_label->sig.device == "\\\\.\\DISPLAY3");
+
+  // Two identical portrait panels with the same label are ambiguous -> no hijack.
+  const std::vector<DisplayMetrics> twins{
+    {{"\\\\.\\DISPLAY3", "MONITOR\\TCL43", 1080, 1920, true}, {0, 0, 1080, 1920}, {0, 0, 1080, 1880}},
+    {{"\\\\.\\DISPLAY4", "MONITOR\\TCL43", 1080, 1920, true}, {1080, 0, 1080, 1920}, {1080, 0, 1080, 1880}},
+  };
+  assert(!match_cabinet_display(twins, roundtrip));
+}
+
 void test_flash_settings() {
   assert(firmware_flash_options(Array{"offer", "serial"}).policy == FirmwareConfigPolicy::legacy);
   const auto discard = firmware_flash_options(Array{"offer", "serial", true, "discard"});
@@ -1036,6 +1087,7 @@ int main() {
   test_update_manifest();
   test_firmware_offer();
   test_close_guard();
+  test_cabinet_layout();
   test_flash_settings();
   test_download_sources();
   test_update_zip_paths();

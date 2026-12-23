@@ -1,14 +1,17 @@
 #include "studio_backend.hpp"
 #include "studio_close.hpp"
+#include "studio_config.hpp"
 
 #include <commctrl.h>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <shellapi.h>
 #include <thread>
+#include <vector>
 #include <wrl/client.h>
 
 #ifdef __MINGW32__
@@ -31,7 +34,85 @@ constexpr UINT file_message = WM_APP + 2;
 constexpr UINT startup_timer = 1;
 constexpr UINT health_timer = 2;
 constexpr UINT close_timer = 3;
+constexpr UINT layout_timer = 4;
+constexpr UINT display_timer = 5;
 constexpr size_t max_request = 4 * 1024 * 1024;
+
+double window_dpi_scale(HWND hwnd) {
+  using GetDpiForWindowFn = UINT(WINAPI *)(HWND);
+  static const auto fn = [] {
+    const auto mod = GetModuleHandleW(L"user32.dll");
+    return mod ? reinterpret_cast<GetDpiForWindowFn>(
+                   reinterpret_cast<void *>(GetProcAddress(mod, "GetDpiForWindow")))
+               : nullptr;
+  }();
+  const UINT dpi = (fn && hwnd) ? fn(hwnd) : 96u;
+  return dpi >= 48u ? double(dpi) / 96.0 : 1.0;
+}
+
+struct WinDisplay {
+  DisplayMetrics metrics;
+  RECT raw_monitor{};
+  RECT raw_work{};
+};
+
+WinDisplay read_monitor(HMONITOR hmon, double dpi_scale) {
+  WinDisplay out{};
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (!hmon || !GetMonitorInfoW(hmon, &mi)) return out;
+  out.raw_monitor = mi.rcMonitor;
+  out.raw_work = mi.rcWork;
+  out.metrics.sig.device = utf8(mi.szDevice);
+  DISPLAY_DEVICEW dd{};
+  dd.cb = sizeof(dd);
+  if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0)) {
+    const std::wstring_view id(dd.DeviceID);
+    const std::wstring_view str(dd.DeviceString);
+    out.metrics.sig.label = utf8(!id.empty() ? id : str);
+  }
+  const double mon_w = double(mi.rcMonitor.right - mi.rcMonitor.left) / dpi_scale;
+  const double mon_h = double(mi.rcMonitor.bottom - mi.rcMonitor.top) / dpi_scale;
+  out.metrics.sig.width = int(std::lround(mon_w));
+  out.metrics.sig.height = int(std::lround(mon_h));
+  out.metrics.sig.portrait = out.metrics.sig.height > out.metrics.sig.width;
+  out.metrics.bounds = {
+    double(mi.rcMonitor.left) / dpi_scale,
+    double(mi.rcMonitor.top) / dpi_scale,
+    mon_w,
+    mon_h,
+  };
+  out.metrics.work_area = {
+    double(mi.rcWork.left) / dpi_scale,
+    double(mi.rcWork.top) / dpi_scale,
+    double(mi.rcWork.right - mi.rcWork.left) / dpi_scale,
+    double(mi.rcWork.bottom - mi.rcWork.top) / dpi_scale,
+  };
+  return out;
+}
+
+std::vector<WinDisplay> enumerate_displays(double dpi_scale) {
+  struct Context {
+    double dpi_scale;
+    std::vector<WinDisplay> list;
+  } ctx{dpi_scale, {}};
+  EnumDisplayMonitors(
+    nullptr, nullptr,
+    [](HMONITOR hmon, HDC, LPRECT, LPARAM lp) -> BOOL {
+      auto *c = reinterpret_cast<Context *>(lp);
+      auto item = read_monitor(hmon, c->dpi_scale);
+      if (!item.metrics.sig.device.empty()) c->list.push_back(std::move(item));
+      return TRUE;
+    },
+    reinterpret_cast<LPARAM>(&ctx));
+  return ctx.list;
+}
+
+bool is_window_op(std::string_view op) {
+  return op == "enter-cabinet-mode" || op == "exit-cabinet-mode" ||
+         op == "toggle-cabinet-mode" || op == "minimize-window" ||
+         op == "toggle-maximize";
+}
 
 template<class Interface, class Fn, class... Args>
 class Callback final : public Interface {
@@ -134,6 +215,13 @@ class StudioHost {
   bool showing_picker_{}, closing_{};
   CloseGuard close_guard_;
   bool fallback_visible_{};
+  CabinetModePref cabinet_mode_{};
+  bool fullscreen_{};
+  std::string active_device_, last_target_device_;
+  LONG_PTR saved_style_{}, saved_ex_style_{};
+  WINDOWPLACEMENT saved_placement_{};
+  bool has_saved_placement_{};
+  double zoom_factor_{1.0};
   std::jthread worker_;
 
   void queue(Json message, std::string checked_op = {}) {
@@ -240,6 +328,12 @@ class StudioHost {
       if (op == "close-guard") {
         if (!args.array().empty()) throw std::runtime_error("关闭拦截无需参数");
         close_guard_.enabled = true;
+      } else if (op == "close-window" && args.array().empty()) {
+        // Renderer-initiated close (e.g. cabinet topbar × after dirty-confirm).
+        close_guard_.reset();
+        KillTimer(window_, close_timer);
+        if (!close_window(window_)) error_response(id, "设备操作尚未完成，请稍后重试", "busy");
+        return;
       } else {
         if (args.array().size() != 1 || !close_guard_.reply(args.at(0).integer(1), op == "hold-close")) {
           error_response(id, "关闭请求已失效", "stale-close");
@@ -252,6 +346,139 @@ class StudioHost {
         }
       }
       queue(Object{{"v", 1}, {"t", "res"}, {"id", id}, {"ok", true}, {"result", true}});
+    } catch (const std::exception &e) { error_response(id, e.what()); }
+  }
+
+  WinDisplay current_display() const {
+    return read_monitor(MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST), window_dpi_scale(window_));
+  }
+
+  RectDip content_dip(double dpi_scale) const {
+    RECT client{};
+    GetClientRect(window_, &client);
+    POINT origin{0, 0};
+    ClientToScreen(window_, &origin);
+    return {
+      double(origin.x) / dpi_scale,
+      double(origin.y) / dpi_scale,
+      double(client.right - client.left) / dpi_scale,
+      double(client.bottom - client.top) / dpi_scale,
+    };
+  }
+
+  void send_window_state() {
+    if (!navigated_ || smoke_ || !IsWindow(window_)) return;
+    const double dpi_scale = window_dpi_scale(window_);
+    const auto disp = current_display();
+    const bool maximized = !fullscreen_ && bool(IsZoomed(window_));
+    const bool cabinet_shell = fullscreen_ && disp.metrics.sig.portrait &&
+                               !active_device_.empty() && disp.metrics.sig.device == active_device_;
+    const auto &area = fullscreen_ ? disp.metrics.bounds : disp.metrics.work_area;
+    event("window-state", Object{
+      {"maximized", maximized},
+      {"fullScreen", fullscreen_},
+      {"shell", cabinet_shell ? "cabinet" : "desktop"},
+      {"portrait", disp.metrics.sig.portrait},
+      {"cabinetEnabled", cabinet_mode_.enabled},
+      {"cabinet", cabinet_geometry(area, content_dip(dpi_scale), zoom_factor_, fullscreen_ || maximized)},
+    });
+  }
+
+  void enter_fullscreen(const WinDisplay &target) {
+    if (!fullscreen_) {
+      saved_style_ = GetWindowLongPtrW(window_, GWL_STYLE);
+      saved_ex_style_ = GetWindowLongPtrW(window_, GWL_EXSTYLE);
+      saved_placement_ = {};
+      saved_placement_.length = sizeof(saved_placement_);
+      has_saved_placement_ = bool(GetWindowPlacement(window_, &saved_placement_));
+    }
+    fullscreen_ = true;
+    active_device_ = target.metrics.sig.device;
+    const LONG_PTR style = (saved_style_ & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_MAXIMIZE)) | WS_POPUP;
+    const LONG_PTR ex_style = saved_ex_style_ & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+    SetWindowLongPtrW(window_, GWL_STYLE, style);
+    SetWindowLongPtrW(window_, GWL_EXSTYLE, ex_style);
+    const auto &rc = target.raw_monitor;
+    SetWindowPos(window_, HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    fitted();
+  }
+
+  void leave_fullscreen() {
+    if (!fullscreen_) return;
+    fullscreen_ = false;
+    active_device_.clear();
+    SetWindowLongPtrW(window_, GWL_STYLE, saved_style_);
+    SetWindowLongPtrW(window_, GWL_EXSTYLE, saved_ex_style_);
+    if (has_saved_placement_) SetWindowPlacement(window_, &saved_placement_);
+    SetWindowPos(window_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    fitted();
+  }
+
+  void update_layout() {
+    if (!IsWindow(window_) || smoke_) return;
+    auto disp = current_display();
+    if (fullscreen_ && (!disp.metrics.sig.portrait || disp.metrics.sig.device != active_device_)) {
+      leave_fullscreen();
+      disp = current_display();
+    }
+    const double zoom = portrait_zoom(disp.metrics.bounds.width, disp.metrics.bounds.height);
+    if (controller_ && std::abs(zoom_factor_ - zoom) > 0.001) {
+      if (SUCCEEDED(controller_->put_ZoomFactor(zoom))) zoom_factor_ = zoom;
+    }
+    send_window_state();
+  }
+
+  void sync_cabinet(bool requested) {
+    if (!IsWindow(window_) || smoke_) return;
+    const double dpi_scale = window_dpi_scale(window_);
+    const auto list = enumerate_displays(dpi_scale);
+    std::vector<DisplayMetrics> metrics;
+    metrics.reserve(list.size());
+    for (const auto &d : list) metrics.push_back(d.metrics);
+    const auto *matched = match_cabinet_display(metrics, cabinet_mode_);
+    const WinDisplay *target = nullptr;
+    if (matched) target = &list[size_t(matched - metrics.data())];
+    const std::string target_dev = target ? target->metrics.sig.device : std::string();
+    const bool restore = target && target_dev != active_device_ &&
+                         (requested || target_dev != last_target_device_);
+    last_target_device_ = target_dev;
+    if (!active_device_.empty() && active_device_ != last_target_device_) leave_fullscreen();
+    if (restore) enter_fullscreen(*target);
+    update_layout();
+  }
+
+  Json set_cabinet_mode(bool enabled) {
+    const auto disp = current_display();
+    if (enabled && !disp.metrics.sig.portrait)
+      return Object{{"ok", false}, {"reason", "landscape"}};
+    CabinetModePref next{enabled, enabled ? std::optional<DisplaySignature>(disp.metrics.sig) : std::nullopt};
+    save_cabinet_mode_file(next);
+    cabinet_mode_ = next;
+    sync_cabinet(enabled);
+    return Object{{"ok", true}};
+  }
+
+  void window_control(const Json &request) {
+    const auto id = request.get("id").integer(1);
+    const auto &op = request.get("op").string();
+    try {
+      Json result = true;
+      if (op == "enter-cabinet-mode") result = set_cabinet_mode(true);
+      else if (op == "exit-cabinet-mode") result = set_cabinet_mode(false);
+      else if (op == "toggle-cabinet-mode") result = set_cabinet_mode(!fullscreen_);
+      else if (op == "minimize-window") ShowWindow(window_, SW_MINIMIZE);
+      else if (op == "toggle-maximize") {
+        if (fullscreen_) {
+          result = false;
+        } else {
+          const bool maximize = !IsZoomed(window_);
+          PostMessageW(window_, WM_SYSCOMMAND, maximize ? SC_MAXIMIZE : SC_RESTORE, 0);
+          result = maximize;
+        }
+      }
+      queue(Object{{"v", 1}, {"t", "res"}, {"id", id}, {"ok", true}, {"result", std::move(result)}});
     } catch (const std::exception &e) { error_response(id, e.what()); }
   }
 
@@ -309,6 +536,11 @@ class StudioHost {
               if (op == "close-guard" || op == "hold-close" || op == "cancel-close" || op == "close-window") {
                 busy_.store(false);
                 queue(request, "close");
+                continue;
+              }
+              if (is_window_op(op)) {
+                busy_.store(false);
+                queue(request, "window");
                 continue;
               }
               if (op == "studio-update-start" || op == "firmware-online-flash") {
@@ -377,6 +609,10 @@ class StudioHost {
         if (closing_) return;
         continue;
       }
+      if (msg.checked_op == "window") {
+        window_control(msg.message);
+        continue;
+      }
       // flush() runs on the UI thread: a conversion failure (e.g. invalid UTF-8
       // that slipped into a result) must become an ordinary error response for
       // that request, never an exception escaping the window procedure.
@@ -437,6 +673,7 @@ class StudioHost {
     settings->put_AreDevToolsEnabled(FALSE);
     settings->put_AreDefaultContextMenusEnabled(FALSE);
     settings->put_IsStatusBarEnabled(FALSE);
+    settings->put_IsZoomControlEnabled(FALSE);
     EventRegistrationToken token{};
     auto navigate = callback<ICoreWebView2NavigationStartingEventHandler, ICoreWebView2 *,
       ICoreWebView2NavigationStartingEventArgs *>([](auto *, auto *args) {
@@ -469,6 +706,10 @@ class StudioHost {
               queue(parsed, "close");
               return S_OK;
             }
+            if (is_window_op(op)) {
+              queue(parsed, "window");
+              return S_OK;
+            }
           }
         } catch (const std::exception &) {}
         {
@@ -490,9 +731,10 @@ class StudioHost {
         if (!smoke_) {
           KillTimer(window_, startup_timer);
           exit_code_ = 0;
+          cabinet_mode_ = load_cabinet_mode_file();
           ShowWindow(window_, SW_SHOWNORMAL);
+          sync_cabinet(false);
           UpdateWindow(window_);
-          event("window-state", Object{{"maximized", bool(IsZoomed(window_))}});
         }
         acknowledge_ready();
         return S_OK;
@@ -518,16 +760,38 @@ class StudioHost {
         if (host->controller_) host->controller_->put_IsVisible(wp != SIZE_MINIMIZED);
         host->fitted();
         if (host->navigated_ && !host->smoke_ && wp != SIZE_MINIMIZED)
-          host->event("window-state", Object{{"maximized", wp == SIZE_MAXIMIZED}});
+          host->update_layout();
         return 0;
+      case WM_MOVE:
+      case WM_EXITSIZEMOVE:
+        if (host->navigated_ && !host->smoke_)
+          SetTimer(hwnd, layout_timer, 150, nullptr);
+        return 0;
+      case WM_DISPLAYCHANGE:
+      case WM_DPICHANGED:
+        if (host->navigated_ && !host->smoke_)
+          SetTimer(hwnd, display_timer, 600, nullptr);
+        break;
       case WM_GETMINMAXINFO: {
+        if (host->fullscreen_) return 0;
         const auto limits = reinterpret_cast<MINMAXINFO *>(lp);
-        limits->ptMinTrackSize = {720, 640};
+        const bool portrait = host->current_display().metrics.sig.portrait;
+        limits->ptMinTrackSize = {portrait ? 480 : 720, 640};
         return 0;
       }
       case WM_TIMER:
         if (wp == close_timer) {
           if (host->close_guard_.expired(GetTickCount64())) host->fallback_close();
+          return 0;
+        }
+        if (wp == layout_timer) {
+          KillTimer(hwnd, layout_timer);
+          host->update_layout();
+          return 0;
+        }
+        if (wp == display_timer) {
+          KillTimer(hwnd, display_timer);
+          host->sync_cabinet(false);
           return 0;
         }
         if (wp == startup_timer) { host->error(L"ArcDeck Studio 初始化超时，请重新启动。"); return 0; }
@@ -556,6 +820,8 @@ class StudioHost {
         KillTimer(hwnd, startup_timer);
         KillTimer(hwnd, health_timer);
         KillTimer(hwnd, close_timer);
+        KillTimer(hwnd, layout_timer);
+        KillTimer(hwnd, display_timer);
         PostQuitMessage(host->exit_code_);
         return 0;
       default: break;

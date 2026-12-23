@@ -53,6 +53,7 @@ const FRONTEND = [
   "index.html",
   "icon.png",
   "style.css",
+  "cabinet.css",
   "topology.js",
   "ui-model.js",
   "color-model.js",
@@ -60,6 +61,10 @@ const FRONTEND = [
   "capabilities.js",
   "deck-model.js",
   "transport.js",
+  "cabinet-states.js",
+  "cabinet-input.js",
+  "cabinet-views.js",
+  "cabinet-shell.js",
   "renderer.js",
   /* DEV_PREVIEW_START */
   "mock-host.js",
