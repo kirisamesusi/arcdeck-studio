@@ -464,10 +464,13 @@
     function dirtyStatus({ dirtyItems, connected }) {
       if (!dirtyItems?.length)
         return connected ? div("cab-dirty-clean", "✓ 当前所有设置均已保存") : null;
+      const shown = dirtyItems.slice(0, 6);
+      const more = dirtyItems.length - shown.length;
       return div("cab-dirty-list",
-        h("strong", { class: "cab-dirty-label" }, "未保存的设置"),
-        ...dirtyItems.map((title) => h("span", { class: "cab-dirty-chip" }, title)),
-        h("span", { class: "cab-dirty-hint" }, "在保存确认页长按 4 键 2.5s 写入设备"));
+        h("strong", { class: "cab-dirty-label" }, "未保存的修改"),
+        ...shown.map((detail) => h("span", { class: "cab-dirty-chip" }, detail)),
+        more > 0 ? h("span", { class: "cab-dirty-chip" }, `+${more} 项`) : null,
+        h("span", { class: "cab-dirty-hint" }, "在保存行或退出确认页长按 4 键 2.5s 保存"));
     }
     function renderInfo(ctx, keys, snapshot) {
       const [title, text] = INFO[state] ?? ["ArcDeck", ""];
@@ -1078,6 +1081,8 @@
         retry.hidden = $("fw-online-retry").hidden;
         setSub(retry, updates?.fwCanRetry ? HOLD + "重试；刷写时不要拔线" : "暂时无法重试，请检查手台连接和网络");
         setMuted(online, !connected || !updates?.fwCanFlash);
+        file.hidden = $("fw-local-section").hidden;
+        setSub(file, $("fw-local-reason")?.textContent?.trim() || "在线更新不可用时降级，需要键盘和鼠标");
         setMuted(file, $("choose-firmware").disabled);
       });
       return div("cab-pill-list",

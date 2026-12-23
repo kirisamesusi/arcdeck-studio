@@ -684,6 +684,10 @@ function confirmDesktop(message) {
   return !cabinetEmit && window.confirm(message);
 }
 // A modal would make the lower disc (including cancel) inert.
+function showCabinetDialog(dialog) {
+  if (cabinetEmit) dialog.show();
+  else dialog.showModal();
+}
 function showToolDialog(dialog) {
   if (cabinetEmit && dialog.dataset.cabSlot === "top") dialog.show();
   else dialog.showModal();
@@ -4138,7 +4142,7 @@ function confirmPrimeFlash() {
   $("prime-flash-ack").checked = false;
   $("prime-flash-go").disabled = true;
   dialog.returnValue = "";
-  dialog.showModal();
+  showCabinetDialog(dialog);
   return new Promise((resolve) =>
     dialog.addEventListener(
       "close",
@@ -4568,7 +4572,7 @@ async function checkOnlineUpdate({ manual = false } = {}) {
 function openStudioUpdate() {
   hideUpdateBanner();
   renderOnlineUpdate();
-  if (!$("studio-update-dialog").open) $("studio-update-dialog").showModal();
+  if (!$("studio-update-dialog").open) showCabinetDialog($("studio-update-dialog"));
 }
 function openFirmwareHistory() {
   if ($("fw-online-history").disabled) return;
@@ -4629,7 +4633,7 @@ function openFirmwareConfirmation(offerId) {
   text("fw-confirm-go", check.downgrade ? "确认降级" : "开始更新");
   $("fw-history-drawer").close();
   renderOnlineUpdate();
-  $("fw-flash-confirm").showModal();
+  showCabinetDialog($("fw-flash-confirm"));
 }
 function validFirmwareConfirmation(confirmation, firmware) {
   return confirmation && confirmation.epoch === editEpoch && sameFirmwareDevice(confirmation) &&
@@ -5840,7 +5844,7 @@ $("open-color").addEventListener("click", () => {
   pickerTarget = "light";
   setPickerColor($("light-color").value);
   $("color-picker").querySelector("details").open = false;
-  $("color-picker").showModal();
+  showCabinetDialog($("color-picker"));
 });
 for (const color of [
   "#579bff",
@@ -7886,7 +7890,7 @@ function confirmCom(preview) {
       : "没有其他设备需要迁移。",
   );
   dialog.returnValue = "";
-  dialog.showModal();
+  showCabinetDialog(dialog);
   return new Promise((resolve) =>
     dialog.addEventListener(
       "close",
@@ -9801,7 +9805,7 @@ $("reader-open-color").addEventListener("click", () => {
   pickerTarget = "reader";
   setPickerColor(reader.lightDraft.color);
   $("color-picker").querySelector("details").open = false;
-  $("color-picker").showModal();
+  showCabinetDialog($("color-picker"));
 });
 $("reader-light-brightness").addEventListener("input", (e) => {
   text("reader-brightness-value", e.target.value + "%");
@@ -10267,7 +10271,7 @@ function askUnsaved(kind, items, error) {
   $("unsaved-list").replaceChildren(...items.map(unsavedListItem));
   setUnsavedStatus(error, error ? "error" : "");
   for (const id of UNSAVED_BUTTONS) $(id).disabled = false;
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) showCabinetDialog(dialog);
   $("unsaved-cancel").focus();
   return new Promise((resolve) => (unsavedAnswer = resolve));
 }
@@ -10599,6 +10603,16 @@ window.__arcdeckCabinetBridge = (() => {
       unsaved = unsavedState(last, true),
       items = M.unsavedItems(unsaved),
       dirtyCount = items.length,
+      dirtyDetails = items.flatMap(({ id, title, details }) => {
+        const list = Array.isArray(details) ? details.filter(Boolean) : [];
+        if (!list.length) return [title];
+        return list.map((line) => {
+          if (line.startsWith("设备内存中有未保存的改动")) return title + "（未保存）";
+          const text = id === "nfcLight" && !line.startsWith("读卡器") ? "读卡器" + line : line;
+          const chars = Array.from(text);
+          return chars.length > 36 ? chars.slice(0, 35).join("") + "…" : text;
+        });
+      }),
       percent = onlineUpdate.studio?.job?.percent,
       top = getDialogState(),
       focused = document.activeElement,
@@ -10613,7 +10627,7 @@ window.__arcdeckCabinetBridge = (() => {
     for (const zone of ctx?.isolation.zones ?? []) faults.add(zone);
     return {
       connected, backend, page, busy, dirty: dirtyCount > 0, dirtyCount,
-      dirtyItems: items.map(({ title }) => title),
+      dirtyItems: dirtyDetails,
       last: structuredClone(last), epoch: editEpoch, selectedZone: touchSelection,
       live: structuredClone(touchFrame), meterActive: meter.active,
       meter: meter.summary && { ...meter.summary },

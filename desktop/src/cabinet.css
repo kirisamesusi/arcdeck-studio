@@ -757,6 +757,9 @@ html[data-shell="cabinet"] dialog:is(.studio-dialog, #cab-weight):not([data-cab-
   margin: 0;
   transform: translate(-50%, 50%);
 }
+html[data-shell="cabinet"] #unsaved-dialog[open] {
+  z-index: 65;
+}
 html[data-shell="cabinet"] dialog:is(.studio-dialog, #cab-weight)[data-cab-slot="top"] {
   inset: var(--cab-body-y) auto auto 24px;
   width: calc(100vw - 48px);

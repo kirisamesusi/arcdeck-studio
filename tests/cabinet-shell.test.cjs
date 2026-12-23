@@ -264,9 +264,9 @@ test("info cards list each dirty title after the keybar, and only show clean whe
     dom.renderTopBody({ stateName, snapshot: { connected: true, dirtyItems } });
     const [list] = top.querySelectorAll(".cab-dirty-list");
     assert.ok(list.parentElement.children.at(-2).classes.has("cab-keybar"));
-    assert.equal(list.querySelectorAll(".cab-dirty-label")[0].textContent, "未保存的设置");
+    assert.equal(list.querySelectorAll(".cab-dirty-label")[0].textContent, "未保存的修改");
     assert.deepEqual(list.querySelectorAll(".cab-dirty-chip").map((el) => el.textContent), dirtyItems);
-    assert.match(list.querySelectorAll(".cab-dirty-hint")[0].textContent, /长按 4 键 2\.5s 写入设备/);
+    assert.match(list.querySelectorAll(".cab-dirty-hint")[0].textContent, /长按 4 键 2\.5s 保存/);
     assert.equal(top.querySelectorAll(".cab-dirty-clean").length, 0);
   }
   dom.renderTopBody({ stateName: "menu", snapshot: { connected: true, dirtyItems: [] } });
@@ -1124,4 +1124,13 @@ test("package-release.mjs bundles all cabinet frontend assets", () => {
   ]) {
     assert.ok(pkg.includes(`"${asset}"`), `package-release.mjs must bundle ${asset}`);
   }
+});
+
+test("cabinet-views hides local UF2 row while #fw-local-section is hidden and caps dirty chips", () => {
+  const rendererSrc = fs.readFileSync(path.join(__dirname, "../desktop/src/renderer.js"), "utf8");
+  assert.match(views, /file\.hidden\s*=\s*\$\("fw-local-section"\)\.hidden;/);
+  assert.match(views, /dirtyItems\.slice\(0,\s*6\)/);
+  assert.match(rendererSrc, /function showCabinetDialog\(dialog\)/);
+  assert.match(rendererSrc, /showCabinetDialog\(dialog\)/);
+  assert.match(rendererSrc, /dirtyDetails\s*=\s*items\.flatMap/);
 });
