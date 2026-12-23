@@ -32,7 +32,7 @@
 
   // All times are monotonic milliseconds in the same clock domain. UI owns
   // device writes, page content and asynchronous results. Use setState(name,
-  // { phase, dangerous, writeFlash, page }, t) when these change.
+  // { phase, row, dangerous, page }, t) when these change.
   function createCabinetInput({
     now = () => performance.now(),
     onAction = () => {},
@@ -63,7 +63,7 @@
       tuneOrigin = null,
       gate = null;
     let changed = false;
-    if (view.postLockMs && !view.resultKey) lockUntil = now() + view.postLockMs;
+    if (view.postLockMs && !view.resultKeys) lockUntil = now() + view.postLockMs;
 
     function snapshot() {
       return {
@@ -110,6 +110,8 @@
     }
     function enter(name, options, t) {
       const next = resolve(name, options);
+      // Selecting another result row must not restart the post-beat lock.
+      const enteringResult = name !== state || context.phase !== options.phase;
       disarm();
       if (name !== "sticky-alert") alertZone = null;
       if (name !== "tune") tuneOrigin = null;
@@ -119,7 +121,7 @@
       context = { ...options, page: next.page ?? view.page };
       if (options.uiLock !== undefined) uiLock = !!options.uiLock;
       refresh();
-      if (view.postLockMs && (!view.resultKey || options.phase === "result"))
+      if (view.postLockMs && enteringResult && (!view.resultKeys || options.phase === "result"))
         lockUntil = t + view.postLockMs;
     }
     function setState(name, options = {}, t = now()) {
@@ -251,7 +253,9 @@
         "advanced.exit": "menu",
         "advanced.cancel": "menu",
         "calibration.back": "menu",
-        "latency.close": "calibration",
+        "delay.back": "calibration",
+        "autoCal.cancel": "calibration",
+        "latency.close": "delay-config",
       }[action];
       if (target) enter(target, {}, t);
       onAction(action, payload);

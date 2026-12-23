@@ -12,8 +12,13 @@
   const ALIGN_KEY = "arcdeck.portraitAlign.v2";
   const defaults = () => ({ topY: 0, circleY: 0, circleScale: 1 });
   const forms = ["settings", "reader", "update"];
+  const hasRows = (name, phase) => forms.includes(name) || name === "delay-config" ||
+    (name === "latency-meter" && phase === "result");
+  const rowId = (el) => el?.dataset.cabRow || el?.dataset.cabAction;
   const flash = "#fw-online-flash, #enter-boot, #install-firmware, #prime-fw-flash, #fw-online-retry";
   const save = "[data-cab-save], #reader-light-save, #save-preferences";
+  const guardedButton = flash + ", " + save + ", .cab-pill-action";
+  const updateDialogs = { "fw-flash-confirm": "firmware-confirm", "studio-update-dialog": "studio-confirm" };
   const numeric = 'input[type="number"], input[inputmode="numeric"]';
   const tools = {
     "field-check": "field-check-dialog", "latency-meter": "latency-meter",
@@ -42,10 +47,10 @@
     let cursor = 0, groupIndex = 0, target = null, page = "overview";
     let tune, jelly, pending, stickyZone, owned, phase, mouse, lastHold;
     let locked = false, disposed = false, queued = false, switching = false;
-    let dangerous = false, writeFlash = false, mask = 0, keysAt = -Infinity;
+    let dangerous = false, mask = 0, keysAt = -Infinity;
     let frameId, refreshed = 0, paintedView, acceptedDirty;
     const input = Input.createCabinetInput({
-      state: saved ? "overview" : "align", onAction: dispatch,
+      now: () => performance.now(), state: saved ? "overview" : "align", onAction: dispatch,
     });
     const state = () => input.snapshot().state;
     const views = root.ArcDeckCabinetViews.createCabinetDOM({ onUiAction });
@@ -73,31 +78,34 @@
     }
     function render() {
       if (disposed) return;
-      const { state: stateName, gate, activeHold, view } = input.snapshot();
+      const { state: stateName, gate } = input.snapshot();
       const gateCtx = /-(wait|sampling)$/.test(stateName) ? { stickyWait: !!gate?.stickyWait } : null;
       const tuneCtx = tune && { zone: tune.zone, value: tune.values.get(tune.zone),
         dirty: tune.orig.get(tune.zone) !== tune.values.get(tune.zone) };
       const common = { stateName, snapshot: snap };
-      views.renderTopBody({ ...common, gateCtx, tuneCtx, keys: view.keys });
       views.renderCircleContent({ ...common, cursor, groupIndex, alignV2,
-        stickyZone: gate?.stickyWait || stateName === "sticky-alert" ? stickyZone : null,
+        phase, stickyZone: gate?.stickyWait || stateName === "sticky-alert" ? stickyZone : null,
         dirtyReason: pending?.reason, uacPending: false });
-      const form = forms.includes(stateName);
+      const form = hasRows(stateName, phase);
       const list = form ? views.getFocusables() : [];
-      if (form && list.length) cursor = wrap(cursor, list.length);
+      if (form) cursor = wrap(cursor, list.length);
       const nextTarget = list[cursor];
+      const id = rowId(nextTarget);
       const danger = stateName === "dirty-confirm" || stateName === "modal-confirm" ||
+        id === "update.flashOnline" || id === "light.save" ||
         !!nextTarget?.matches(stateName === "update" ? flash : save);
-      const write = stateName === "zero-drift-options" && $("curva-zd-save-ref").checked;
-      // Re-resolve only when the binding or its exact destination changes.
-      // Re-entering on every frame would disarm held keys and repeats.
-      if (danger !== dangerous || write !== writeFlash || (form && target !== nextTarget)) {
+      // Rebuilding a group replaces its tab bar. Preserve the 2/7 repeat
+      // only for that same, non-destructive destination.
+      if (danger !== dangerous || target !== nextTarget) {
+        const sameTabs = id === "group" && rowId(target) === id;
         dangerous = danger;
-        writeFlash = write;
         target = nextTarget;
         mouse = null;
-        input.setState(stateName, { page, dangerous, writeFlash, phase });
+        if (!sameTabs) input.setState(stateName, { page, dangerous, phase, row: cursor, rowId: id });
       }
+      const { view, activeHold } = input.snapshot();
+      views.renderTopBody({ ...common, gateCtx, tuneCtx, keys: view.keys });
+      views.updateLiveLevels(snap);
       renderHold(activeHold);
       views.renderEdgeArcs(mask);
     }
@@ -112,13 +120,13 @@
       mouse = target = phase = null;
       cursor = index;
       groupIndex = group;
-      dangerous = writeFlash = false;
+      dangerous = false;
       if (PAGES.includes(name)) {
         if (page !== name) acceptedDirty = null;
         page = name;
       }
       if (name === "menu") acceptedDirty = null;
-      input.setState(name, { page });
+      input.setState(name, { page, row: cursor });
       if (!input.snapshot().view.dialog)
         nativePage(forms.includes(name) || name === "advanced" ? name : "overview");
       snapshot();
@@ -150,6 +158,12 @@
           views.renderEdgeArcs(mask);
         }
         if (data.live) snap.live = data.live;
+        // The six function bits share the button report. Keep the mapped
+        // labels without cloning the full device snapshot on every frame.
+        if (data.functionKeys) snap.functionKeys = data.functionKeys;
+        else if (Number.isInteger(data.buttons) && snap.functionKeys)
+          snap.functionKeys = snap.functionKeys.map((key, i) =>
+            ({ ...key, pressed: !!(data.buttons & (1 << (8 + i))) }));
         input.ingestTelemetry(data, now);
         views.updateLiveLevels(snap);
       } else if (type === "connection") {
@@ -357,7 +371,8 @@
     function openTool(kind) {
       owned = tools[kind];
       $(owned).setAttribute("data-cab-slot", "top");
-      if (kind === "field-check" || kind === "latency-meter") go(kind);
+      if (kind === "zero-drift") go("zero-drift-wait");
+      else if (kind === "field-check" || kind === "latency-meter") go(kind);
       else render(); // slot must be set before the native dialog opens
       const selected = checks.map((id) => $(id).checked);
       const open = {
@@ -382,10 +397,20 @@
           }
         });
         $("curva-zd-start").click();
+        if ($(owned).dataset.phase !== "counting") {
+          closeTool();
+          warn("当前无法启动零漂复位。");
+          return options();
+        }
       } else if (kind === "auto-cal") {
         // The optimiser owns subsequent touches (including the required
         // test presses) and pauses the PRIME levels stream during capture.
         input.setState("auto-cal-sampling", { nativeSampling: true });
+        // The native opener releases its busy flag after its async handler.
+        queueMicrotask(() => {
+          if (!disposed && owned === tools["auto-cal"] && $(owned).open &&
+              !$("opt-start").hidden) $("opt-start").click();
+        });
       }
       blur();
       schedule();
@@ -394,7 +419,9 @@
       const id = owned;
       if (!id) return true;
       if ($(id).open) {
-        if (id === "com-confirm") $("com-confirm-cancel").click();
+        if (id === "fw-flash-confirm") $("fw-confirm-cancel").click();
+        else if (id === "studio-update-dialog") $("studio-update-close").click();
+        else if (id === "com-confirm") $("com-confirm-cancel").click();
         else if (id === tools["field-check"]) actions.closeFieldCheck();
         else if (id === tools["latency-meter"]) actions.closeLatencyMeter();
         else $(id === tools["auto-cal"] ? "opt-cancel" : "curva-zd-cancel").click();
@@ -412,9 +439,21 @@
         owned = "com-confirm";
         return go("modal-confirm");
       }
+      if (!owned && state() === "update") {
+        const id = Object.keys(updateDialogs).find((key) => $(key).open);
+        if (id) {
+          owned = id;
+          return go(updateDialogs[id], cursor, groupIndex);
+        }
+      }
       if (!owned) return;
       if (!$(owned).open) {
-        const next = owned === "com-confirm" ? "settings" : "calibration";
+        if (updateDialogs[owned]) {
+          closeTool();
+          return go("update", cursor, groupIndex);
+        }
+        const next = owned === "com-confirm" ? "settings" :
+          owned === tools["latency-meter"] ? "delay-config" : "calibration";
         closeTool();
         go(next);
       } else if (owned === tools["latency-meter"]) {
@@ -422,12 +461,17 @@
         const next = result ? "result" : bridge.getSnapshot(owned).meterActive ? "running" : "idle";
         if (phase === next) return;
         phase = next;
-        input.setState("latency-meter", { phase });
-        if (result) input.lockConfirmKeys(800);
+        cursor = result ? views.getFocusables().findIndex((el) => rowId(el) === "delay.applyRecommended") : 0;
+        // The result DOM is created during render, after this transition.
+        if (result && cursor < 0) {
+          const { delays } = bridge.getSnapshot(owned);
+          cursor = Number(delays.touchSupported) + Number(delays.buttonSupported);
+        }
+        input.setState("latency-meter", { phase, row: cursor });
       } else if (owned === tools["zero-drift"]) {
         if (!$("curva-zd-result").hidden && state() !== "zero-drift-result")
           go("zero-drift-result");
-        else if ($(owned).dataset.phase === "sampling" && input.snapshot().gate)
+        else if ($(owned).dataset.phase === "sampling" && state() === "zero-drift-wait")
           input.setState("zero-drift-sampling", { nativeSampling: true });
       } else if (owned === tools["auto-cal"]) {
         const result = !$("opt-results").hidden;
@@ -452,18 +496,31 @@
       } else if (kind === "auto-cal") {
         if (snap.backend !== "curva" && !snap.primeThresholds.length)
           return warn("请先连接触摸板。");
-        guard("自动校准", () => gate(kind), "calibration");
+        guard("自动校准", () => go("auto-cal-confirm"), "calibration");
+      } else if (kind === "delay-config") {
+        go(kind);
       } else openTool(kind);
     }
 
     function group(index) {
-      if (state() === "update" && index === 0)
+      if (state() === "update" && index === 0 && snap.dirty && acceptedDirty !== "update")
         return guard("固件更新", () => go("update"), "update");
-      go(state(), 0, index);
+      cursor = 0;
+      groupIndex = index;
+      snapshot();
+      render();
     }
     function adjustControl(step) {
       const el = target;
-      if (state() === "update") return group(1 - groupIndex);
+      if (!el || el !== views.getFocusables()[cursor]) return schedule();
+      if (el.dataset.cabRow) {
+        const button = el.querySelector(`[data-cab-step="${step}"], .cab-pill-switch`);
+        if (button) return button.click();
+        const choices = [...el.querySelectorAll(".cab-pill-seg button:enabled, .cab-pill-swatch:enabled")];
+        const index = choices.findIndex((b) => b.getAttribute("aria-pressed") === "true");
+        const next = index < 0 && step < 0 ? choices.length - 1 : wrap(index + step, choices.length);
+        return choices[next]?.click();
+      }
       if (el?.matches("select")) {
         const options = [...el.options].filter((o) => !o.disabled && !o.hidden);
         if (!options.length) return;
@@ -472,10 +529,21 @@
         if (step > 0) el.stepUp();
         else el.stepDown();
       } else if (el?.matches("input[type=radio], input[type=checkbox]")) el.click();
-      else if (state() === "settings") return group(1 - groupIndex);
-      else return move(step);
+      else {
+        const tabs = el?.closest('[role="group"], [role="tablist"]');
+        if (!tabs || !el.matches("[aria-pressed], [role=tab]")) return;
+        const choices = [...tabs.querySelectorAll("button:not(:disabled)")];
+        const current = choices.findIndex((b) => b.matches('[aria-pressed="true"], [aria-selected="true"]'));
+        choices[wrap(current + step, choices.length)]?.click();
+      }
       if (el.matches("select, input[type=number], input[type=range]"))
         for (const name of ["input", "change"]) el.dispatchEvent(new Event(name, { bubbles: true }));
+      schedule();
+    }
+    function adjustDelay(kind, delta) {
+      const { delays } = bridge.getSnapshot(owned);
+      if (!delays[kind + "Supported"]) return;
+      actions.setDelay(kind, delays[kind + "Ms"] + delta);
       schedule();
     }
     function move(step) {
@@ -498,6 +566,19 @@
       if (!target || target.disabled || !target.isConnected ||
           views.getFocusables()[cursor] !== target) return schedule();
       const el = target;
+      const id = rowId(el);
+      if (id === "update.flashOnline") {
+        if (held) dispatch(id);
+        return;
+      }
+      if (id === "light.save") {
+        if (held) dispatch(id);
+        return;
+      }
+      if (el.dataset.cabRow) {
+        const button = el.querySelector(".cab-pill-action, .cab-pill-switch, .cab-pill-swatches ~ .cab-pill-opt");
+        return button ? button.click() : adjustControl(1);
+      }
       if (el.matches(flash)) {
         if (held) guard("固件更新", () => clickNative(el), "update");
       } else if (el.matches(save)) {
@@ -592,15 +673,40 @@
           return;
         case "calibration.pick": case "calibration.open": return openCalibration(data.index ?? cursor);
         case "fieldCheck.reset": return actions.resetFieldCheck();
-        case "fieldCheck.finish": case "latency.close":
+        case "fieldCheck.finish":
           if (closeTool()) go("calibration");
           return;
-        case "latency.start": actions.startLatencyMeter(); return schedule();
-        case "latency.apply": return actions.applyLatencyMeter();
+        case "delay.next": return move(1);
+        case "delay.prev": return move(-1);
+        case "delay.inc": case "delay.dec": return adjustControl(action === "delay.inc" ? 1 : -1);
+        case "delay.step": return adjustDelay(data.kind, data.delta);
+        case "delay.back": return go("calibration", CALIBRATION_ITEMS.indexOf("delay-config"));
+        case "delay.reset": return actions.resetDelay();
+        case "delay.save": return actions.saveDelay();
+        case "delay.applyRecommended":
+          if (phase !== "result" || !snap.meter) return;
+          actions.previewLatencyRecommendation();
+          return actions.saveDelay();
+        case "delay.meter": case "latency.start":
+          if (!owned) openTool("latency-meter");
+          if (owned === tools["latency-meter"]) {
+            actions.startLatencyMeter();
+            syncNative();
+            schedule();
+          }
+          return;
+        case "delay.exit": case "latency.close":
+          if (closeTool()) go("delay-config");
+          return;
+        case "latency.apply": actions.previewLatencyRecommendation(); return schedule();
+        case "autoCal.confirm": return gate("auto-cal");
+        case "autoCal.cancel": return go("calibration", CALIBRATION_ITEMS.indexOf("auto-cal"));
         case "zeroDrift.set": cursor = data.index; return render();
         case "zeroDrift.toggle": $(checks[cursor]).click(); return render();
         case "zeroDrift.cancel": return go("calibration");
-        case "zeroDrift.confirm": return gate("zero-drift");
+        // Curva already owns a three-second countdown and its own sampling
+        // checks. Never arm the telemetry gate on top of that timer.
+        case "zeroDrift.confirm": return openTool("zero-drift");
         case "gate.stickyWait": stickyZone = data.zones[0]; return render();
         case "gate.ready": return openTool(data.kind); // force also arrives here
         case "gate.retry": closeTool(); return render();
@@ -614,8 +720,34 @@
           return;
         case "gate.reset":
           if (!closeTool()) return;
-          return name === "zero-drift-result" ? options() : gate("auto-cal");
-        case "settings.group": case "update.group": return group(data.index);
+          return name === "zero-drift-result" ? options() : go("auto-cal-confirm");
+        case "com.adapt": return guard("适配 COM 端口", () => go("com-uac-confirm"));
+        case "light.toggle": return actions.setLighting({ [data.field]: !bridge.getSnapshot().lighting[data.field] });
+        case "light.color": return actions.setLighting({ color: data.color });
+        case "light.picker": return actions.openColorPicker();
+        case "light.brightness":
+          return actions.setLighting({ brightness: clamp(bridge.getSnapshot().lighting.brightness + data.delta, 0, 100) });
+        case "light.effect": return actions.setLighting({ idleEffect: data.effect });
+        case "light.timeout": return actions.setLighting({ timeout: data.minutes });
+        case "light.save": return actions.savePreferences();
+        case "reader.poll": return actions.setReaderPollPref(data.value);
+        case "reader.mode": return actions.setReaderMode(data.value);
+        case "reader.probe": return actions.probeReader();
+        case "update.chooseLocal": return actions.chooseLocalFw();
+        case "update.checkStudio": return actions.checkStudioUpdate();
+        case "update.openStudio": return actions.openStudioUpdate();
+        case "update.flashOnline": return guard("固件更新", actions.startOnlineFwFlash, "update");
+        case "firmware.ack": return clickNative($("fw-confirm-ack"));
+        case "firmware.go":
+          if ($("fw-confirm-go").disabled) return warn("请先核对版本，并按 2 / 7 勾选确认。");
+          return clickNative($("fw-confirm-go"));
+        case "studio.go":
+          if ($("studio-update-start").disabled) return warn("当前没有可安装的更新。");
+          return clickNative($("studio-update-start"));
+        case "studio.cancel": case "firmware.cancel":
+          if (closeTool()) go("update", cursor, groupIndex);
+          return;
+        case "settings.group": case "reader.group": case "update.group": return group(data.index);
         case "settings.inc": case "reader.inc": case "update.inc": return adjustControl(1);
         case "settings.dec": case "reader.dec": case "update.dec": return adjustControl(-1);
         case "settings.confirm": case "reader.confirm": case "update.confirm": return activateControl(false);
@@ -636,14 +768,19 @@
       if (disposed || locked) return;
       blur();
       if (action === "arc.click") return input.activateKey(data.key);
-      if (["sticky.dismiss", "sticky.reset", "dirty.confirm", "zeroDrift.confirm"].includes(action))
-        return input.activateKey(action === "sticky.dismiss" ? 5 : 4);
+      if (action === "sticky.dismiss") return input.activateKey(5);
+      if (action === "delay.exit") return input.activateKey(5);
+      if (["sticky.reset", "dirty.confirm", "zeroDrift.confirm", "autoCal.confirm", "delay.meter",
+           "delay.reset", "delay.save", "delay.applyRecommended", "light.save", "update.flashOnline"].includes(action))
+        return input.activateKey(4);
       dispatch(action, data);
+      schedule();
     }
     function pickControl(el) {
-      if (!forms.includes(state()) || !content.contains(el)) return;
-      const i = views.getFocusables().indexOf(el);
-      if (i >= 0 && target !== el) {
+      if (!hasRows(state(), phase)) return;
+      const row = el.closest(".cab-pill-row") || el;
+      const i = views.getFocusables().indexOf(row);
+      if (i >= 0 && target !== row) {
         cursor = i;
         render();
       }
@@ -660,8 +797,9 @@
           binding: root.ArcDeckCabinetStates.ZONE_HOLD, view: input.snapshot().view };
         return;
       }
-      if (element.matches(flash + ", " + save)) pickControl(element);
-      const key = Number(element.dataset.key || (element.matches(flash + ", " + save) ? 4 : 0));
+      const control = element.matches(guardedButton);
+      if (control) pickControl(element);
+      const key = Number(element.dataset.key || (control ? 4 : 0));
       const { view, foreground, lockUntil } = input.snapshot();
       const binding = view.keys[key];
       if (!binding?.holdMs || !foreground || performance.now() < lockUntil) return;
@@ -676,15 +814,22 @@
         event.stopImmediatePropagation();
         return;
       }
+      if (owned === tools["latency-meter"] && el.id === "meter-close" &&
+          event.isTrusted && performance.now() < input.snapshot().lockUntil) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
       if (el.id === "adapt-com" && state() === "settings" && content.contains(el)) {
         event.preventDefault();
         event.stopImmediatePropagation();
         guard("适配 COM 端口", () => go("com-uac-confirm"));
         return;
       }
-      if (forms.includes(state()) && content.contains(el)) {
+      if (hasRows(state(), phase) && (content.contains(el) || el.closest(".cab-delay-result-card"))) {
         pickControl(el);
-        if (el.matches(flash + ", " + save)) {
+        if (el.matches(guardedButton) && input.snapshot().view.keys[4]?.hold &&
+            !input.snapshot().view.keys[4]?.tap) {
           event.preventDefault();
           event.stopImmediatePropagation();
           warn("请按住 2.5 秒确认。");

@@ -7354,52 +7354,14 @@ html[data-theme="dark"] .help-guide-btn:hover:not(:disabled) {
 .field-check-entry:hover:not(:disabled) {
   background: #ffe999;
 }
-.field-check-entry-icon,
-.field-check-card-icon {
+.field-check-entry-icon {
   color: #e0527d;
-}
-.field-check-card {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  margin-bottom: 24px;
-  padding: 20px 24px;
-  background: linear-gradient(120deg, #fff6d6 0%, #ffe3ee 55%, #f0ebff 100%);
-}
-.field-check-card-icon {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 48px;
-  height: 48px;
-  border: 2px solid var(--ink);
-  border-radius: 16px;
-  background: var(--yellow);
-  box-shadow: 3px 3px 0 var(--ink);
-  font-size: 24px;
-}
-.field-check-card-copy {
-  flex: 1;
-  min-width: 0;
-}
-.field-check-card-copy h2 {
-  margin: 0 0 4px;
-}
-.field-check-card-copy .hint {
-  margin: 0;
 }
 html[data-theme="dark"] .field-check-entry,
 html[data-theme="dark"] .field-check-entry:hover:not(:disabled) {
   background: var(--yellow);
   border-color: #14101f;
   color: var(--dm-ink-candy);
-}
-html[data-theme="dark"] .field-check-card {
-  background: linear-gradient(120deg, #332c22 0%, #3b1e2d 55%, #28223a 100%);
-}
-html[data-theme="dark"] .field-check-card-icon {
-  border-color: #14101f;
-  box-shadow: 3px 3px 0 var(--dm-shadow);
 }
 
 /* ---------- 实战体检 dialog: stats, trail canvas, waterfall ---------- */
@@ -7853,15 +7815,6 @@ html[data-theme="dark"] .help-led {
     min-height: 28px;
     padding: 2px 10px;
     font-size: 12px;
-  }
-  .field-check-card {
-    padding: 14px 16px;
-    gap: 12px;
-  }
-  .field-check-card-icon {
-    width: 40px;
-    height: 40px;
-    font-size: 20px;
   }
   .field-check-dialog,
   .help-guide-dialog {

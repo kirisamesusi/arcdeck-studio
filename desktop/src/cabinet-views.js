@@ -16,14 +16,14 @@
   const MENU = [
     ["overview", "设备概览", "实时电平与灵敏度", "M4 13a8 8 0 0 1 16 0M12 13l4-4M4 18h16"],
     ["calibration", "校准体验", "体检、延迟与校准", "M12 3v4M12 17v4M3 12h4M17 12h4M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6"],
-    ["settings", "基础设置", "端口、角色与灯光", "M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4"],
+    ["settings", "基础设置", "舞萌 COM 口与灯光", "M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4"],
     ["reader", "读卡器", "刷卡检测与灯光", "M3 6h18v12H3ZM3 10h18M7 15h4"],
     ["update", "固件与更新", "手台与上位机版本", "M12 4v11M8 11l4 4 4-4M5 20h14"],
     ["advanced", "高级设置", "需要键盘和鼠标", "M8 6l-5 6 5 6M16 6l5 6-5 6M13 5l-2 14"],
   ];
   const CALIBRATION = [
     ["overview", "实战体检", "看滑星轨迹与断触", "M3 12h4l3-7 4 14 3-7h4"],
-    ["reader", "输入延迟与节拍器自测", "跟节拍测内外屏延迟", "M12 7v5l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18"],
+    ["reader", "延迟与节拍", "调整延迟，跟节拍自测", "M12 7v5l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18"],
     ["calibration", "一键校准", "按提示自动匹配灵敏度", "M5 19 16 8M14 4v3M19 9h3M18 4l2-2M9 5l1 2"],
     ["update", "零漂复位", "空载时重新校正基线", "M4 12a8 8 0 1 0 3-6M4 4v4h4"],
   ];
@@ -31,24 +31,43 @@
     menu: ["主菜单", "用 3 / 6 键选择，4 键进入；也可以直接点下方卡片。"],
     calibration: ["校准体验", "选择一项检测或校准，开始前请先松开所有按键和触摸区。"],
     "field-check": ["实战体检", "在下方圆盘上滑动或打一段，观察轨迹与断触。"],
+    "delay-config": ["延迟与节拍", "3 / 6 选行，2 / 7 调整毫秒数，4 键执行当前行；节拍器自测需按住 4 键 2.5 秒。"],
+    "auto-cal-confirm": ["一键校准", "长按 4 键 2.5 秒开始校准。"],
     "latency-meter": ["输入延迟自测", "跟着节拍同时触发，完成后会给出内外屏延迟建议。"],
-    "zero-drift-options": ["零漂复位", "选好选项后按 4 确认，随后把双手移开屏幕。"],
+    "zero-drift-options": ["零漂复位", "选好选项后长按 4 键 2.5 秒，随后把双手移开屏幕。"],
     "zero-drift-wait": ["请移开双手", "确认圆盘空载后会自动开始采样。"],
     "zero-drift-sampling": ["正在采样", "请不要触碰圆盘和按键。"],
     "zero-drift-result": ["零漂复位结果", "按 4 完成，按 5 重新来一次。"],
     "auto-cal-wait": ["请移开双手", "确认圆盘空载后会自动开始校准。"],
     "auto-cal-sampling": ["正在校准", "请按上屏提示操作。"],
     "auto-cal-result": ["一键校准结果", "按 4 完成，按 5 重新来一次。"],
-    settings: ["基础设置", "调整端口、玩家角色、去抖和灯光；改动保存后断电不丢。"],
+    settings: ["基础设置", "调整舞萌 COM 口和灯光。"],
     reader: ["读卡器", "检测刷卡、切换模式并调整读卡器灯光。"],
     update: ["固件与更新", "更新手台固件或 ArcDeck Studio；刷写时不要拔线或断电。"],
     "advanced-confirm": ["进入高级设置", "高级设置需要键盘和鼠标操作。"],
     advanced: ["高级设置", "请用键盘和鼠标操作；长按 5 键 2.5 秒退出。"],
     "dirty-confirm": ["有改动没保存", "请在下方确认如何处理。"],
     "com-uac-confirm": ["需要管理员权限", "修改 COM 口时 Windows 会弹出授权窗口。"],
+    "firmware-confirm": ["确认固件更新", "请核对版本并阅读提示。2 / 7 勾选确认，长按 4 开始刷写，5 取消。"],
+    "studio-confirm": ["ArcDeck Studio 更新", "有可用更新时长按 4 开始安装，5 关闭。"],
     "modal-confirm": ["确认端口变更", "请核对下方端口清单，长按 4 确认应用，按 5 取消。"],
   };
+  const PILL_PAGES = new Set(["delay-config", "settings", "reader", "update"]);
+  const FN_COUNT = 6;
+  const DELAY_BAR_MS = 500; // full bar when the snapshot gives no delays.maxMs
+  // The order matches .cab-pill-swatch[data-swatch] in cabinet.css.
+  const SWATCHES = ["#579BFF", "#FF8FB8", "#7CE3C6", "#FFE07A", "#C3B0FF", "#FFB894", "#FF5C77", "#FFFFFF"];
+  const EFFECTS = [["solid", "单色"], ["breathe", "呼吸"], ["gradient", "渐变"]];
+  const TIMEOUTS = [1, 3, 5, 10, 30].map((n) => [n, n + "分"]);
+  const POLLS = [["auto", "自动识别"], ["felica", "优先 FeliCa"], ["typea", "优先 Type-A"]];
+  const COM_PORTS = [["com-touch", "触摸"], ["com-lighting", "灯光"], ["com-management", "管理"], ["com-nfc", "读卡器"]];
   const CONFIRM = {
+    "auto-cal-confirm": {
+      title: "开始一键校准？",
+      text: "长按 4 键 2.5 秒后移开双手，等待空载检测。",
+      yes: ["autoCal.confirm", "长按开始校准"],
+      no: ["autoCal.cancel", "取消"],
+    },
     "advanced-confirm": {
       title: "进入高级设置？",
       text: "这里包含 34 区参数、按键映射和配置文件，需要用键盘和鼠标操作。长按 5 键 2.5 秒可随时退出。",
@@ -81,6 +100,10 @@
   const setText = (el, value) => {
     const next = String(value ?? "");
     if (el.textContent !== next) el.textContent = next;
+  };
+  const nativeText = (id) => {
+    const el = $(id);
+    return String(el?.selectedOptions?.[0]?.text ?? (el?.value || el?.textContent) ?? "").replace(/\s+/g, " ").trim();
   };
   function fill(el, attrs, children) {
     for (const [name, value] of Object.entries(attrs || {})) {
@@ -173,7 +196,13 @@
     const toolButtons = div("cab-window");
     const side = div("cab-side");
     const levelList = h("ol", { class: "cab-levels", "aria-label": "34 区实时电平" });
-    const overviewPanel = div("cab-overview-panel", jellySlot, side, levelList);
+    const fnKeys = Array.from({ length: FN_COUNT }, () => {
+      const title = h("span", { class: "cab-fn-title" });
+      const badge = h("span", { class: "cab-fn-badge" });
+      return { el: h("div", { class: "cab-fn-key", role: "listitem" }, title, badge), title, badge };
+    });
+    const fnRow = h("div", { class: "cab-fn-row", role: "list", "aria-label": "功能键实时状态" }, ...fnKeys.map((key) => key.el));
+    const overviewPanel = div("cab-overview-panel", jellySlot, side, div("cab-overview-right", levelList, fnRow));
     const tunePanel = div("cab-tune-panel");
     const infoPanel = h("section", { class: "cab-zone-card", hidden: true });
     const topBody = div("cab-top-body", overviewPanel, tunePanel, infoPanel);
@@ -200,6 +229,10 @@
         button("确认保存", act("align.save"), "primary"),
         button("恢复默认 / 退出", act("align.reset"))));
     const alertCard = h("section", { class: "cab-align-card", hidden: true, role: "alertdialog", "aria-label": "分区粘连提醒" });
+    // A sibling of the content slot, which stays empty while the disc is bare.
+    const resultCard = h("section", {
+      class: "cab-align-card cab-delay-result-card", hidden: true, "aria-label": "延迟自测结果",
+    });
     // Outline text on the rim, no plate: zones stay visible underneath.
     const hintText = s("textPath", { href: "#cab-hint-path", startOffset: "50%" });
     const hintStrip = h("div", { class: "cab-hint-strip", role: "status", hidden: true },
@@ -213,7 +246,7 @@
       class: "cab-arc-layer", viewBox: "0 0 1420 1420", width: "100%", height: "100%", hidden: true,
     });
     const circle = div("cab-circle",
-      stageSlot, hintStrip, content, ...edgeArcs, holdRing, alignOverlay, alignCard, alertCard, arcLayer);
+      stageSlot, hintStrip, content, ...edgeArcs, holdRing, alignOverlay, alignCard, alertCard, resultCard, arcLayer);
     document.body.append(top, circle);
     for (const id of TOP_DIALOGS) $(id)?.setAttribute("data-cab-slot", "top");
 
@@ -278,6 +311,7 @@
     }
     function updateLiveLevels(snap) {
       if (destroyed || !snap) return;
+
       if (!sensors[0]?.isConnected) sensors = [...document.querySelectorAll("#topology .sensor")];
       if (state === "tune") {
         if (!tune) return;
@@ -298,6 +332,12 @@
         setData(bar.el, "aria-current", i === zone ? "true" : null);
         const off = !snap.connected || snap.disabledZones?.includes(i);
         setData(bar.el, "data-level", off ? "off" : snap.faultZones?.includes(i) ? "fault" : null);
+      });
+      fnKeys.forEach(({ el, title, badge }, i) => {
+        const key = snap.functionKeys?.[i];
+        setText(title, key?.label ?? "功能键 " + (i + 1));
+        setText(badge, key ? key.keyName || "未映射" : "—");
+        el.classList.toggle("is-on", !!(snap.connected && key?.pressed));
       });
       if (!zoneCard) return;
       const has = zone !== null;
@@ -440,7 +480,10 @@
           : /-(wait|sampling)$/.test(stateName) ? [key("按漂移继续", 4), key("取消", 5)]
             : stateName === "advanced" ? [key("长按退出高级", 5)] : []));
       }
-      if (gateCtx && toolButtons.firstChild) toolButtons.firstChild.hidden = !gateCtx.stickyWait;
+      if (gateCtx && toolButtons.firstChild) {
+        toolButtons.firstChild.hidden = !gateCtx.stickyWait;
+        toolButtons.lastChild.hidden = stateName === "zero-drift-sampling";
+      }
       state = stateName;
       setRoot("data-cab-state", state);
       const overview = OVERVIEW.has(state);
@@ -459,7 +502,7 @@
       }
       else if (state === "tune") renderTune(snapshot, tuneCtx);
       else renderInfo(gateCtx || calCtx || {}, keys);
-      updateLiveLevels(snapshot);
+
     }
 
     /* ---------- rim ---------- */
@@ -555,15 +598,27 @@
     /* ---------- circle content ---------- */
     let contentKey = null;
     let zdBoxes = [];
+    let pillSyncs = []; // live refreshers of the mounted pill page
+    let resultSyncs = null;
+    let resultCursor = 0;
     function clearContent() {
       portal.restoreWithin(content);
       content.querySelectorAll("[data-cab-focus]").forEach((n) => n.removeAttribute("data-cab-focus"));
       content.replaceChildren();
       zdBoxes = [];
+      pillSyncs = [];
       contentKey = null;
     }
-    const getFocusables = () => [...content.querySelectorAll(CONTROLS)]
-      .filter((el) => !el.disabled && el.getClientRects().length > 0);
+    function getFocusables() {
+      const box = resultCard.hidden ? content : resultCard;
+      // Native cards (reader lighting, local UF2, connection) share the
+      // same order, but never expose a pill's children as separate rows.
+      return [...box.querySelectorAll(".cab-pill-row, " + CONTROLS)].filter((el) => {
+        if (el.closest("[hidden], .is-muted") || el.disabled) return false;
+        if (el.matches(".cab-pill-row")) return !!el.querySelector("button:enabled");
+        return !el.closest(".cab-pill-row") && el.getClientRects().length > 0;
+      });
+    }
     function tiles(items, action, cols) {
       return h("div", { class: "cab-menu-grid", "data-cols": cols },
         ...items.map(([page, title, text, d], index) =>
@@ -571,9 +626,11 @@
             h("span", { class: "cab-menu-icon", "aria-hidden": "true" }, s("svg", { viewBox: "0 0 24 24" }, s("path", { d }))),
             h("strong", { class: "cab-menu-title" }, title), h("small", {}, text))));
     }
-    const tabs = (labels, group, action) => h("div", { class: "row", role: "group", "aria-label": "切换分组" },
-      ...labels.map((label, index) => button(label, act(action, { index }), index === group ? "primary" : null,
-        { "aria-pressed": String(index === group) })));
+    const tabs = (labels, group, action) =>
+      h("div", { class: "cab-pill-row", "data-cab-row": "group", role: "group", "aria-label": "切换分组" },
+        div("cab-pill-seg", ...labels.map((label, index) =>
+          button(label, act(action, { group: index, index }), "cab-pill-opt",
+            { "aria-pressed": String(index === group), "data-cab-group": index }))));
     function confirmBody(name, extra, pending) {
       const def = CONFIRM[name];
       return [
@@ -588,7 +645,7 @@
     function zeroDriftOptions() {
       const labels = [
         ["重建基线", "当前读数整体偏移时使用；请确保屏幕干燥、没有触碰。"],
-        ["写入 Flash 可信空载参考", "断电后仍保留。确认键会变为长按。"],
+        ["写入 Flash 可信空载参考", "断电后仍保留。"],
       ];
       zdBoxes = ZD_NATIVE.map((id, index) => {
         const box = h("input", { type: "checkbox" });
@@ -604,7 +661,7 @@
       return h("section", { class: "card" }, h("h2", {}, "零漂复位选项"),
         ...zdBoxes.map((box, i) => h("label", { class: "zd-save-ref" }, box,
           h("span", {}, h("strong", {}, labels[i][0]), h("small", {}, labels[i][1])))),
-        div("row", button("开始复位", act("zeroDrift.confirm"), "primary", { "data-key": 4 }), button("取消", act("zeroDrift.cancel"))));
+        div("row", button("长按开始复位", act("zeroDrift.confirm"), "primary", { "data-key": 4 }), button("取消", act("zeroDrift.cancel"))));
     }
     // The native change handler owns the rules between the two options.
     function setNative(index, checked) {
@@ -627,48 +684,322 @@
         if (cursor !== undefined) setData(row, "data-cab-focus", i === cursor ? "true" : null);
       });
     }
+
+    /* ---------- candy pills ---------- */
+    const syncPills = (snap) => pillSyncs.forEach((sync) => sync(snap));
+    const pillRow = (id, title, sub, ...controls) =>
+      h("div", { class: "cab-pill-row", role: "group", "aria-label": title, "data-cab-row": id },
+        div("cab-pill-meta", h("strong", { class: "cab-pill-title" }, title), h("small", { class: "cab-pill-sub" }, sub ?? "")),
+        ...controls);
+    const setSub = (row, text) => setText(row.firstChild.lastChild, text);
+    const pillText = () => h("output", { class: "cab-pill-hex" }, "—");
+    const pillAction = (label, name) =>
+      button(label, act(name), "cab-pill-action", { "data-cab-action": name });
+    function setMuted(row, muted) {
+      row.classList.toggle("is-muted", muted);
+      setData(row, "aria-disabled", muted ? "true" : null);
+      row.querySelectorAll("button").forEach((el) => { el.disabled = muted; });
+    }
+    function pillSeg(items, name, field) {
+      const opts = items.map(([value, label]) =>
+        button(label, act(name, { [field]: value }), "cab-pill-opt", { "data-value": value, "aria-pressed": "false" }));
+      return {
+        el: div("cab-pill-seg", ...opts),
+        set: (value) => opts.forEach((el) => setData(el, "aria-pressed", String(el.dataset.value === String(value)))),
+      };
+    }
+    function pillStepper(label, name, step, payload) {
+      const num = h("output", { class: "cab-pill-num" });
+      const bar = { el: h("span", { class: "cab-pill-bar", "aria-hidden": "true" }) };
+      const go = (text, delta, verb) => button(text, act(name, { ...payload, delta }), "cab-pill-step",
+        { "data-cab-step": delta < 0 ? "-1" : "1", "aria-label": verb + label });
+      return {
+        el: div("cab-pill-stepper", go("−", -step, "减少"), num, go("+", step, "增加"), bar.el),
+        set(text, ratio) {
+          setText(num, text);
+          setBar(bar, "--cab-fill", ratio);
+        },
+      };
+    }
+    function pillSwitch(label, field) {
+      const el = button("", act("light.toggle", { field }), "cab-pill-switch",
+        { role: "switch", "aria-checked": "false", "aria-label": label });
+      return {
+        el,
+        set(on) {
+          el.classList.toggle("is-on", on);
+          setData(el, "aria-checked", String(on));
+        },
+      };
+    }
+    function delayRow(kind, title, sub) {
+      const stepper = pillStepper(title, "delay.step", 1, { kind });
+      const row = pillRow("delay." + kind, title, sub, stepper.el);
+      const sync = ({ delays }) => {
+        const ms = delays?.[kind + "Ms"];
+        const usable = !!delays?.[kind + "Supported"] && Number.isFinite(ms);
+        stepper.set(usable ? ms + " ms" : "不可用", usable ? ms / (delays.maxMs || DELAY_BAR_MS) : 0);
+        setMuted(row, !usable);
+      };
+      return { row, sync };
+    }
+    function delayPage() {
+      const touch = delayRow("touch", "A 区触摸延迟", "内屏触摸输入的延迟");
+      const keys = delayRow("button", "主按键延迟", "外圈 8 颗主按键的延迟");
+      const reset = pillRow("delay.reset", "延迟归零", "把可用的延迟恢复为 0 ms 并保存", pillAction("长按归零", "delay.reset"));
+      const meter = pillRow("delay.meter", "节拍器延迟自测", "长按 2.5 秒开始，需同时连接触摸和按键", pillAction("长按开始自测", "delay.meter"));
+      const save = pillRow("delay.save", "应用并保存延迟", "写入手台，断电后仍保留", pillAction("长按保存", "delay.save"));
+      pillSyncs.push(touch.sync, keys.sync, () => {
+        setMuted(reset, $("delay-reset").disabled);
+        setMuted(meter, $("open-latency-meter").disabled);
+        setMuted(save, $("delay-apply").disabled);
+      });
+      return div("cab-pill-list", touch.row, keys.row, reset, meter, save);
+    }
+    function buildResult() {
+      const item = (label) => {
+        const value = h("strong", { class: "cab-delay-result-value" });
+        return { el: div("cab-delay-result-item", h("span", {}, label), value), value };
+      };
+      const diff = item("实测差值（触摸 − 按键）");
+      const touchTip = item("推荐 A 区触摸延迟");
+      const keyTip = item("推荐主按键延迟");
+      const touch = delayRow("touch", "A 区触摸延迟");
+      const keys = delayRow("button", "主按键延迟");
+      const ms = (value) => (Number.isFinite(value) ? value + " ms" : "见上屏");
+      resultCard.replaceChildren(h("h2", {}, "延迟自测结果"), diff.el, touchTip.el, keyTip.el, touch.row, keys.row,
+        pillAction("点按预览 / 长按套用推荐并保存", "delay.applyRecommended"),
+        pillAction("长按保存当前延迟", "delay.save"),
+        pillAction("退出", "delay.exit"));
+      return [touch.sync, keys.sync, ({ delays, meter }) => {
+        resultCard.querySelector('[data-cab-action="delay.applyRecommended"]').disabled = !meter || !delays?.supported;
+        resultCard.querySelector('[data-cab-action="delay.save"]').disabled = !delays?.supported;
+        setText(diff.value, ms(meter?.diffMs));
+        setText(touchTip.value, delays?.touchSupported ? ms(meter?.recommendedTouchDelayMs) : "不可用");
+        setText(keyTip.value, delays?.buttonSupported ? ms(meter?.recommendedButtonDelayMs) : "不可用");
+      }];
+    }
+    // Runs while the native meter dialog is open: it moves no native node.
+    function syncResult(name, snap) {
+      const native = $("meter-results");
+      const show = name === "latency-meter" && !!native && !native.hidden;
+      if (show) {
+        resultSyncs ??= buildResult();
+        resultSyncs.forEach((sync) => sync(snap));
+      }
+      resultCard.hidden = !show;
+      if (show) focusAt(getFocusables(), resultCursor, resultCard);
+    }
+    function comPage() {
+      const cards = COM_PORTS.map(([id, label]) => {
+        const port = h("strong", { class: "cab-com-port" });
+        const note = h("span", { class: "cab-com-state" });
+        return { id, port, note, el: div("cab-com-card", h("span", { class: "cab-com-role" }, label), port, note) };
+      });
+      const role = pillText();
+      const row = pillRow("com.adapt", "舞萌 COM 口适配", "", role, pillAction("应用一键适配", "com.adapt"));
+      pillSyncs.push(() => {
+        for (const { id, el, port, note } of cards) {
+          const text = nativeText(id);
+          const found = /COM\s*\d+/i.exec(text)?.[0].replace(/\s+/g, "").toUpperCase();
+          const rest = text.replace(/COM\s*\d+/i, "").replace(/^[\s·:：,，—-]+|[\s·:：,，—-]+$/g, "");
+          const known = /[^\s—-]/.test(text);
+          const bad = known && (!found || /应为|未|冲突|错误|异常|失败|占用/.test(rest));
+          setText(port, found ?? "—");
+          setText(note, !known ? "等待读取" : rest || "已识别");
+          setData(el, "data-tone", !known ? null : bad ? "error" : "ok");
+        }
+        setMuted(row, $("adapt-com").disabled);
+        setText(role, nativeText("com-role") || "—");
+        setSub(row, nativeText("com-progress") || "等待读取端口状态");
+      });
+      const list = div("cab-pill-list");
+      portal.mount($("com-prime-role").closest("label"), list);
+      list.append(row);
+      return [div("cab-com-grid", ...cards.map((card) => card.el)), list];
+    }
+    function lightPage() {
+      const swatches = SWATCHES.map((color, i) => button("", act("light.color", { color }), "cab-pill-swatch",
+        { "data-swatch": i, "aria-label": "颜色 " + color, "aria-pressed": "false" }));
+      const hex = pillText();
+      const brightness = pillStepper("亮度", "light.brightness", 5);
+      const onConnect = pillSwitch("连接检测", "onConnect");
+      const keepOn = pillSwitch("无控制信号时不休眠", "keepOn");
+      const effect = pillSeg(EFFECTS, "light.effect", "effect");
+      const timeout = pillSeg(TIMEOUTS, "light.timeout", "minutes");
+      const effectRow = pillRow("light.effect", "待机灯效", "开启“不休眠”后可用", effect.el);
+      const timeoutRow = pillRow("light.timeout", "关游戏后休眠", "关闭“不休眠”后可用", timeout.el);
+      pillSyncs.push(({ lighting }) => {
+        const color = String(lighting?.color ?? "").toUpperCase();
+        const level = lighting?.brightness;
+        const awake = !!lighting?.keepOn;
+        swatches.forEach((el, i) => setData(el, "aria-pressed", String(SWATCHES[i] === color)));
+        setText(hex, color || "—");
+        brightness.set(Number.isFinite(level) ? level + "%" : "—", (level || 0) / 100);
+        onConnect.set(!!lighting?.onConnect);
+        keepOn.set(awake);
+        effect.set(awake ? lighting?.idleEffect : null);
+        timeout.set(awake ? null : lighting?.timeout);
+        setMuted(effectRow, !awake);
+        setMuted(timeoutRow, awake);
+      });
+      return div("cab-pill-list",
+        pillRow("light.color", "检测与待机颜色", "", div("cab-pill-swatches", ...swatches), hex,
+          button("色板精调", act("light.picker"), "cab-pill-opt")),
+        pillRow("light.brightness", "全局亮度", "", brightness.el),
+        pillRow("light.onConnect", "连接检测", "", onConnect.el),
+        pillRow("light.keepOn", "无控制信号时不休眠", "", keepOn.el),
+        effectRow, timeoutRow,
+        pillRow("light.save", "保存软件设置", "", pillAction("保存", "light.save")));
+    }
+    function readerScanPage() {
+      const padSlot = div("cab-reader-pad-slot");
+      portal.mount($("reader-stage"), padSlot);
+      const kind = h("strong", { class: "cab-reader-kind" });
+      const id = h("output", { class: "cab-reader-id" });
+      const recent = div("cab-reader-recent");
+      const poll = pillSeg(POLLS, "reader.poll", "value");
+      const moduleState = pillText();
+      const preference = pillRow("reader.poll", "识别偏好", "", poll.el);
+      const probe = pillRow("reader.probe", "读卡器模块", "", moduleState, pillAction("重新检测模块", "reader.probe"));
+      let signature = null;
+      pillSyncs.push(({ reader }) => {
+        setText(kind, nativeText("reader-card-title") || "等待刷卡");
+        setText(id, nativeText("reader-id") || "—");
+        poll.set(reader?.pollPref);
+        setMuted(preference, $("reader-poll-pref").disabled);
+        setMuted(probe, $("reader-probe").disabled);
+        setText(moduleState, reader?.moduleText || "状态未知");
+        setSub(probe, reader?.scanText);
+        // Reuse the renderer's masked IDs and localized timestamps.
+        const items = [...$("reader-recent-list").querySelectorAll("button")].slice(0, 3)
+          .map((card) => [...card.children].map((part) => part.textContent));
+        const next = JSON.stringify(items);
+        if (next === signature) return;
+        signature = next;
+        recent.replaceChildren(...(items.length ? items : [["还没有刷卡记录"]])
+          .map((parts) => h("div", {}, ...parts.map((part) => h("span", {}, part)))));
+      });
+      return [
+        div("cab-reader-hero", padSlot, div("cab-reader-info", kind, id, recent)),
+        div("cab-pill-list", preference, probe),
+      ];
+    }
+    function readerModePage() {
+      const seg = div("cab-pill-seg");
+      const row = pillRow("reader.mode", "工作模式", "", seg);
+      let signature = null;
+      pillSyncs.push(() => {
+        const native = [...($("reader-mode-tabs")?.querySelectorAll("button") ?? [])];
+        const modes = native.map((el) =>
+          [el.dataset.readerMode, el.querySelector("strong").textContent.trim()]);
+        const next = JSON.stringify(modes);
+        if (next !== signature) {
+          signature = next;
+          seg.replaceChildren(...modes.map(([value, label], index) =>
+            button(label, act("reader.mode", { value, index }), "cab-pill-opt", { "data-value": value })));
+        }
+        setMuted(row, native.every((el) => el.disabled));
+        setSub(row, nativeText("reader-mode-note"));
+        native.forEach((el, i) => {
+          const on = ["aria-pressed", "aria-selected", "aria-checked"].some((name) => el.getAttribute(name) === "true") ||
+            ["active", "is-active", "selected", "primary"].some((name) => el.classList.contains(name));
+          setData(seg.children[i], "aria-pressed", String(on));
+          seg.children[i].disabled = el.disabled;
+        });
+      });
+      return div("cab-pill-list", row);
+    }
+    // read(snap) gives { current, latest, status, notes }.
+    function versionRow(id, title, read) {
+      const versions = pillText();
+      const row = pillRow(id, title, "", versions);
+      row.classList.remove("cab-pill-row");
+      row.classList.add("cab-version");
+      pillSyncs.push((snap) => {
+        const info = read(snap);
+        setText(versions, (info.current || "—") + (info.latest && info.latest !== info.current ? " → " + info.latest : ""));
+        setSub(row, [info.status, info.notes].filter(Boolean).join(" · ") || "尚未检查更新");
+      });
+      return row;
+    }
+    function firmwarePage(snap) {
+      // Target, file picker and progress stay native: show them on demand.
+      const local = button("选择 UF2 文件", () => {
+        portal.mount($("fw-local-section"), content);
+        if (!content.contains($("update-target"))) portal.mount($("update-target")?.closest(".card"), content);
+        onUiAction("update.chooseLocal");
+      }, "cab-pill-action");
+      const online = pillRow("update.flashOnline", "在线自动更新", "长按 4 键 2.5s，免键鼠；刷写时不要拔线",
+        pillAction("开始更新", "update.flashOnline"));
+      const file = pillRow("update.chooseLocal", "本地 UF2 刷写", "需要键盘和鼠标", local);
+      pillSyncs.push(({ connected, updates }) => {
+        setMuted(online, !connected || !updates?.fwCanFlash);
+        setMuted(file, $("choose-firmware").disabled);
+      });
+      return div("cab-pill-list",
+        versionRow("update.firmware", "手台固件", ({ updates }) => ({
+          current: updates?.fwCurrent, latest: updates?.fwLatest, status: updates?.fwSummary,
+        })),
+        online,
+        file);
+    }
+    function studioPage() {
+      const open = pillAction("打开更新详情", "update.openStudio");
+      const check = pillRow("update.checkStudio", "检查更新", "查询上位机最新版本", pillAction("立即检查", "update.checkStudio"));
+      pillSyncs.push(({ updates }) => {
+        setText(open, updates?.studioState === "available" ? "查看可用更新" : "打开更新详情");
+        setMuted(check, $("update-refresh").disabled);
+        setSub(check, $("update-refresh").title);
+      });
+      return div("cab-pill-list",
+        versionRow("update.studio", "ArcDeck Studio", ({ updates }) => ({
+          current: updates?.studioCurrent, latest: updates?.studioLatest, status: updates?.studioSummary,
+        })),
+        check,
+        pillRow("update.openStudio", "上位机更新", "查看更新要点并安装", open));
+    }
     function buildContent(name, group, snap, dirtyReason, uacPending) {
       const mount = (el) => portal.mount(el, content);
       if (CONFIRM[name])
         return content.append(div("cab-offline-card",
           ...confirmBody(name, name === "dirty-confirm" ? dirtyReason : null, name === "com-uac-confirm" && uacPending)));
       if (name === "menu") return content.append(tiles(MENU, "menu.pick"));
-      if (name === "update") content.append(tabs(["固件更新", "上位机更新"], group, "update.group"));
+      const groups = States.STATES[name].groups;
+      if (groups) content.append(tabs(groups, group, name + ".group"));
       if (!snap.connected && NEEDS_DEVICE.has(name))
         return content.append(offlineCard());
       if (name === "calibration") {
         const curva = isCurva(snap);
         const items = CALIBRATION.slice(0, curva ? 4 : 3).map((item) => [...item]);
-        if (!curva && !snap.primeThresholds?.length) items[1][2] = "纯键版：跳过 A 区触摸，只测按键";
+        if (!curva && !snap.primeThresholds?.length) items[1][2] = "纯键版：仅可调整主按键延迟";
         content.append(tiles(items, "calibration.pick", 2));
       } else if (name === "zero-drift-options") content.append(zeroDriftOptions());
+      else if (name === "delay-config") content.append(delayPage());
       else if (name === "settings") {
-        content.append(tabs(["端口与角色", "灯光"], group, "settings.group"));
-        if (group === 1) {
-          mount(document.querySelector(".lighting-card"));
-          return void mount($("save-preferences"));
-        }
-        mount(document.querySelector(".com-card"));
-        if (snap.backend === "prime-touch-only") return;
-        const fields = div("config-general");
-        content.append(h("section", { class: "card" }, h("h2", {}, "玩家角色与去抖"), fields));
-        for (const id of ["role", "debounce"]) portal.mount($(id)?.closest("label"), fields);
-        fields.append(button("长按保存到设备", act("arc.click", { key: 4 }), "primary", { "data-cab-save": true, "data-key": 4 }));
-      } else if (name === "reader") mount($("page-reader"));
-      else if (name === "update" && group === 0) {
-        // BOOTSEL disconnects the serial device before the local write.
-        if (!snap.connected) content.append(offlineCard());
-        mount($("fw-online-title")?.closest(".card"));
-        mount($("fw-local-section"));
-        if (!content.contains($("update-target"))) mount($("update-target")?.closest(".card"));
+        if (group === 1) content.append(snap.lighting?.supported ? lightPage() :
+          div("cab-offline-card", "当前设备不支持灯光设置。"));
+        else content.append(...comPage());
+      } else if (name === "reader") {
+        if (group === 0) return content.append(...readerScanPage());
+        content.append(readerModePage());
+        // The pill above replaces the mode card; the light controls stay native.
+        const modeCard = $("reader-mode-card");
+        const lower = modeCard?.closest(".reader-lower");
+        const lights = [...(lower?.children ?? [])].filter((el) => !el.contains(modeCard));
+        if (lights.length) lights.forEach(mount);
+        else mount(lower);
       } else if (name === "update") {
-        content.append(h("section", { class: "card" }, h("h2", {}, "ArcDeck Studio"),
-          h("p", { "data-cab-studio": true }),
-          div("row",
-            button("立即检查", () => $("update-refresh")?.click()),
-            button("打开上位机更新", () => $("update-badge")?.click(), "primary"))));
+        // BOOTSEL disconnects the serial device before the local write.
+        if (group === 0 && !snap.connected) content.append(offlineCard());
+        content.append(group === 0 ? firmwarePage(snap) : studioPage());
       } else if (name === "advanced") {
         content.append(h("p", { class: "cab-caption" }, "请用键盘和鼠标操作，向下滚动查看全部。长按 5 键 2.5 秒退出。"));
+        if (snap.backend?.startsWith("prime")) {
+          const quick = div("row");
+          content.append(quick);
+          portal.mount($("prime-fullscreen-test"), quick);
+        }
         mount($("page-config"));
         mount($("page-advanced"));
       }
@@ -676,10 +1007,12 @@
     function markCursor(name, cursor) {
       const items = [...content.querySelectorAll(".cab-menu-tile")];
       if (items.length) return items.forEach((el, i) => setData(el, "aria-current", i === cursor ? "true" : null));
-      if (!["settings", "reader", "update"].includes(name) || !Number.isInteger(cursor)) return;
-      const list = getFocusables();
+      if (PILL_PAGES.has(name)) focusAt(getFocusables(), cursor, content);
+    }
+    function focusAt(list, cursor, box) {
+      if (!Number.isInteger(cursor)) return;
       const target = list.length ? list[((cursor % list.length) + list.length) % list.length] : null;
-      content.querySelectorAll("[data-cab-focus]").forEach((el) => el !== target && el.removeAttribute("data-cab-focus"));
+      box.querySelectorAll("[data-cab-focus]").forEach((el) => el !== target && el.removeAttribute("data-cab-focus"));
       if (!target || target.dataset.cabFocus === "true") return;
       target.dataset.cabFocus = "true";
       target.scrollIntoView({ block: "nearest" });
@@ -709,9 +1042,14 @@
       hintStrip.hidden = !gate;
       if (gate) setText(hintText, gate === "sampling" ? "采样中，请勿触碰 · 5 取消"
         : sticky ? `${sticky} 仍在触发 · 4 按漂移继续 · 5 取消` : "请移开双手，保持空载 · 5 取消");
+      resultCursor = cursor;
+      syncResult(name, snapshot);
 
       // Never clear a slot or cache an unbuilt page during a native dialog.
-      if (document.querySelector("dialog[open]")) return;
+      if (document.querySelector("dialog[open]")) {
+        if (name === "update") syncPills(snapshot);
+        return;
+      }
       if (disc) {
         if (contentKey !== null) clearContent();
         portal.mount($("topology")?.closest(".touch-stage"), stageSlot);
@@ -727,8 +1065,7 @@
       }
       // choosePage() in the renderer may have hidden a mounted page again.
       content.querySelectorAll(":scope > .page:not(.active)").forEach((el) => el.classList.add("active"));
-      const studio = content.querySelector("[data-cab-studio]");
-      if (studio) setText(studio, $("update-badge")?.title || "当前版本 " + ($("update-badge-text")?.textContent ?? "—"));
+      syncPills(snapshot);
       if (name === "zero-drift-options") syncZeroDrift(zdChecks, cursor);
       else markCursor(name, cursor);
     }

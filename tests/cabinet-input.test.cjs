@@ -67,15 +67,15 @@ test("cabinet modules also load as browser globals without DOM or require", () =
   assert.equal(input.snapshot().state, "overview");
 });
 
-test("all 24 states share immutable key legends and the fixed page/item order", () => {
+test("all 28 states share immutable key legends and the fixed page/item order", () => {
   const { STATES, PAGES, CALIBRATION_ITEMS } = States;
   assert.deepEqual(PAGES, ["overview", "calibration", "settings", "reader", "update", "advanced"]);
-  assert.deepEqual(CALIBRATION_ITEMS, ["field-check", "latency-meter", "auto-cal", "zero-drift"]);
+  assert.deepEqual(CALIBRATION_ITEMS, ["field-check", "delay-config", "auto-cal", "zero-drift"]);
   assert.equal(STATES.menu.items, PAGES);
   assert.equal(STATES.calibration.items, CALIBRATION_ITEMS);
   assert.deepEqual(STATES.overview.keys, {});
   assert.equal(STATES.align.storageKey, "portraitAlign.v2");
-  assert.equal(Object.keys(STATES).length, 24);
+  assert.equal(Object.keys(STATES).length, 28);
   for (const [name, view] of Object.entries(STATES)) {
     assert.equal(view.topView, name);
     assert.ok(["normal", "hidden", "overlay"].includes(view.arcMode));
@@ -276,7 +276,7 @@ test("disabled chords staggered by 80 ms do not confirm, go back or change value
   }
 });
 
-for (const state of ["calibration", "settings", "reader", "update"])
+for (const state of ["calibration", "settings", "reader", "update", "delay-config"])
   test(state + " changes page on release only and suppresses 1+8", () => {
     assert.equal(States.STATES[state].keys[8].label, "◀ 上一页");
     assert.equal(States.STATES[state].keys[1].label, "下一页 ▶");
@@ -379,9 +379,106 @@ for (const state of ["tune", "jelly"])
     assert.deepEqual(r.actions(), [state + ".applyRam", "device.saveFlash"]);
   });
 
+test("capsule rows select vertically and repeat horizontally after chord arbitration", () => {
+  assert.deepEqual(States.STATES.settings.groups, ["舞萌 COM 口", "灯光"]);
+  assert.deepEqual(States.STATES.reader.groups, ["刷卡检测", "模式与灯光"]);
+  assert.deepEqual(States.STATES.update.groups, ["固件更新", "上位机更新"]);
+  assert.deepEqual(States.STATES["delay-config"].items,
+    ["A 区触摸延迟", "主按键延迟", "延迟归零", "开始节拍器自测", "保存延迟"]);
+  for (const state of ["settings", "reader", "update", "delay-config"]) {
+    const prefix = state === "delay-config" ? "delay" : state;
+    const r = replay(state);
+    for (const key of [3, 6]) {
+      r.frame([key]);
+      r.frame([]);
+    }
+    for (const key of [2, 7]) {
+      r.frame([key]);
+      const start = key === 2 ? 0 : 600;
+      r.until(start + 120);
+      r.until(start + 570);
+      r.until(start + 600);
+      r.frame([]);
+    }
+    assert.deepEqual(r.actions(), ["next", "prev", "inc", "inc", "dec", "dec"].map((a) => prefix + "." + a));
+  }
+});
+
+test("calibration start and delay writes show progress immediately and never accept a tap", () => {
+  for (const [state, context, action] of [
+    ["zero-drift-options", { writeFlash: false }, "zeroDrift.confirm"],
+    ["zero-drift-options", { writeFlash: true }, "zeroDrift.confirm"],
+    ["auto-cal-confirm", {}, "autoCal.confirm"],
+    ["delay-config", { row: 0 }, "delay.save"],
+    ["delay-config", { row: 1 }, "delay.save"],
+    ["delay-config", { row: 2 }, "delay.reset"],
+    ["delay-config", { row: 3 }, "latency.start"],
+    ["delay-config", { row: 4 }, "delay.save"],
+    ["delay-config", { row: 0, rowId: "delay.reset" }, "delay.reset"],
+    ["delay-config", { row: 1, rowId: "delay.meter" }, "latency.start"],
+  ]) {
+    const r = replay();
+    r.input.setState(state, context);
+    assert.equal(r.snapshot().view.page, "calibration");
+    assert.equal(r.snapshot().view.disc, false);
+    assert.equal(r.snapshot().view.arcMode, "normal");
+    r.input.activateKey(4);
+    r.frame([4]);
+    assert.equal(r.hold().progress, 0);
+    r.until(2499);
+    r.frame([]);
+    assert.deepEqual(r.actions(), []);
+    r.frame([4]);
+    r.until(4999);
+    assert.deepEqual(r.actions(), [action]);
+    r.frame([]);
+    assert.deepEqual(r.actions(), [action]);
+  }
+});
+
+test("result confirm follows the selected control when an unsupported axis is omitted", () => {
+  const result = (rowId) => States.resolve("latency-meter", { phase: "result", row: 1, rowId }).keys[4];
+  assert.equal(result("delay.applyRecommended").tap, "latency.apply");
+  assert.equal(result("delay.applyRecommended").hold, "delay.applyRecommended");
+  assert.equal(result("delay.exit").tap, "latency.close");
+  assert.equal(result("delay.save").holdMs, 2500);
+  for (const name of ["firmware-confirm", "studio-confirm"]) {
+    const r = replay(name);
+    r.frame([4]);
+    r.until(2499);
+    assert.deepEqual(r.actions(), []);
+    r.until(2500);
+    assert.deepEqual(r.actions(), [name.split("-")[0] + ".go"]);
+  }
+});
+
+test("meter result selection preserves the lock and separates preview from writing", () => {
+  const r = replay();
+  const row = (row) => r.input.setState("latency-meter", { phase: "result", row });
+  row(2);
+  assert.equal(r.snapshot().view.arcMode, "overlay");
+  assert.equal(r.snapshot().view.disc, true);
+  r.until(600);
+  row(0);
+  assert.equal(r.snapshot().lockUntil, 800);
+  r.until(800);
+  r.frame([4]);
+  r.frame([]);
+  assert.deepEqual(r.actions(), []);
+  r.frame([4]);
+  r.until(3300);
+  r.frame([]);
+  row(2);
+  r.frame([4]);
+  r.frame([]);
+  r.frame([4]);
+  r.until(5800);
+  r.frame([]);
+  assert.deepEqual(r.actions(), ["delay.save", "latency.apply", "delay.applyRecommended"]);
+});
+
 test("dangerous confirmations replace taps in both input and legends", () => {
   for (const state of [
-    "zero-drift-options",
     "settings",
     "reader",
     "update",
@@ -392,10 +489,7 @@ test("dangerous confirmations replace taps in both input and legends", () => {
     const r = replay(state);
     const safe = r.snapshot().view.keys[4];
     assert.ok(safe.tap);
-    r.input.setState(
-      state,
-      state === "zero-drift-options" ? { writeFlash: true } : { dangerous: true },
-    );
+    r.input.setState(state, { dangerous: true });
     const key = r.snapshot().view.keys[4];
     assert.equal(key.tap, undefined);
     assert.match(key.label, /长按/);
@@ -598,6 +692,7 @@ for (const state of ["auto-cal-result", "zero-drift-result", "latency-meter"])
       assert.deepEqual(r.actions(), []);
       const expected = r.snapshot().view.keys[key].tap;
       r.frame([key]);
+      r.frame([]);
       assert.equal(r.events[0].action, expected);
     }
   });
@@ -616,5 +711,6 @@ test("meter running disables navigation and explicit lock expires at exactly 800
   r.until(900);
   assert.deepEqual(r.actions(), []);
   r.frame([4]);
+  r.frame([]);
   assert.deepEqual(r.actions(), ["latency.apply"]);
 });

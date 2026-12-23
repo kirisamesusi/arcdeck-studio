@@ -92,6 +92,198 @@ async function connect(port, backend) {
   await until(`document.body.dataset.backend === ${JSON.stringify(backend)} && !busy`, backend);
 }
 
+async function cabinetBridge() {
+  await open({ backend: "curva" });
+  await connect("MOCK1", "curva");
+  const snapshot = () => js("window.__arcdeckCabinetBridge.getSnapshot()");
+  const act = (expr) => js("window.__arcdeckCabinetBridge.actions." + expr);
+  const initial = await snapshot();
+  assert.equal(initial.functionKeys.length, 6);
+  assert.deepEqual(initial.functionKeys.map((key) => key.keyName),
+    await js("draft.key.slice(8, 14).map(M.keyName)"));
+  assert.equal(initial.reader.connected, true);
+  assert.equal(initial.updates.fwCanFlash, !(await js("__e2e.disabled('fw-online-flash')")));
+  await act("setDelay('touch', 501)");
+  await act("setDelay('button', -1)");
+  assert.deepEqual((await snapshot()).delays, {
+    touchMs: 500, buttonMs: 0, supported: true, touchSupported: true, buttonSupported: true, dirty: true,
+  });
+  assert.equal(await js("__e2e.value('delay-touch-range')"), "500");
+  await act("saveDelay()");
+  await until("!busy && rpDelay.touchDelayMs === 500", "save delay");
+  await act("resetDelay()");
+  await until("!busy && rpDelay.touchDelayMs === 0", "reset delay");
+  await act("setLighting({color:'#abcdef', brightness:37, onConnect:false, idleEffect:'breathe'})");
+  assert.equal(await js("__e2e.disabled('light-timeout')"), true);
+  assert.equal((await snapshot()).lighting.keepOn, true);
+  await act("setLighting({keepOn:false, timeout:10})");
+  assert.deepEqual((await snapshot()).lighting, {
+    color: "#abcdef", brightness: 37, onConnect: false, keepOn: false,
+    idleEffect: "breathe", timeout: 10, supported: true,
+  });
+  assert.equal(await js("__e2e.text('brightness-value')"), "37%");
+  assert.equal(await js("__e2e.disabled('light-timeout')"), false);
+  await act("setLighting(" + JSON.stringify(initial.lighting) + ")");
+  await act("setPage('reader')");
+  await until("!__e2e.disabled('reader-poll-pref')", "reader ready");
+  await act("setReaderPollPref('felica')");
+  await until("reader.status.pollPref === 'felica'", "reader preference");
+  await act("setReaderMode('passthrough')");
+  await until("reader.status.mode === 'passthrough'", "reader mode");
+  assert.equal(await js("__e2e.disabled('reader-poll-pref')"), true);
+  await act("setReaderPollPref('typea')");
+  assert.equal((await snapshot()).reader.pollPref, "felica");
+  await act("setReaderMode('aime')");
+  await until("reader.status.mode === 'aime'", "reader mode restored");
+}
+
+async function cabinetDelayPage() {
+  // The optical fixture leaves physical buttons fully under test control.
+  await open({ backend: "curva", scenario: "curva-optical" });
+  await connect("MOCK1", "curva");
+  await js(`
+    document.hasFocus = () => true;
+    startCabinet({ shell: "cabinet" });
+    if (document.documentElement.dataset.cabState === "align")
+      document.querySelector(".cab-align-card button:last-child").click();
+    document.querySelector(".cab-topbar > button").click();
+    document.querySelector('[data-cab-page="calibration"].cab-menu-tile').click();
+    document.querySelectorAll(".cab-menu-tile")[1].click();
+    window.__e2e.arc = (key) => document.querySelector('.cab-arc-key[data-key="' + key + '"]');
+    window.__e2e.tap = (key) => __e2e.arc(key).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    true;
+  `);
+  const state = () => js("document.documentElement.dataset.cabState");
+  assert.equal(await state(), "delay-config");
+  await js("__e2e.tap(3); __e2e.tap(2); __e2e.tap(4)");
+  assert.equal(await js("__e2e.value('delay-button-input')"), "1");
+  assert.equal(await js("rpDelay.buttonDelayMs"), 0);
+  await js(`
+    __e2e.tap(3); __e2e.tap(3);
+    api.hint("curva-buttons", 8);
+  `);
+  await until("meter.active", "cabinet hold starts metronome");
+  await js("api.hint('curva-buttons', 0)");
+  await until("last.buttons === 0", "meter key released");
+  assert.equal(await state(), "latency-meter");
+  assert.equal(await js("__e2e.text('meter-prompt')"), "请勿触碰机台，3 秒后开始…");
+  await until("meter.phase === 'touch'", "real three-second countdown");
+  await js(`
+    meter.touchOffsets = Array(10).fill(-30);
+    meter.buttonOffsets = Array(10).fill(0);
+    finishLatencyMeter();
+  `);
+  await until("!!__e2e.arc(4)", "meter result keys");
+  assert.deepEqual(await js(`Array.from(document.querySelectorAll(".cab-delay-result-value"), el => el.textContent)`),
+    ["-30 ms", "30 ms", "0 ms"]);
+  assert.equal(await js(`((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)
+    (document.querySelector(".cab-delay-result-card"))`), true);
+  await js("__e2e.tap(5)");
+  assert.equal(await state(), "latency-meter");
+  await sleep(850);
+  await js("__e2e.tap(4)");
+  assert.equal(await js("__e2e.value('delay-touch-input')"), "30");
+  assert.equal(await js("rpDelay.touchDelayMs"), 0);
+  await js("api.hint('curva-buttons', 8)");
+  await until("!busy && rpDelay.touchDelayMs === 30", "long press applies and saves recommendation");
+  await js("api.hint('curva-buttons', 0)");
+  await until("last.buttons === 0", "recommendation key released");
+  await js(`
+    document.querySelector('.cab-delay-result-card [data-cab-step="-1"]').click();
+    __e2e.tap(5);
+  `);
+  assert.equal(await state(), "delay-config");
+  assert.equal(await js("__e2e.value('delay-touch-input')"), "29");
+  await js("__e2e.tap(5)");
+  assert.equal(await state(), "calibration");
+  await js("cabinetEmit('window-state', {shell:'desktop'})");
+}
+
+async function cabinetControls() {
+  const start = async (backend) => {
+    await open({ backend, ...(backend === "curva" ? { scenario: "curva-optical" } : {}) });
+    await connect("MOCK1", backend);
+    await js(`
+      document.hasFocus = () => true;
+      startCabinet({ shell: "cabinet" });
+      if (document.documentElement.dataset.cabState === "align")
+        document.querySelector(".cab-align-card button:last-child").click();
+      Object.assign(__e2e, {
+        tap: (key) => document.querySelector('.cab-arc-key[data-key="' + key + '"]').dispatchEvent(new MouseEvent("click", { bubbles: true })),
+        pick: (name) => document.querySelector('.cab-menu-tile[data-cab-page="' + name + '"]').click(),
+        row: (name) => document.querySelector('[data-cab-row="' + name + '"]'),
+        focus: () => document.querySelector(".cab-circle-content [data-cab-focus]")?.dataset.cabRow,
+        home(id) {
+          const el = $(id), parent = el.parentNode, next = el.nextSibling;
+          this.restored = () => $(id) === el && el.parentNode === parent && el.nextSibling === next;
+        },
+      });
+      true;
+    `);
+  };
+  const exit = () => js("cabinetEmit('window-state', {shell:'desktop'})");
+  await start("curva");
+  assert.equal(await js("document.querySelectorAll('.cab-fn-key').length"), 6);
+  assert.equal(await js(`cabinetEmit("telemetry", {buttons: 0x3f00});
+    document.querySelectorAll(".cab-fn-key.is-on").length`), 6);
+  assert.equal(await js(`cabinetEmit("telemetry", {buttons: 0});
+    document.querySelectorAll(".cab-fn-key.is-on").length`), 0);
+  await js(`document.querySelector(".cab-topbar > button").click(); __e2e.pick("settings")`);
+  assert.equal(await js("__e2e.focus()"), "group");
+  await js("__e2e.tap(2); __e2e.tap(3)");
+  assert.equal(await js("__e2e.focus()"), "light.color");
+  assert.equal(await js("document.querySelectorAll('.cab-pill-swatch').length"), 8);
+  for (let i = 0; i < 8; i++) {
+    assert.equal(await js(`const swatch${i} = document.querySelector('[data-swatch="${i}"]');
+      swatch${i}.click();
+      getComputedStyle(swatch${i}).getPropertyValue("--cab-swatch").trim() === $("light-color").value`), true);
+  }
+  await js("__e2e.tap(2)");
+  assert.equal(await js("__e2e.value('light-color')"), "#579bff");
+  await js("__e2e.tap(3); __e2e.tap(2)");
+  assert.equal(await js("__e2e.value('light-brightness')"), "55");
+  await js("__e2e.tap(3); __e2e.tap(3)");
+  assert.equal(await js("__e2e.focus()"), "light.keepOn");
+  for (let i = 0; i < 2; i++) {
+    const before = await js("$('light-keep-on').checked");
+    await js("__e2e.tap(7)");
+    assert.deepEqual(await js(`[$("light-keep-on").checked, $("light-timeout").disabled,
+      __e2e.row("light.timeout").classList.contains("is-muted"),
+      __e2e.row("light.effect").classList.contains("is-muted")]`), [!before, !before, !before, before]);
+    await js("__e2e.tap(3); __e2e.tap(2)");
+    assert.equal(await js("__e2e.focus()"), before ? "light.timeout" : "light.effect");
+    await js("__e2e.tap(6)");
+  }
+  await js("__e2e.tap(5); __e2e.home('reader-stage'); __e2e.pick('reader')");
+  assert.equal(await js("!!document.querySelector('.cab-reader-pad-slot #reader-stage')"), true);
+  await until("!$('reader-poll-pref').disabled && !__e2e.row('reader.poll').classList.contains('is-muted')", "reader controls");
+  await js("__e2e.tap(3); __e2e.tap(2)");
+  await until("reader.status.pollPref === 'felica'", "cabinet polling preference");
+  await js(`__e2e.row('group').querySelector('[data-cab-group="1"]').click()`);
+  assert.equal(await js("__e2e.restored() && !!document.querySelector('#page-reader #reader-stage')"), true);
+  await until("!__e2e.row('reader.mode').classList.contains('is-muted')", "reader modes");
+  await js("__e2e.tap(3); __e2e.tap(2)");
+  await until("reader.status.mode === 'passthrough'", "cabinet reader mode");
+  await js("__e2e.tap(5); __e2e.pick('reader'); __e2e.tap(5)");
+  assert.equal(await js("__e2e.restored()"), true);
+  await js("__e2e.pick('reader')");
+  await exit();
+  assert.equal(await js("__e2e.restored()"), true);
+
+  await start("prime-combo");
+  await js(`__e2e.home("prime-fullscreen-test");
+    document.querySelector(".cab-topbar > button").click(); __e2e.pick("advanced"); __e2e.tap(4)`);
+  assert.equal(await js("!!document.querySelector('.cab-circle-content #prime-fullscreen-test')"), true);
+  await until("!__arcdeckCabinetBridge.getSnapshot().uiLocked", "advanced ready");
+  await js(`document.querySelector('.cab-window [data-key="5"]').dispatchEvent(
+    new PointerEvent("pointerdown", { bubbles: true, button: 0, isPrimary: true }))`);
+  await until("document.documentElement.dataset.cabState === 'menu'", "advanced hold exit");
+  assert.equal(await js("__e2e.restored()"), true);
+  await js("__e2e.pick('advanced'); __e2e.tap(4)");
+  await exit();
+  assert.equal(await js("__e2e.restored() && !!document.querySelector('#page-overview #prime-fullscreen-test')"), true);
+}
+
 async function backends() {
   for (const [k, backend] of BACKENDS.entries()) {
     await open({ backend });
@@ -196,13 +388,15 @@ async function curvaReplacement() {
   await connect("MOCK1", "curva");
   await until("last && !busy && !__e2e.disabled('curva-zero-drift-btn')", "panel snapshot");
   assert.equal(await js("last.active.filter(Boolean).length"), 11);
-  assert.match(await js("__e2e.text('presence-hint')"), /支持 8 主键 . 6 功能键/);
+  assert.equal(await js("__e2e.text('presence-hint')"), "实时检测在位 8 主键 / 6 功能键");
   const seen = () => js("__e2e.text('stat-inputs')");
   assert.equal(await seen(), "本次按过 0 主键 / 0 功能键");
   for (const [bits, all] of [[0x2001, false], [0, false], [0x2001, false],
                              [0, false], [0x3fff, true], [0, true]]) {
     await js(`api.hint("curva-buttons", ${bits})`);
     await until(`last.buttons === ${bits}`, "button snapshot");
+    assert.deepEqual(await js("__arcdeckCabinetBridge.getSnapshot().functionKeys.map(k => k.pressed)"),
+      Array.from({ length: 6 }, (_, i) => !!(bits & (1 << (i + 8)))));
     assert.equal(await seen(), all
       ? "本次按过 8 主键 / 6 功能键" : "本次按过 1 主键 / 1 功能键");
   }
@@ -341,13 +535,16 @@ app.whenReady().then(async () => {
     webPreferences: { backgroundThrottling: false },
   });
   try {
+    await cabinetBridge();
+    await cabinetControls();
+    await cabinetDelayPage();
     await backends();
     await curvaRepair();
     await curvaReplacement();
     await curvaOpticalLab();
     await dualOneP();
     await diy();
-    console.log("E2E PASS: four backends (visibility, disabled, focus, statistics), Curva receive + presets, panel rebuild, optical lab, 8+6 inputs, dual-1P wizard, DIY pairing");
+    console.log("E2E PASS: cabinet bridge, four backends (visibility, disabled, focus, statistics), Curva receive + presets, panel rebuild, optical lab, 8+6 inputs, dual-1P wizard, DIY pairing");
     app.exit(0);
   } catch (error) {
     console.error(error);

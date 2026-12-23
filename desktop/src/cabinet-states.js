@@ -2,7 +2,7 @@
   "use strict";
 
   const PAGES = ["overview", "calibration", "settings", "reader", "update", "advanced"];
-  const CALIBRATION_ITEMS = ["field-check", "latency-meter", "auto-cal", "zero-drift"];
+  const CALIBRATION_ITEMS = ["field-check", "delay-config", "auto-cal", "zero-drift"];
   const COMBO_WINDOW_MS = 120;
   const tap = (action, label) => ({ tap: action, label });
   const repeat = (action, label) => ({ ...tap(action, label), repeat: true });
@@ -34,11 +34,15 @@
   // Reserve a chord window even where that chord is disabled, so the
   // first of two staggered keys cannot adjust a value or confirm a write.
   const guardedTap = (action, label) => ({ ...tap(action, label), deferMs: COMBO_WINDOW_MS });
-  const mainKeys = (prefix, inc, dec) => ({
+  const rowKeys = (prefix) => ({
+    3: tap(prefix + ".next", "下一行 ↓"),
+    6: tap(prefix + ".prev", "上一行 ↑"),
+    2: { ...guardedTap(prefix + ".inc", "右选 / 增加"), repeat: true },
+    7: { ...guardedTap(prefix + ".dec", "左选 / 减少"), repeat: true },
+  });
+  const mainKeys = (prefix) => ({
     ...pages,
-    ...select(prefix),
-    2: guardedTap(prefix + ".inc", inc),
-    7: guardedTap(prefix + ".dec", dec),
+    ...rowKeys(prefix),
     4: guardedTap(prefix + ".confirm", "确认"),
     5: guardedTap(prefix + ".back", "返回 / 取消"),
   });
@@ -115,17 +119,50 @@
     4: implicit("fieldCheck.finish", "长按完成"),
     5: implicit("fieldCheck.reset", "长按重置"),
   });
+  const delayRows = ["A 区触摸延迟", "主按键延迟"];
+  const saveDelay = hold("delay.save", "长按保存延迟");
+  define(
+    "delay-config",
+    "calibration",
+    false,
+    "normal",
+    { ...mainKeys("delay"), 4: saveDelay },
+    {
+      items: [...delayRows, "延迟归零", "开始节拍器自测", "保存延迟"],
+      rowConfirm: [saveDelay, saveDelay, hold("delay.reset", "长按归零"), hold("latency.start", "长按开始自测"), saveDelay],
+    },
+  );
+  const closeMeter = tap("latency.close", "退出自测");
   define(
     "latency-meter",
     "calibration",
     true,
-    "hidden",
+    "overlay",
+    { 4: hold("latency.start", "长按开始自测"), 5: closeMeter },
     {
-      4: tap("latency.start", "开始"),
-      5: tap("latency.close", "关闭"),
+      items: [...delayRows, "套用推荐", "保存延迟", "退出"],
+      postLockMs: 800,
+      resultKeys: {
+        ...rowKeys("delay"),
+        4: { ...hold("delay.applyRecommended", "预览 / 长按套用并保存"), tap: "latency.apply" },
+        5: closeMeter,
+      },
     },
-    { postLockMs: 800, resultKey: tap("latency.apply", "套用保存") },
   );
+  define("firmware-confirm", "update", false, "normal", {
+    2: tap("firmware.ack", "切换确认"),
+    7: tap("firmware.ack", "切换确认"),
+    4: hold("firmware.go", "长按开始刷写"),
+    5: tap("firmware.cancel", "取消"),
+  }, { dialog: true });
+  define("studio-confirm", "update", false, "normal", {
+    4: hold("studio.go", "长按安装更新"),
+    5: tap("studio.cancel", "关闭"),
+  }, { dialog: true });
+  define("auto-cal-confirm", "calibration", false, "normal", {
+    4: hold("autoCal.confirm", "长按开始校准"),
+    5: tap("autoCal.cancel", "取消"),
+  });
   define(
     "zero-drift-options",
     "calibration",
@@ -135,11 +172,11 @@
       ...select("zeroDrift"),
       2: tap("zeroDrift.toggle", "切换勾选"),
       7: tap("zeroDrift.toggle", "切换勾选"),
-      ...confirm("zeroDrift"),
+      4: hold("zeroDrift.confirm", "长按开始复位"),
+      5: tap("zeroDrift.cancel", "取消"),
     },
     {
       items: ["rebuildBaseline", "writeFlash"],
-      dangerKey: hold("zeroDrift.confirm", "长按确认写入 Flash"),
     },
   );
   for (const kind of ["zero-drift", "auto-cal"]) {
@@ -174,10 +211,13 @@
       name,
       false,
       "normal",
-      mainKeys(name, update ? "下一组" : "增加 / 切组", update ? "上一组" : "减少 / 切组"),
+      mainKeys(name),
       {
-        groups:
-          { settings: ["端口与角色", "灯光"], update: ["固件更新", "上位机更新"] }[name] || [],
+        groups: {
+          settings: ["舞萌 COM 口", "灯光"],
+          reader: ["刷卡检测", "模式与灯光"],
+          update: ["固件更新", "上位机更新"],
+        }[name],
         dangerKey: hold(
           update ? "update.flash" : "device.saveFlash",
           update ? "长按刷写" : "长按保存",
@@ -251,7 +291,7 @@
     if (!Object.hasOwn(STATES, name)) throw new RangeError("Unknown cabinet state: " + name);
     const base = STATES[name];
     const view = { ...base, page: base.page ?? context.page ?? null };
-    if (context.uiLock || base.lockAllKeys || (base.resultKey && context.phase === "running"))
+    if (context.uiLock || base.lockAllKeys || (base.resultKeys && context.phase === "running"))
       return freeze({
         ...view,
         keys: {},
@@ -261,9 +301,25 @@
       });
     let four;
     if (base.dangerKey && (context.dangerous || context.writeFlash)) four = base.dangerKey;
-    if (base.resultKey && context.phase === "result") four = base.resultKey;
+    if (base.rowConfirm) four = base.rowConfirm[context.row ?? 0];
+    if (base.resultKeys && context.phase === "result") {
+      view.keys = base.resultKeys;
+      if ([0, 1, 3].includes(context.row)) four = saveDelay;
+      if (context.row === 4) four = closeMeter;
+    }
+    // Unsupported controls are omitted from the live focus list.
+    // Resolve against the row identity, never its compressed index.
+    if (context.rowId && (base.rowConfirm || (base.resultKeys && context.phase === "result"))) {
+      four = {
+        "delay.touch": saveDelay, "delay.button": saveDelay, "delay.save": saveDelay,
+        "delay.reset": hold("delay.reset", "长按归零"),
+        "delay.meter": hold("latency.start", "长按开始自测"),
+        "delay.applyRecommended": base.resultKeys?.[4],
+        "delay.exit": closeMeter,
+      }[context.rowId];
+    }
     if (base.forceKey && context.stickyWait) four = base.forceKey;
-    if (four) view.keys = { ...base.keys, 4: four };
+    if (four) view.keys = { ...view.keys, 4: four };
     return freeze(view);
   }
   function freeze(value) {

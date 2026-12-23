@@ -1219,7 +1219,7 @@ function makeUI() {
     tile.className = "function-key absent";
     tile.id = "function-" + i;
     const label = document.createElement("span");
-    label.textContent = "功能 " + (i + 1);
+    label.textContent = functionKeyLabel(i);
     const button = document.createElement("button");
     button.className = "key-bind";
     button.id = "bind-" + i;
@@ -1811,9 +1811,13 @@ function renderThresholds() {
   if (caps.has("touch-curva")) renderPresetBar();
   renderCurvaZoneStates();
 }
+const functionKeyLabel = (i) => "功能 " + (i + 1);
+function buttonsFresh() {
+  return connected && received && Date.now() - received < 500;
+}
 function renderFunctionKeys() {
   const mask = activeMask(),
-    fresh = connected && received && Date.now() - received < 500;
+    fresh = buttonsFresh();
   for (let i = 0; i < 6; i++) {
     const tile = $("function-" + i);
     tile.classList.toggle("absent", !(mask & (1 << (i + 8))));
@@ -5807,16 +5811,20 @@ $("color-plane").addEventListener("keydown", (e) => {
 $("color-hue").addEventListener("input", () =>
   updatePickerHsv({ h: Number($("color-hue").value) }),
 );
-function usePickerColor(color) {
-  if (!/^#[0-9a-f]{6}$/i.test(color)) {
-    text("color-error", "请输入 #RRGGBB 格式的颜色");
-    return;
-  }
-  if (pickerTarget === "reader") {
+function setPickerTargetColor(target, color) {
+  if (!/^#[0-9a-f]{6}$/i.test(color)) return false;
+  if (target === "reader") {
     editReaderLight({ color: color.toLowerCase() });
   } else {
     $("light-color").value = color.toLowerCase();
     renderLightChoices();
+  }
+  return true;
+}
+function usePickerColor(color) {
+  if (!setPickerTargetColor(pickerTarget, color)) {
+    text("color-error", "请输入 #RRGGBB 格式的颜色");
+    return;
   }
   $("color-picker").close();
 }
@@ -6720,7 +6728,11 @@ function startCurvaZeroDrift() {
   renderCurvaZdCount(3);
   session.timer = setInterval(() => {
     if (curvaZd !== session) return clearInterval(session.timer);
-    if (!dialog.open || epoch !== editEpoch || last?.game) return stopCurvaZeroDrift();
+    if (!dialog.open || epoch !== editEpoch || last?.game) {
+      stopCurvaZeroDrift();
+      if (dialog.open) dialog.close();
+      return;
+    }
     session.remaining--;
     renderCurvaZdCount(Math.max(session.remaining, 0));
     if (session.remaining > 0) return;
@@ -7655,8 +7667,7 @@ function closeFieldCheck() {
   const dialog = $("field-check-dialog");
   if (dialog.open) dialog.close();
 }
-for (const id of ["field-check-open", "field-check-open-adv"])
-  $(id).addEventListener("click", openFieldCheck);
+$("field-check-open").addEventListener("click", openFieldCheck);
 $("fc-close").addEventListener("click", closeFieldCheck);
 $("fc-reset").addEventListener("click", () => {
   resetFieldCheck();
@@ -8825,8 +8836,8 @@ function onMeterButtonFrame(btnDown, nowMs) {
 function meterTickLoop() {
   if (!meter.active) return;
   const now = performance.now(),
-    period = M.METRONOME_PERIOD_MS,
     elapsed = now - meter.beat0,
+    period = elapsed < 0 ? 1000 : M.METRONOME_PERIOD_MS,
     beatIdx = Math.floor(elapsed / period),
     frac = ((elapsed % period) + period) % period / period;
   // Shrink outer candy ring cleanly toward the target circle on every beat.
@@ -8837,13 +8848,13 @@ function meterTickLoop() {
   if (beatIdx !== meter.lastBeatIdx) {
     meter.lastBeatIdx = beatIdx;
     if (meter.phase === "countdown") {
-      const rem = 3 - beatIdx;
+      const rem = -beatIdx;
       if (rem > 0) {
         playMeterTick(true);
         meterFlash("is-beat");
         text("meter-phase-pill", `倒计时 ${rem}`);
         text("meter-core", String(rem));
-        text("meter-prompt", `听节拍准备… ${rem} 秒后开始敲击任意内屏 A 区`);
+        text("meter-prompt", `请勿触碰机台，${rem} 秒后开始…`);
       } else {
         meter.phase = "touch";
         meter.lastTapAt = 0;
@@ -8883,12 +8894,13 @@ function startLatencyMeter() {
   resetMeterUi();
   meter.active = true;
   meter.phase = "countdown";
-  meter.beat0 = performance.now() + 120;
+  // Count real seconds independently of the 600 ms playing tempo.
+  meter.beat0 = performance.now() + 3000;
   meter.lastBeatIdx = -1;
   text("meter-start", "重新开始");
   text("meter-phase-pill", "倒计时 3");
   text("meter-core", "3");
-  text("meter-prompt", "听节拍准备… 3 秒后开始敲击任意内屏 A 区");
+  text("meter-prompt", "请勿触碰机台，3 秒后开始…");
   text("meter-tap-badge", "先感受节拍速度，倒计时结束再敲击");
   updatePrimeStream();
   meter.rafId = requestAnimationFrame(meterTickLoop);
@@ -10522,19 +10534,56 @@ window.__arcdeckCabinetBridge = (() => {
     const ctx = curvaZoneCtx(),
       faults = M.curvaFaultZoneSet(curvaIsoStale ? null : ctx?.status, ctx?.thresholds),
       keys = config?.key?.slice(0, 8) ?? [],
-      dirtyCount = M.unsavedItems(unsavedState(last, true)).length,
+      fresh = buttonsFresh(),
+      unsaved = unsavedState(last, true),
+      dirtyCount = M.unsavedItems(unsaved).length,
       focused = document.activeElement;
     for (const zone of ctx?.isolation.zones ?? []) faults.add(zone);
     return {
       connected, backend, page, dirty: dirtyCount > 0, dirtyCount,
       last: structuredClone(last), epoch: editEpoch, selectedZone: touchSelection,
       live: structuredClone(touchFrame), meterActive: meter.active,
+      meter: meter.summary && { ...meter.summary },
       windowState: structuredClone(cabinetWindowState),
       activePreset: activePresetLevel(),
       faultZones: [...faults],
       disabledZones: ctx ? names.flatMap((_, i) => curvaZoneOff(i) ? [i] : []) : [],
       mappedCodes: keys.map(mappedCode),
       keyNames: keys.map(M.keyName),
+      functionKeys: Array.from({ length: 6 }, (_, index) => ({
+        index, label: functionKeyLabel(index),
+        keyName: draft ? M.keyName(draft.key[index + 8]) : "—",
+        pressed: !!(fresh && last.buttons & (1 << (index + 8))),
+      })),
+      delays: {
+        touchMs: clampDelayUi($("delay-touch-input").value),
+        buttonMs: clampDelayUi($("delay-button-input").value),
+        supported: !$("delay-apply").disabled,
+        touchSupported: !$("delay-touch-input").disabled,
+        buttonSupported: !$("delay-button-input").disabled,
+        dirty: !!(unsaved.delay?.dirty || unsaved.delay?.drafts.length),
+      },
+      lighting: {
+        color: $("light-color").value, brightness: Number($("light-brightness").value),
+        onConnect: $("light-on-connect").checked, keepOn: $("light-keep-on").checked,
+        idleEffect: selectedEffect, timeout: Number($("light-timeout").value),
+        supported: Caps.visible("leds idle", caps),
+      },
+      reader: {
+        moduleText: $("reader-module-pill").textContent,
+        scanText: $("reader-scan-pill").textContent,
+        pollPref: $("reader-poll-pref").value, mode: reader.status?.mode ?? null,
+        connected: readerLinked(), lastCards: structuredClone(reader.recent),
+      },
+      updates: {
+        fwCurrent: $("fw-online-current").textContent, fwLatest: $("fw-online-latest").textContent,
+        fwSummary: $("fw-online-status").textContent || $("fw-online-state").textContent,
+        fwCanFlash: !$("fw-online-flash").disabled,
+        studioCurrent: $("studio-update-current").textContent,
+        studioLatest: $("studio-update-latest").textContent,
+        studioState: $("studio-update-state").dataset.state,
+        studioSummary: $("studio-update-status").textContent || $("studio-update-state").textContent,
+      },
       zoneNames: [...names],
       thresholds: ctx?.thresholds.slice() ?? [],
       primeThresholds: prime?.thresholds.slice() ?? [],
@@ -10654,7 +10703,53 @@ window.__arcdeckCabinetBridge = (() => {
     });
   }
 
+  // Drive the same controls as the desktop. Disabled inputs must stay inert
+  // even for synthetic events (dispatchEvent does not check disabled).
+  function editControl(id, value, event) {
+    const el = $(id);
+    if (value === undefined || el.disabled) return;
+    if (el.options && ![...el.options].some((o) => !o.disabled && o.value === String(value))) return;
+    if (el.type === "checkbox") el.checked = value;
+    else el.value = String(value);
+    el.dispatchEvent(new Event(event, { bubbles: true }));
+  }
+  function setDelay(kind, ms) {
+    if (kind !== "touch" && kind !== "button") return;
+    editControl("delay-" + kind + "-input", clampDelayUi(ms), "input");
+  }
+  function setLighting({ color, brightness, onConnect, keepOn, idleEffect, timeout }) {
+    if (!Caps.visible("leds idle", caps)) return;
+    if (color !== undefined) setPickerTargetColor("light", color);
+    editControl("light-brightness", brightness, "input");
+    editControl("light-on-connect", onConnect, "change");
+    // Selecting an effect enables keep-on. An explicit switch wins, so a
+    // complete snapshot with keepOn=false can restore the sleep timeout.
+    if (idleEffect !== undefined)
+      [...$("idle-effect-tabs").querySelectorAll("[data-effect]")]
+        .find((el) => el.dataset.effect === idleEffect)?.click();
+    editControl("light-keep-on", keepOn, "change");
+    editControl("light-timeout", timeout, "change");
+  }
+
   const actions = Object.freeze({
+    setDelay,
+    resetDelay: () => $("delay-reset").click(),
+    saveDelay: () => $("delay-apply").click(),
+    setLighting,
+    openColorPicker: () => $("open-color").click(),
+    savePreferences: () => $("save-preferences").click(),
+    setReaderPollPref: (val) => editControl("reader-poll-pref", val, "change"),
+    probeReader: () => $("reader-probe").click(),
+    setReaderMode: (val) => [...$("reader-mode-tabs").querySelectorAll("[data-reader-mode]")]
+      .find((el) => el.dataset.readerMode === val)?.click(),
+    checkStudioUpdate: () => $("update-refresh").click(),
+    openStudioUpdate: () => $("update-badge").click(),
+    startOnlineFwFlash: () => $("fw-online-flash").click(),
+    chooseLocalFw() {
+      if ($("choose-firmware").disabled) return;
+      if ($("fw-local-section").hidden) $("fw-online-early-local").click();
+      $("choose-firmware").click();
+    },
     setPage(name) {
       if (typeof name === "string" && $("page-" + name)?.classList.contains("page"))
         choosePage(name);
@@ -10695,6 +10790,11 @@ window.__arcdeckCabinetBridge = (() => {
     openLatencyMeter: () => $("open-latency-meter").click(),
     startLatencyMeter: () => $("meter-start").click(),
     applyLatencyMeter: () => $("meter-apply").click(),
+    previewLatencyRecommendation() {
+      if (!meter.summary) return;
+      setDelay("touch", meter.summary.recommendedTouchDelayMs);
+      setDelay("button", meter.summary.recommendedButtonDelayMs);
+    },
     closeLatencyMeter: () => $("meter-close").click(),
     openZeroDrift: () => $("curva-zero-drift-btn").click(),
     openAutoCalibrate: () => $(caps.has("touch-prime") ? "prime-optimise" : "curva-calibrate-auto").click(),

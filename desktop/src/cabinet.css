@@ -263,7 +263,7 @@ html[data-shell="cabinet"] .cab-top-body {
 }
 html[data-shell="cabinet"] .cab-overview-panel {
   display: grid;
-  grid-template-columns: 420px 960px;
+  grid-template-columns: 420px minmax(0, 1fr);
   grid-template-rows: 120px minmax(0, 1fr);
   gap: 12px;
   height: 100%;
@@ -419,14 +419,82 @@ html[data-shell="cabinet"] .cab-facts dd {
   white-space: nowrap;
 }
 
-/* ---- Overview: 34 live bars. 960 - 2 x 4px border = 952 = 34 x 28px ----
+/* ---- Overview, right: live bars over the 6 function keys ----
+   392px row = 240 bars + 12 gap + 140 keys (136 + 4px shadow). */
+html[data-shell="cabinet"] .cab-overview-right {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+}
+html[data-shell="cabinet"] .cab-fn-row {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  /* Room for the 4px hard shadows inside .cab-top's clip. */
+  padding: 0 4px 4px 0;
+  list-style: none;
+}
+html[data-shell="cabinet"] .cab-fn-key {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-width: 0;
+  height: 136px;
+  padding: 12px 8px;
+  border: 3px solid var(--cab-line);
+  border-radius: 28px;
+  background: var(--ad-surface);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  color: var(--ink);
+  text-align: center;
+}
+html[data-shell="cabinet"] .cab-fn-title {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-fn-badge {
+  max-width: 100%;
+  padding: 4px 12px;
+  overflow: hidden;
+  border: 3px solid var(--cab-candy-line);
+  border-radius: 999px;
+  background: var(--yellow);
+  color: var(--cab-candy-ink);
+  font: 500 17px/1.3 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-fn-key.is-on {
+  border-color: var(--cab-candy-line);
+  background: var(--mint);
+  box-shadow: none;
+  color: var(--cab-candy-ink);
+  transform: translate(4px, 4px);
+}
+
+/* ---- Overview: 34 live bars. 960 - 8 border - 32 padding = 920;
+   (920 - 33 x 4px gap) / 34 = 23px per column, 20px bar inside ----
    Per bar: --d (0..1 live) and --t (0..1 trigger line), release = 0.65 T. */
 html[data-shell="cabinet"] .cab-levels {
   display: grid;
-  grid-template-columns: repeat(34, 28px);
+  grid-template-columns: repeat(34, minmax(0, 1fr));
+  gap: 4px;
+  min-width: 0;
+  min-height: 0;
   height: 100%;
   margin: 0;
-  padding: 16px 0 8px;
+  padding: 12px 16px 8px;
   overflow: hidden;
   border: 4px solid var(--cab-line);
   border-radius: 24px;
@@ -875,14 +943,22 @@ html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-stat span 
   font-size: 15px;
 }
 html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-stat strong {
-  font-size: 26px;
+  font-size: 30px;
   line-height: 1.3;
+  white-space: nowrap;
 }
+/* The recommendation is the answer of the whole test, so it is never cut off. */
 html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .meter-rec {
-  overflow: hidden;
+  overflow: hidden auto;
   border-width: 3px;
-  font-size: 17px;
+  background: var(--ad-tint-yellow);
+  color: var(--ink);
+  font-size: 20px;
   line-height: 1.5;
+}
+/* Cabinet starts from the delay page and previews recommendations before saving. */
+html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] :is(#meter-start, #meter-apply) {
+  display: none;
 }
 html[data-shell="cabinet"] #latency-meter[data-cab-slot="top"] .dialog-actions {
   grid-row: 5;
@@ -1016,6 +1092,7 @@ html[data-shell="cabinet"] #curva-zero-drift-dialog[data-cab-slot="top"] > * {
   min-height: 0;
   margin: 0;
 }
+html[data-shell="cabinet"] #curva-zero-drift-dialog[data-cab-slot="top"] #curva-zd-start,
 html[data-shell="cabinet"] #curva-zero-drift-dialog[data-cab-slot="top"] .zd-save-ref {
   display: none;
 }
@@ -1674,6 +1751,515 @@ html[data-shell="cabinet"] .cab-align-readout output {
   font-variant-numeric: tabular-nums;
 }
 
+/* ==================== CANDY PILL ROWS ====================
+   Shared by 校准体验 / 基础设置 / 读卡器 / 固件与更新. Keys 3 / 6 move
+   data-cab-focus between rows, 2 / 7 change the control on the right.
+   76px rows + 12px gaps: 8 rows fit the 720px content box without scrolling. */
+html[data-shell="cabinet"] .cab-pill-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  /* Room for the lifted row and its outline inside the scroll clip. */
+  padding: 4px;
+  list-style: none;
+}
+html[data-shell="cabinet"] .cab-pill-row[data-cab-row="group"] {
+  justify-content: center;
+  margin: 4px 0 12px;
+  padding-block: 8px;
+  min-height: 66px;
+}
+html[data-shell="cabinet"] .cab-version,
+html[data-shell="cabinet"] .cab-pill-row {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+  min-height: 76px;
+  padding: 14px 20px;
+  border: 3px solid var(--cab-line);
+  border-radius: 22px;
+  background: var(--ad-surface);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  color: var(--ink);
+  text-align: left;
+}
+html[data-shell="cabinet"] .cab-pill-row:hover:not(:disabled) {
+  background: var(--ad-surface-soft);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  transform: none;
+}
+html[data-shell="cabinet"] .cab-pill-row[data-cab-focus="true"],
+html[data-shell="cabinet"] .cab-pill-row[data-cab-focus="true"]:hover:not(:disabled) {
+  border-color: var(--cab-focus);
+  outline: 2px solid var(--cab-focus);
+  outline-offset: 0;
+  background: var(--ad-tint-yellow);
+  box-shadow: 6px 6px 0 var(--cab-shadow);
+  transform: translate(-2px, -2px);
+}
+html[data-shell="cabinet"] .cab-pill-row[data-cab-focus="true"]::before {
+  content: "";
+  position: absolute;
+  top: 16px;
+  bottom: 16px;
+  left: 6px;
+  width: 8px;
+  border-radius: 999px;
+  background: var(--page-color, var(--sky));
+}
+/* Mutually exclusive options stay readable, but clearly out of play. */
+html[data-shell="cabinet"] .cab-pill-row.is-muted,
+html[data-shell="cabinet"] .cab-pill-row.is-muted:hover:not(:disabled) {
+  border-style: dashed;
+  box-shadow: none;
+  opacity: 0.48;
+  transform: none;
+}
+html[data-shell="cabinet"] .cab-pill-row.is-muted,
+html[data-shell="cabinet"] .cab-pill-row.is-muted button {
+  cursor: not-allowed;
+}
+html[data-shell="cabinet"] .cab-pill-meta {
+  display: grid;
+  flex: 1 1 0;
+  gap: 4px;
+  min-width: 0;
+}
+html[data-shell="cabinet"] :is(.cab-version, .cab-pill-row) .cab-pill-meta .cab-pill-title {
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] :is(.cab-version, .cab-pill-row) .cab-pill-meta .cab-pill-sub {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- Row controls: segment, stepper, switch, swatches, action ---- */
+html[data-shell="cabinet"] :is(.cab-pill-seg, .cab-pill-stepper, .cab-pill-swatches) {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+html[data-shell="cabinet"] :is(.cab-pill-opt, .cab-pill-step, .cab-pill-action) {
+  flex: none;
+  min-width: 48px;
+  height: 44px;
+  min-height: 0;
+  padding: 0 16px;
+  border: 3px solid var(--cab-line);
+  border-radius: 999px;
+  background: var(--ad-surface-inset);
+  box-shadow: none;
+  color: var(--ink);
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1;
+}
+html[data-shell="cabinet"] :is(.cab-pill-opt, .cab-pill-step):hover:not(:disabled) {
+  background: var(--cab-hover);
+  box-shadow: none;
+  transform: none;
+}
+html[data-shell="cabinet"] .cab-pill-opt[aria-pressed="true"],
+html[data-shell="cabinet"] .cab-pill-opt[aria-pressed="true"]:hover:not(:disabled) {
+  border-color: var(--cab-candy-line);
+  background: var(--page-color, var(--sky));
+  box-shadow: 3px 3px 0 var(--cab-shadow);
+  color: var(--cab-candy-ink);
+}
+html[data-shell="cabinet"] .cab-pill-step {
+  width: 52px;
+  padding: 0;
+  font: 600 28px/1 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+html[data-shell="cabinet"] .cab-pill-num {
+  min-width: 120px;
+  color: var(--ink);
+  font: 500 28px/1 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+/* --cab-fill is a bare 0..1 number, set with style.setProperty(). */
+html[data-shell="cabinet"] .cab-pill-bar {
+  position: relative;
+  flex: none;
+  width: 200px;
+  height: 24px;
+  overflow: hidden;
+  border: 3px solid var(--cab-line);
+  border-radius: 999px;
+  background: var(--ad-surface-inset);
+}
+html[data-shell="cabinet"] .cab-pill-bar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--page-color, var(--sky));
+  transform: scaleX(clamp(0, var(--cab-fill, 0), 1));
+  transform-origin: left center;
+}
+html[data-shell="cabinet"] .cab-pill-switch,
+html[data-shell="cabinet"] .cab-pill-switch:hover:not(:disabled) {
+  position: relative;
+  flex: none;
+  width: 72px;
+  min-width: 0;
+  height: 38px;
+  min-height: 0;
+  padding: 0;
+  border: 3px solid var(--cab-line);
+  border-radius: 999px;
+  background: var(--ad-surface-inset);
+  box-shadow: 3px 3px 0 var(--cab-shadow);
+  transform: none;
+}
+html[data-shell="cabinet"] .cab-pill-switch::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  border: 3px solid var(--cab-candy-line);
+  border-radius: 50%;
+  background: #fffdf9;
+  transition: transform 0.12s;
+}
+html[data-shell="cabinet"] .cab-pill-switch.is-on,
+html[data-shell="cabinet"] .cab-pill-switch.is-on:hover:not(:disabled) {
+  border-color: var(--cab-candy-line);
+  background: var(--mint);
+}
+html[data-shell="cabinet"] .cab-pill-switch.is-on::after {
+  transform: translateX(34px);
+}
+/* An inline --cab-swatch (setProperty) wins over the data-swatch presets. */
+html[data-shell="cabinet"] .cab-pill-swatch,
+html[data-shell="cabinet"] .cab-pill-swatch:hover:not(:disabled) {
+  flex: none;
+  width: 40px;
+  min-width: 0;
+  height: 40px;
+  min-height: 0;
+  padding: 0;
+  border: 3px solid var(--cab-candy-line);
+  border-radius: 12px;
+  background: var(--cab-swatch, var(--sky));
+  box-shadow: none;
+  transform: none;
+}
+html[data-shell="cabinet"] .cab-pill-swatch[data-swatch="0"] {
+  --cab-swatch: #579bff;
+}
+html[data-shell="cabinet"] .cab-pill-swatch[data-swatch="1"] {
+  --cab-swatch: #ff8fb8;
+}
+html[data-shell="cabinet"] .cab-pill-swatch[data-swatch="2"] {
+  --cab-swatch: #7ce3c6;
+}
+html[data-shell="cabinet"] .cab-pill-swatch[data-swatch="3"] {
+  --cab-swatch: #ffe07a;
+}
+html[data-shell="cabinet"] .cab-pill-swatch[data-swatch="4"] {
+  --cab-swatch: #c3b0ff;
+}
+html[data-shell="cabinet"] .cab-pill-swatch[data-swatch="5"] {
+  --cab-swatch: #ffb894;
+}
+html[data-shell="cabinet"] .cab-pill-swatch[data-swatch="6"] {
+  --cab-swatch: #ff5c77;
+}
+html[data-shell="cabinet"] .cab-pill-swatch[data-swatch="7"] {
+  --cab-swatch: #ffffff;
+}
+html[data-shell="cabinet"] .cab-pill-swatch[aria-pressed="true"],
+html[data-shell="cabinet"] .cab-pill-swatch[aria-pressed="true"]:hover:not(:disabled) {
+  border-width: 4px;
+  outline: 3px solid var(--cab-focus);
+  outline-offset: 2px;
+}
+html[data-shell="cabinet"] .cab-pill-hex {
+  flex: none;
+  min-width: 112px;
+  margin-left: 4px;
+  padding: 8px 12px;
+  border: 3px solid var(--cab-line);
+  border-radius: 999px;
+  background: var(--ad-surface-inset);
+  color: var(--ink);
+  font: 500 17px/1.2 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  text-align: center;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-pill-action {
+  min-width: 128px;
+  height: 48px;
+  padding: 0 20px;
+  border-color: var(--cab-candy-line);
+  background: var(--page-color, var(--sky));
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  color: var(--cab-candy-ink);
+  font-size: 18px;
+}
+html[data-shell="cabinet"] .cab-pill-action:hover:not(:disabled) {
+  background: var(--yellow);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  transform: none;
+}
+html[data-shell="cabinet"] .cab-pill-action:active:not(:disabled) {
+  box-shadow: none;
+  transform: translate(4px, 4px);
+}
+html[data-shell="cabinet"] .cab-pill-action:disabled {
+  box-shadow: none;
+}
+
+/* ---- maimai COM ports: touch / light / admin / reader ---- */
+html[data-shell="cabinet"] .cab-com-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+}
+html[data-shell="cabinet"] .cab-com-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 168px;
+  padding: 16px 12px;
+  border: 3px solid var(--cab-line);
+  border-radius: 22px;
+  background: var(--ad-surface);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  color: var(--ink);
+  text-align: center;
+}
+html[data-shell="cabinet"] .cab-com-role {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+html[data-shell="cabinet"] .cab-com-port {
+  max-width: 100%;
+  overflow: hidden;
+  font: 500 44px/1.1 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-com-state {
+  max-width: 100%;
+  padding: 4px 12px;
+  overflow: hidden;
+  border: 3px solid var(--cab-line);
+  border-radius: 999px;
+  background: var(--ad-surface-inset);
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-com-card[data-tone="ok"] .cab-com-state {
+  border-color: var(--cab-candy-line);
+  background: var(--mint);
+  color: var(--cab-candy-ink);
+}
+html[data-shell="cabinet"] .cab-com-card[data-tone="error"] {
+  border-color: var(--ad-warn-border);
+  background: var(--ad-warn-bg);
+}
+html[data-shell="cabinet"] .cab-com-card[data-tone="error"] .cab-com-state {
+  border-color: var(--ad-warn-border);
+  background: var(--ad-warn-bg);
+  color: var(--ad-warn-ink);
+}
+
+/* ---- Delay result: two recommended values, adjusted in place ---- */
+html[data-shell="cabinet"] .cab-delay-result-card {
+  top: 50%;
+  z-index: 4;
+  width: calc(960px * var(--cab-fit));
+  max-height: calc(720px * var(--cab-fit));
+  overflow: auto;
+  transform: translate(-50%, -50%);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 20px;
+  min-width: 0;
+  margin: 4px;
+  padding: 20px;
+  border: 3px solid var(--cab-line);
+  border-radius: 22px;
+  background: var(--ad-tint-mint);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  color: var(--ink);
+}
+html[data-shell="cabinet"] .cab-delay-result-item {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+html[data-shell="cabinet"] .cab-delay-result-value {
+  font: 500 48px/1 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-delay-result-card > :is(h2, .cab-pill-row) {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+html[data-shell="cabinet"] .cab-delay-result-card > .cab-pill-action {
+  height: auto;
+  min-height: 52px;
+  line-height: 1.35;
+  white-space: normal;
+}
+html[data-shell="cabinet"] .cab-delay-result-card > .cab-pill-action[data-cab-focus="true"] {
+  outline: 4px solid var(--cab-focus);
+  outline-offset: 3px;
+}
+
+/* ---- Reader hero: the real #reader-stage moves into the pad slot ----
+   440 - 12 = 428px wide at 1.586:1 = 270px, + 12 = 282 inside the 290 row.
+   The ratio is kept so the card faces are never cropped. */
+html[data-shell="cabinet"] .cab-reader-hero {
+  display: grid;
+  grid-template-columns: 440px minmax(0, 1fr);
+  gap: 18px;
+  align-items: stretch;
+  min-width: 0;
+  min-height: 290px;
+}
+html[data-shell="cabinet"] .cab-reader-pad-slot {
+  display: grid;
+  align-content: center;
+  min-width: 0;
+  /* Room for the 8px hard shadow. */
+  padding: 4px 8px 8px 4px;
+}
+/* Colours stay with style.css, which has one set per state and theme. */
+html[data-shell="cabinet"] .cab-reader-pad-slot #reader-stage {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  border-width: 4px;
+  border-radius: 24px;
+  box-shadow: 8px 8px 0 var(--cab-shadow);
+  transform: none;
+}
+html[data-shell="cabinet"] .cab-reader-pad-slot #reader-stage :is(.reader-ripple, .reader-seal) {
+  width: 88px;
+  height: 88px;
+  margin: -44px 0 0 -44px;
+}
+html[data-shell="cabinet"] .cab-reader-pad-slot #reader-stage .reader-seal {
+  border-width: 3px;
+  box-shadow: 4px 4px 0 var(--cab-candy-line);
+}
+html[data-shell="cabinet"] .cab-reader-pad-slot #reader-stage .reader-seal svg {
+  width: 44px;
+  height: 44px;
+}
+html[data-shell="cabinet"] .cab-reader-pad-slot #reader-stage .reader-pad-top {
+  font-size: 14px;
+}
+html[data-shell="cabinet"] .cab-reader-pad-slot #reader-stage .reader-pad-text strong {
+  font-size: 18px;
+}
+html[data-shell="cabinet"] .cab-reader-pad-slot #reader-stage .reader-pad-text small {
+  font-size: 14px;
+}
+html[data-shell="cabinet"] .cab-reader-info {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  margin: 4px 4px 8px 0;
+  padding: 16px 20px;
+  overflow: hidden;
+  border: 3px solid var(--cab-line);
+  border-radius: 24px;
+  background: var(--ad-surface);
+  box-shadow: 4px 4px 0 var(--cab-shadow);
+  color: var(--ink);
+}
+html[data-shell="cabinet"] .cab-reader-kind {
+  flex: none;
+  color: var(--muted);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+/* 20-digit access codes with spaces stay on one line in the circle. */
+html[data-shell="cabinet"] .cab-reader-id {
+  flex: none;
+  font: 500 30px/1.3 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+/* Three latest taps; older ones would push the hero out of the opening. */
+html[data-shell="cabinet"] .cab-reader-recent {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+html[data-shell="cabinet"] .cab-reader-recent > * {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  height: 40px;
+  padding: 0 16px;
+  overflow: hidden;
+  border: 3px solid var(--cab-line);
+  border-radius: 999px;
+  background: var(--ad-surface-inset);
+  color: var(--ink);
+  font: 500 16px/1.4 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  white-space: nowrap;
+}
+html[data-shell="cabinet"] .cab-reader-recent > *:nth-child(n + 4) {
+  display: none;
+}
+html[data-shell="cabinet"] .cab-reader-recent > * > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ==================== CANDY DARK ====================
    Neutral parts already follow --cab-line / --cab-shadow / --ad-*. These are the
    places where a generic dark rule in style.css would win, or a light literal
@@ -1711,10 +2297,59 @@ html[data-shell="cabinet"][data-theme="dark"] .cab-tune-value {
   background: var(--dm-surface-2);
 }
 
+/* Pill rows, function keys, COM ports and reader. */
+html[data-shell="cabinet"][data-theme="dark"] :is(.cab-fn-key:not(.is-on), .cab-pill-row, .cab-com-card:not([data-tone="error"]), .cab-reader-info) {
+  background: var(--dm-surface);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-fn-key.is-on {
+  border-color: #14101f;
+  background: var(--mint);
+  color: var(--dm-ink-candy);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-pill-row:hover:not(:disabled) {
+  background: var(--dm-surface-2);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-pill-row[data-cab-focus="true"],
+html[data-shell="cabinet"][data-theme="dark"] .cab-pill-row[data-cab-focus="true"]:hover:not(:disabled) {
+  border-color: var(--yellow);
+  outline-color: var(--yellow);
+  background: #332c22;
+}
+html[data-shell="cabinet"][data-theme="dark"] :is(.cab-pill-opt:not([aria-pressed="true"]), .cab-pill-step):not(:hover) {
+  background: var(--dm-surface-2);
+}
+html[data-shell="cabinet"][data-theme="dark"] :is(.cab-pill-bar, .cab-pill-hex, .cab-pill-switch:not(.is-on), .cab-reader-recent > *) {
+  background: var(--dm-surface-inset);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-pill-switch:not(.is-on)::after {
+  background: var(--muted);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-pill-swatch {
+  border-color: var(--dm-border);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-pill-swatch[aria-pressed="true"],
+html[data-shell="cabinet"][data-theme="dark"] .cab-pill-swatch[aria-pressed="true"]:hover:not(:disabled) {
+  border-color: #14101f;
+  outline-color: var(--yellow);
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-delay-result-card {
+  border-color: #4ea892;
+}
+html[data-shell="cabinet"][data-theme="dark"] .cab-reader-pad-slot #reader-stage {
+  box-shadow: 8px 8px 0 var(--dm-shadow);
+}
+
 /* ==================== REDUCED MOTION ==================== */
 @media (prefers-reduced-motion: reduce) {
-  html[data-shell="cabinet"] :is(.cab-win-btn, .cab-menu-tile, .cab-arc-key) {
+  html[data-shell="cabinet"] :is(.cab-win-btn, .cab-menu-tile, .cab-arc-key, .cab-pill-row, .cab-pill-action, .cab-fn-key),
+  html[data-shell="cabinet"] .cab-pill-switch::after {
     transition: none;
+  }
+  html[data-shell="cabinet"] .cab-fn-key.is-on,
+  html[data-shell="cabinet"] .cab-pill-row[data-cab-focus="true"],
+  html[data-shell="cabinet"] .cab-pill-row[data-cab-focus="true"]:hover:not(:disabled),
+  html[data-shell="cabinet"] .cab-pill-action:active:not(:disabled) {
+    transform: none;
   }
   html[data-shell="cabinet"] .cab-win-btn:active:not(:disabled),
   html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"],
