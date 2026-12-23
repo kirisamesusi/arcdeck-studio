@@ -60,6 +60,7 @@
   const EFFECTS = [["solid", "单色"], ["breathe", "呼吸"], ["gradient", "渐变"]];
   const TIMEOUTS = [1, 3, 5, 10, 30].map((n) => [n, n + "分"]);
   const POLLS = [["auto", "自动识别"], ["felica", "优先 FeliCa"], ["typea", "优先 Type-A"]];
+  const HOLD = "长按 4 键 2.5s"; // every holdRows entry of cabinet-shell.js
   const COM_PORTS = [["com-touch", "触摸"], ["com-lighting", "灯光"], ["com-management", "管理"], ["com-nfc", "读卡器"]];
   const CONFIRM = {
     "auto-cal-confirm": {
@@ -609,14 +610,21 @@
       pillSyncs = [];
       contentKey = null;
     }
+    const enabledRows = new WeakSet();
+    let rowsBusy = false;
     function getFocusables() {
       const box = resultCard.hidden ? content : resultCard;
       // Native cards (reader lighting, local UF2, connection) share the
       // same order, but never expose a pill's children as separate rows.
       return [...box.querySelectorAll(".cab-pill-row, " + CONTROLS)].filter((el) => {
-        if (el.closest("[hidden], .is-muted") || el.disabled) return false;
-        if (el.matches(".cab-pill-row")) return !!el.querySelector("button:enabled");
-        return !el.closest(".cab-pill-row") && el.getClientRects().length > 0;
+        if (el.closest("[hidden]")) return false;
+        const pill = el.matches(".cab-pill-row");
+        if (!pill && (el.closest(".cab-pill-row") || !el.getClientRects().length)) return false;
+        const enabled = !el.disabled && !el.closest(".is-muted") && (!pill || !!el.querySelector("button:enabled"));
+        if (enabled) enabledRows.add(el);
+        else if (rowsBusy || el.dataset.cabRow === "update.checkStudio") return enabledRows.has(el);
+        else enabledRows.delete(el);
+        return enabled;
       });
     }
     function tiles(items, action, cols) {
@@ -693,12 +701,28 @@
         ...controls);
     const setSub = (row, text) => setText(row.firstChild.lastChild, text);
     const pillText = () => h("output", { class: "cab-pill-hex" }, "—");
-    const pillAction = (label, name) =>
-      button(label, act(name), "cab-pill-action", { "data-cab-action": name });
+    // Read-only row: same look, but never a stop for keys 3 / 6.
+    function infoRow(...args) {
+      const row = pillRow(...args);
+      row.classList.remove("cab-pill-row");
+      row.classList.add("cab-version");
+      return row;
+    }
+    const pillAction = (label, name, attrs) =>
+      button(label, act(name), "cab-pill-action", { "data-cab-action": name, ...attrs });
+    // A busy row only locks its buttons: it keeps its look and the key focus.
+    const setBusy = (row, busy) => setData(row, "aria-busy", busy ? "true" : null);
     function setMuted(row, muted) {
+      const locked = muted || row.getAttribute("aria-busy") === "true";
       row.classList.toggle("is-muted", muted);
       setData(row, "aria-disabled", muted ? "true" : null);
-      row.querySelectorAll("button").forEach((el) => { el.disabled = muted; });
+      row.querySelectorAll("button").forEach((el) => { el.disabled = locked; });
+    }
+    // Save rows show the write state reported by the renderer, reason first.
+    function setSaveState(row, light, idle) {
+      const error = light?.saving ? "" : light?.error;
+      setData(row, "data-tone", error ? "error" : null);
+      setSub(row, light?.saving ? "正在保存，请稍候…" : error ? `写入失败：${error} · ${HOLD}重试` : idle);
     }
     function pillSeg(items, name, field) {
       const opts = items.map(([value, label]) =>
@@ -721,8 +745,23 @@
         },
       };
     }
-    function pillSwitch(label, field) {
-      const el = button("", act("light.toggle", { field }), "cab-pill-switch",
+    // pick(color) gives the click handler of one swatch.
+    function pillSwatches(pick) {
+      const items = SWATCHES.map((color, i) => button("", pick(color), "cab-pill-swatch",
+        { "data-swatch": i, "aria-label": "颜色 " + color, "aria-pressed": "false" }));
+      const hex = pillText();
+      return {
+        el: div("cab-pill-swatches", ...items),
+        hex,
+        set(value) {
+          const color = String(value ?? "").toUpperCase();
+          items.forEach((el, i) => setData(el, "aria-pressed", String(SWATCHES[i] === color)));
+          setText(hex, color || "—");
+        },
+      };
+    }
+    function pillSwitch(label, onclick) {
+      const el = button("", onclick, "cab-pill-switch",
         { role: "switch", "aria-checked": "false", "aria-label": label });
       return {
         el,
@@ -819,38 +858,38 @@
       return [div("cab-com-grid", ...cards.map((card) => card.el)), list];
     }
     function lightPage() {
-      const swatches = SWATCHES.map((color, i) => button("", act("light.color", { color }), "cab-pill-swatch",
-        { "data-swatch": i, "aria-label": "颜色 " + color, "aria-pressed": "false" }));
-      const hex = pillText();
+      const swatches = pillSwatches((color) => act("light.color", { color }));
       const brightness = pillStepper("亮度", "light.brightness", 5);
-      const onConnect = pillSwitch("连接检测", "onConnect");
-      const keepOn = pillSwitch("无控制信号时不休眠", "keepOn");
+      const onConnect = pillSwitch("连接检测", act("light.toggle", { field: "onConnect" }));
+      const keepOn = pillSwitch("无控制信号时不休眠", act("light.toggle", { field: "keepOn" }));
       const effect = pillSeg(EFFECTS, "light.effect", "effect");
       const timeout = pillSeg(TIMEOUTS, "light.timeout", "minutes");
       const effectRow = pillRow("light.effect", "待机灯效", "开启“不休眠”后可用", effect.el);
       const timeoutRow = pillRow("light.timeout", "关游戏后休眠", "关闭“不休眠”后可用", timeout.el);
+      const save = pillRow("light.save", "保存软件设置", "", pillAction("长按保存", "light.save", { "data-key": 4 }));
+      const always = [
+        pillRow("light.color", "检测与待机颜色", "", swatches.el, swatches.hex,
+          button("色板精调", act("light.picker"), "cab-pill-opt")),
+        pillRow("light.brightness", "全局亮度", "", brightness.el),
+        pillRow("light.onConnect", "连接检测", "", onConnect.el),
+        pillRow("light.keepOn", "无控制信号时不休眠", "", keepOn.el),
+      ];
       pillSyncs.push(({ lighting }) => {
-        const color = String(lighting?.color ?? "").toUpperCase();
         const level = lighting?.brightness;
         const awake = !!lighting?.keepOn;
-        swatches.forEach((el, i) => setData(el, "aria-pressed", String(SWATCHES[i] === color)));
-        setText(hex, color || "—");
+        swatches.set(lighting?.color);
         brightness.set(Number.isFinite(level) ? level + "%" : "—", (level || 0) / 100);
         onConnect.set(!!lighting?.onConnect);
         keepOn.set(awake);
         effect.set(awake ? lighting?.idleEffect : null);
         timeout.set(awake ? null : lighting?.timeout);
+        for (const row of [...always, effectRow, timeoutRow, save]) setBusy(row, !!lighting?.saving);
+        for (const row of [...always, save]) setMuted(row, false);
         setMuted(effectRow, !awake);
         setMuted(timeoutRow, awake);
+        setSaveState(save, lighting, HOLD + "保存灯光与软件设置");
       });
-      return div("cab-pill-list",
-        pillRow("light.color", "检测与待机颜色", "", div("cab-pill-swatches", ...swatches), hex,
-          button("色板精调", act("light.picker"), "cab-pill-opt")),
-        pillRow("light.brightness", "全局亮度", "", brightness.el),
-        pillRow("light.onConnect", "连接检测", "", onConnect.el),
-        pillRow("light.keepOn", "无控制信号时不休眠", "", keepOn.el),
-        effectRow, timeoutRow,
-        pillRow("light.save", "保存软件设置", "", pillAction("保存", "light.save")));
+      return div("cab-pill-list", ...always, effectRow, timeoutRow, save);
     }
     function readerScanPage() {
       const padSlot = div("cab-reader-pad-slot");
@@ -908,14 +947,57 @@
           seg.children[i].disabled = el.disabled;
         });
       });
-      return div("cab-pill-list", row);
+      // Eight rows and the tabs share 720px, so this list uses the dense rows.
+      return div("cab-pill-list cab-pill-dense", row, ...readerLightRows());
+    }
+    function readerLightRows() {
+      const swatches = pillSwatches((color) => act("readerLight.color", { color }));
+      const brightness = pillStepper("读卡器亮度", "readerLight.brightness", 5);
+      const flashOnScan = pillSwitch("刷卡反馈", act("readerLight.toggle", { field: "flashOnScan" }));
+      const keepOn = pillSwitch("无控制信号时不休眠", act("readerLight.toggle", { field: "keepOn" }));
+      const effect = pillSeg(EFFECTS, "readerLight.effect", "effect");
+      const timeout = pillSeg(TIMEOUTS, "readerLight.timeout", "minutes");
+      const effectRow = pillRow("readerLight.effect", "待机灯效", "开启“不休眠”后可用", effect.el);
+      const timeoutRow = pillRow("readerLight.timeout", "无信号后休眠", "关闭“不休眠”后可用", timeout.el);
+      const save = pillRow("readerLight.save", "保存读卡器灯光", "",
+        pillAction("长按保存", "readerLight.save", { "data-key": 4 }));
+      const always = [
+        pillRow("readerLight.color", "读卡区颜色", "", swatches.el, swatches.hex,
+          button("色板精调", act("readerLight.picker"), "cab-pill-opt")),
+        pillRow("readerLight.brightness", "读卡器亮度", "", brightness.el),
+        pillRow("readerLight.flashOnScan", "刷卡反馈", "识别到卡片时闪烁提示", flashOnScan.el),
+        pillRow("readerLight.keepOn", "无控制信号时不休眠", "", keepOn.el),
+      ];
+      pillSyncs.push(({ readerLighting: light }) => {
+        const level = light?.brightness;
+        const awake = !!light?.keepOn;
+        // "supported" also drops while a save is running: the rows are busy
+        // then, not unavailable, so the key focus stays on the save row.
+        const saving = !!light?.saving;
+        const usable = !!light?.supported || saving;
+        swatches.set(light?.color);
+        brightness.set(Number.isFinite(level) ? level + "%" : "—", (level || 0) / 100);
+        flashOnScan.set(!!light?.flashOnScan);
+        keepOn.set(awake);
+        effect.set(awake ? light?.idleEffect : null);
+        timeout.set(awake ? null : light?.timeout);
+        for (const row of [...always, effectRow, timeoutRow, save]) setBusy(row, saving);
+        for (const row of [...always, save]) setMuted(row, !usable);
+        setMuted(effectRow, !usable || !awake);
+        setMuted(timeoutRow, !usable || awake);
+        // Before the light was ever read, an error is a failed read, not a write.
+        if (usable) setSaveState(save, light, [light.statusText, HOLD + "保存"].filter(Boolean).join(" · "));
+        else {
+          setData(save, "data-tone", light?.error ? "error" : null);
+          setSub(save, light?.error || light?.statusText);
+        }
+      });
+      return [...always, effectRow, timeoutRow, save];
     }
     // read(snap) gives { current, latest, status, notes }.
     function versionRow(id, title, read) {
       const versions = pillText();
-      const row = pillRow(id, title, "", versions);
-      row.classList.remove("cab-pill-row");
-      row.classList.add("cab-version");
+      const row = infoRow(id, title, "", versions);
       pillSyncs.push((snap) => {
         const info = read(snap);
         setText(versions, (info.current || "—") + (info.latest && info.latest !== info.current ? " → " + info.latest : ""));
@@ -930,10 +1012,16 @@
         if (!content.contains($("update-target"))) portal.mount($("update-target")?.closest(".card"), content);
         onUiAction("update.chooseLocal");
       }, "cab-pill-action");
-      const online = pillRow("update.flashOnline", "在线自动更新", "长按 4 键 2.5s，免键鼠；刷写时不要拔线",
-        pillAction("开始更新", "update.flashOnline"));
+      const online = pillRow("update.flashOnline", "在线自动更新", HOLD + "开始，免键鼠；刷写时不要拔线",
+        pillAction("长按更新", "update.flashOnline", { "data-key": 4 }));
       const file = pillRow("update.chooseLocal", "本地 UF2 刷写", "需要键盘和鼠标", local);
+      // The native button repeats the failed job, even when "在线自动更新" has
+      // no newer version to offer. The shell already makes it a key 4 hold.
+      const retry = infoRow("update.retryOnline", "重试在线更新", "");
+      portal.mount($("fw-online-retry"), retry);
       pillSyncs.push(({ connected, updates }) => {
+        retry.hidden = $("fw-online-retry").hidden;
+        setSub(retry, updates?.fwCanRetry ? HOLD + "重试；刷写时不要拔线" : "暂时无法重试，请检查手台连接和网络");
         setMuted(online, !connected || !updates?.fwCanFlash);
         setMuted(file, $("choose-firmware").disabled);
       });
@@ -941,23 +1029,48 @@
         versionRow("update.firmware", "手台固件", ({ updates }) => ({
           current: updates?.fwCurrent, latest: updates?.fwLatest, status: updates?.fwSummary,
         })),
+        retry,
         online,
         file);
     }
     function studioPage() {
-      const open = pillAction("打开更新详情", "update.openStudio");
+      const versions = pillText();
+      const state = pillText();
+      const info = infoRow("update.studioInfo", "ArcDeck Studio", "", versions, state);
+      const list = h("ul", { class: "cab-update-notes" });
+      const notes = infoRow("update.studioNotes", "更新日志", "", list);
       const check = pillRow("update.checkStudio", "检查更新", "查询上位机最新版本", pillAction("立即检查", "update.checkStudio"));
+      const install = pillRow("update.installStudio", "在线自动更新", HOLD + "开始安装；启动失败自动回滚",
+        pillAction("长按安装", "update.installStudio", { "data-key": 4 }));
+      const bar = { el: h("span", { class: "cab-pill-bar", "aria-hidden": "true" }) };
+      const percent = pillText();
+      const job = infoRow("update.studioProgress", "更新进度", "", bar.el, percent);
+      let signature = null;
       pillSyncs.push(({ updates }) => {
-        setText(open, updates?.studioState === "available" ? "查看可用更新" : "打开更新详情");
+        // The last percent outlives its job; the native close button is
+        // locked exactly while a Studio update runs.
+        const done = updates?.studioPercent;
+        job.hidden = !Number.isFinite(done) || !$("studio-update-close").disabled;
+        setBar(bar, "--cab-fill", (done || 0) / 100);
+        setText(percent, Math.round(done || 0) + "%");
+        setSub(job, updates?.studioSummary);
+        const { studioCurrent, studioLatest, studioStateText, studioMeta, studioSummary, studioNotes } = updates ?? {};
+        const latest = studioLatest && studioLatest !== "—" && studioLatest !== studioCurrent;
+        setText(versions, (studioCurrent || "—") + (latest ? " → " + studioLatest : ""));
+        setText(state, studioStateText || "尚未检查");
+        // While a job runs the summary is its progress: show it with the meta.
+        const progress = studioSummary !== studioStateText ? studioSummary : "";
+        setSub(info, [progress, studioMeta].filter(Boolean).join(" · ") || studioSummary);
         setMuted(check, $("update-refresh").disabled);
         setSub(check, $("update-refresh").title);
+        setMuted(install, !updates?.studioCanInstall);
+        const lines = studioNotes?.length ? studioNotes : ["暂无更新日志；配置与校准基准保留在 %LOCALAPPDATA%"];
+        const next = JSON.stringify(lines);
+        if (next === signature) return;
+        signature = next;
+        list.replaceChildren(...lines.map((line) => h("li", {}, line)));
       });
-      return div("cab-pill-list",
-        versionRow("update.studio", "ArcDeck Studio", ({ updates }) => ({
-          current: updates?.studioCurrent, latest: updates?.studioLatest, status: updates?.studioSummary,
-        })),
-        check,
-        pillRow("update.openStudio", "上位机更新", "查看更新要点并安装", open));
+      return div("cab-pill-list", info, job, notes, check, install);
     }
     function buildContent(name, group, snap, dirtyReason, uacPending) {
       const mount = (el) => portal.mount(el, content);
@@ -983,12 +1096,6 @@
       } else if (name === "reader") {
         if (group === 0) return content.append(...readerScanPage());
         content.append(readerModePage());
-        // The pill above replaces the mode card; the light controls stay native.
-        const modeCard = $("reader-mode-card");
-        const lower = modeCard?.closest(".reader-lower");
-        const lights = [...(lower?.children ?? [])].filter((el) => !el.contains(modeCard));
-        if (lights.length) lights.forEach(mount);
-        else mount(lower);
       } else if (name === "update") {
         // BOOTSEL disconnects the serial device before the local write.
         if (group === 0 && !snap.connected) content.append(offlineCard());
@@ -1043,10 +1150,12 @@
       if (gate) setText(hintText, gate === "sampling" ? "采样中，请勿触碰 · 5 取消"
         : sticky ? `${sticky} 仍在触发 · 4 按漂移继续 · 5 取消` : "请移开双手，保持空载 · 5 取消");
       resultCursor = cursor;
+      rowsBusy = snapshot.busy || snapshot.reader?.busy || snapshot.readerLighting?.saving || snapshot.lighting?.saving;
       syncResult(name, snapshot);
 
       // Never clear a slot or cache an unbuilt page during a native dialog.
-      if (document.querySelector("dialog[open]")) {
+      if (document.querySelector("dialog[open]") &&
+          !(name === "dirty-confirm" && $("latency-meter").open)) {
         if (name === "update") syncPills(snapshot);
         return;
       }

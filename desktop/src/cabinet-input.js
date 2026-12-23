@@ -44,6 +44,7 @@
   } = {}) {
     let foreground = true,
       context = {},
+      dialogView = null,
       view = resolve(state, { uiLock });
     let keys = 0,
       zones = [],
@@ -85,8 +86,19 @@
       onStateChange(snapshot());
     }
     function refresh() {
-      view = resolve(state, { ...context, uiLock, stickyWait: !!gate?.stickyWait });
+      view = dialogView && !uiLock ? dialogView :
+        resolve(state, { ...context, uiLock, stickyWait: !!gate?.stickyWait });
       changed = true;
+    }
+    // Modal keys temporarily replace the bindings without losing the page,
+    // result phase, edit session or a pending confirmation beneath the modal.
+    function setDialogView(next, t = now()) {
+      if (dialogView === next) return;
+      disarm();
+      dialogView = next;
+      if (gate) interruptGate(t);
+      refresh();
+      publish();
     }
     function clearHold() {
       if (activeHold) changed = true;
@@ -414,9 +426,11 @@
         // Cancel wins even on the frame that would start or invalidate a sample.
         const sampling = gate?.phase === "sampling";
         advanceKey(t);
-        if (sampling && rising && gate?.phase === "sampling") interruptGate(t);
-        advanceGate(t);
-        advanceZones(t);
+        if (!dialogView) {
+          if (sampling && rising && gate?.phase === "sampling") interruptGate(t);
+          advanceGate(t);
+          advanceZones(t);
+        }
       }
       publish();
     }
@@ -454,10 +468,11 @@
     // Mouse plates use the same transitions, sticky suppression and result
     // lock as hardware. A click never substitutes for a completed hold.
     function activateKey(key, held = false, t = now()) {
-      if (!foreground || view.lockAllKeys || (t < lockUntil && (key === 4 || key === 5))) return;
+      expire(t);
+      if (!foreground || view.lockAllKeys || (t < lockUntil && (key === 4 || key === 5))) return publish();
       const binding = view.keys[key];
       const action = held ? binding?.hold ?? binding?.implicitHold : binding?.tap;
-      if (!action) return;
+      if (!action) return publish();
       disarm();
       dispatch(action, { key }, t);
       publish();
@@ -466,6 +481,7 @@
       snapshot,
       activateKey,
       setState,
+      setDialogView,
       setUiLock,
       setForeground,
       resetConnection,

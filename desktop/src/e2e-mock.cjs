@@ -103,10 +103,14 @@ async function cabinetBridge() {
     await js("draft.key.slice(8, 14).map(M.keyName)"));
   assert.equal(initial.reader.connected, true);
   assert.equal(initial.updates.fwCanFlash, !(await js("__e2e.disabled('fw-online-flash')")));
+  assert.equal(initial.updates.fwCanRetry, false);
+  assert.equal(initial.updates.studioPercent, null);
+  assert.equal(initial.readerLighting.saving, false);
+  assert.equal(initial.readerLighting.error, "");
   await act("setDelay('touch', 501)");
   await act("setDelay('button', -1)");
   assert.deepEqual((await snapshot()).delays, {
-    touchMs: 500, buttonMs: 0, supported: true, touchSupported: true, buttonSupported: true, dirty: true,
+    touchMs: 500, buttonMs: 0, supported: true, touchSupported: true, buttonSupported: true, dirty: true, otherDirty: false,
   });
   assert.equal(await js("__e2e.value('delay-touch-range')"), "500");
   await act("saveDelay()");
@@ -119,7 +123,7 @@ async function cabinetBridge() {
   await act("setLighting({keepOn:false, timeout:10})");
   assert.deepEqual((await snapshot()).lighting, {
     color: "#abcdef", brightness: 37, onConnect: false, keepOn: false,
-    idleEffect: "breathe", timeout: 10, supported: true,
+    idleEffect: "breathe", timeout: 10, supported: true, saving: false, error: "",
   });
   assert.equal(await js("__e2e.text('brightness-value')"), "37%");
   assert.equal(await js("__e2e.disabled('light-timeout')"), false);
@@ -232,6 +236,27 @@ async function cabinetControls() {
   assert.equal(await js("__e2e.focus()"), "group");
   await js("__e2e.tap(2); __e2e.tap(3)");
   assert.equal(await js("__e2e.focus()"), "light.color");
+  await js("__e2e.tap(4)");
+  assert.equal(await js("$('color-picker').open"), false);
+  await js(`__e2e.row("light.color").querySelector(".cab-pill-opt").click()`);
+  await until("$('color-picker').open", "mouse opens picker");
+  await js(`
+    $("light-brightness").value = 51;
+    window.__closeChoice = confirmUnsaved("close");
+    true;
+  `);
+  await until("$('unsaved-dialog').open", "native close guard above picker");
+  assert.equal(await js("__arcdeckCabinetBridge.getSnapshot('unsaved-dialog').uiLocked"), false);
+  assert.equal(await js("__arcdeckCabinetBridge.getSnapshot('color-picker').uiLocked"), true);
+  await js("cabinetEmit('telemetry', {buttons: 16})");
+  await until("!$('unsaved-dialog').open", "key 5 cancels only the close guard");
+  assert.equal(await js("window.__closeChoice"), "cancel");
+  assert.equal(await js("$('color-picker').open"), true);
+  await js("cabinetEmit('telemetry', {buttons: 0}); $('light-brightness').value = 50");
+  await js("cabinetEmit('telemetry', {buttons: 16})");
+  await until("!$('color-picker').open", "cabinet key 5 closes picker");
+  await js("cabinetEmit('telemetry', {buttons: 0})");
+  assert.equal(await js("__e2e.focus()"), "light.color");
   assert.equal(await js("document.querySelectorAll('.cab-pill-swatch').length"), 8);
   for (let i = 0; i < 8; i++) {
     assert.equal(await js(`const swatch${i} = document.querySelector('[data-swatch="${i}"]');
@@ -264,6 +289,7 @@ async function cabinetControls() {
   await until("!__e2e.row('reader.mode').classList.contains('is-muted')", "reader modes");
   await js("__e2e.tap(3); __e2e.tap(2)");
   await until("reader.status.mode === 'passthrough'", "cabinet reader mode");
+  assert.equal(await js("__e2e.focus()"), "reader.mode");
   await js("__e2e.tap(5); __e2e.pick('reader'); __e2e.tap(5)");
   assert.equal(await js("__e2e.restored()"), true);
   await js("__e2e.pick('reader')");
@@ -275,6 +301,10 @@ async function cabinetControls() {
     document.querySelector(".cab-topbar > button").click(); __e2e.pick("advanced"); __e2e.tap(4)`);
   assert.equal(await js("!!document.querySelector('.cab-circle-content #prime-fullscreen-test')"), true);
   await until("!__arcdeckCabinetBridge.getSnapshot().uiLocked", "advanced ready");
+  // PRIME's demo player presses a different key every 600 ms. Start the
+  // pointer hold after its key 5 release so hardware cannot interrupt it.
+  await until("last.buttons === 16", "PRIME demo key 5");
+  await until("last.buttons !== 16", "PRIME demo key 5 released");
   await js(`document.querySelector('.cab-window [data-key="5"]').dispatchEvent(
     new PointerEvent("pointerdown", { bubbles: true, button: 0, isPrimary: true }))`);
   await until("document.documentElement.dataset.cabState === 'menu'", "advanced hold exit");

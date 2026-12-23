@@ -63,7 +63,7 @@ const landscape = {
 const savedSig = displaySignature(portrait);
 
 test("landscape never accepts cabinet requests, even after rotation", () => {
-  const display = { ...landscape, id: portrait.id };
+  const display = { ...landscape, id: portrait.id, label: portrait.label };
   assert.deepEqual(
     resolveWindowShell({
       display,
@@ -168,6 +168,17 @@ test("CAD bands and 522 mm opening fit the scaled panel, including narrow displa
     if (width / height === 9 / 16)
       assert.ok(Math.abs((center * zoom) / height - 0.7175) < 0.002);
   }
+});
+
+test("a differently named portrait reusing the saved ID cannot steal the cabinet", () => {
+  const reused = { ...portrait, label: "Office" };
+  const panel = { ...portrait, id: 52 };
+  assert.equal(matchCabinetDisplay([reused], savedSig), null);
+  assert.equal(matchCabinetDisplay([reused, panel], savedSig), panel);
+  assert.equal(matchCabinetDisplay([{ ...landscape, id: portrait.id }, panel], savedSig), panel);
+  assert.equal(matchCabinetDisplay([reused, panel, { ...panel, id: 53 }], savedSig), null);
+  const unnamed = { ...portrait, label: "" };
+  assert.equal(matchCabinetDisplay([unnamed], savedSig), unnamed);
 });
 
 test("remembered portrait prefers id, then a unique label and size after hotplug", () => {

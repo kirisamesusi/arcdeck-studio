@@ -51,7 +51,8 @@ function displaySignature(display) {
 function matchCabinetDisplay(displays, savedSig) {
   if (savedSig?.portrait !== true) return null;
   const exact = displays.find((d) => d.id === savedSig.id && d.id !== -1);
-  if (exact) return displaySignature(exact).portrait ? exact : null;
+  if (exact && (!savedSig.label || !exact.label || exact.label === savedSig.label))
+    return displaySignature(exact).portrait ? exact : null;
   if (!savedSig.label) return null;
   const matches = displays.filter((d) => {
     const { label, width, height, portrait } = displaySignature(d);

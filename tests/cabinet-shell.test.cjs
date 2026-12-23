@@ -207,6 +207,11 @@ function mount() {
     hasFocus: () => true, querySelector: () => null,
   });
   const actions = {
+    getDialogState() {
+      const dialog = [...nodes.values()].filter((el) => el.open).at(-1);
+      return dialog ? { id: dialog.id, dialog } : null;
+    },
+    capturePreset: () => ({}),
     setPage(page) { snap.page = page; },
     openZeroDrift() {
       const dialog = node("curva-zero-drift-dialog");
@@ -223,7 +228,10 @@ function mount() {
     selectZone: (zone) => calls.push(zone),
   };
   const bridge = {
-    actions, getSnapshot: () => ({ ...snap }), onCabinetEnter(fn) { enter = fn; },
+    actions, getSnapshot: (owned) => {
+      const top = actions.getDialogState();
+      return { ...snap, uiLocked: top ? top.id !== owned : snap.uiLocked };
+    }, onCabinetEnter(fn) { enter = fn; },
     subscribe(fn) { receive = fn; return () => calls.push("unsubscribe"); },
   };
   const controls = [];
@@ -287,8 +295,42 @@ test("sticky zone crosses tune at 3 s, alerts at 10 s and dismisses until releas
   assert.equal(m.state().stickyZone, 7);
   m.click("sticky.dismiss");
   m.hold(7, 11000);
-  assert.equal(m.state().stateName, "overview");
+  assert.equal(m.state().stateName, "tune");
   m.exit();
+});
+
+test("tune refuses unapplied drafts and retains its original value across a sticky alert", async () => {
+  for (const backend of ["curva", "prime-combo"]) {
+    const m = mount();
+    m.snap.backend = backend;
+    let draft = 75, value = 10;
+    m.actions.capturePreset = () => draft === value ? {} : null;
+    m.actions.setZoneSensitivityRam = (_, next) => { draft = value = next; return true; };
+    m.actions.revertZoneSensitivity = (zone, original) => {
+      m.calls.push([zone, original]);
+      draft = value = original;
+      return true;
+    };
+    m.hold(7, 3000);
+    assert.equal(m.state().stateName, "overview");
+    assert.match(m.calls[0], /应用或保存/);
+    assert.equal(draft, 75);
+    draft = value;
+    m.hold(null, 0);
+    m.hold(7, 3000);
+    m.key(2);
+    assert.equal(value, 11);
+    m.hold(7, 6900);
+    assert.equal(m.state().stateName, "sticky-alert");
+    m.key(5);
+    assert.equal(m.state().stateName, "tune");
+    m.key(5);
+    await new Promise(setImmediate);
+    assert.deepEqual(m.calls.at(-1), [7, 10]);
+    assert.equal(value, 10);
+    assert.equal(m.state().stateName, "overview");
+    m.exit();
+  }
 });
 
 test("zone navigation wraps in both directions and stops when all 34 are excluded", async () => {
@@ -443,6 +485,223 @@ test("eight swatches match their CSS and keep-on controls native timeout and eff
   m.click("light.timeout", { minutes: 10 });
   assert.equal(m.snap.lighting.keepOn, false);
   assert.equal(m.snap.lighting.timeout, 10);
+  m.exit();
+});
+
+test("key 4 leaves both color rows alone and key 5 cancels a mouse-opened picker", async () => {
+  for (const [page, prefix, open] of [["settings", "light", "openColorPicker"], ["reader", "readerLight", "openReaderColorPicker"]]) {
+    const m = mount();
+    const picker = m.node("color-picker"), row = m.node(prefix + ".color");
+    row.dataset.cabRow = row.id;
+    row.querySelector = () => ({ click: () => m.click(prefix + ".picker") });
+    m.controls.push(row);
+    m.actions[open] = () => { picker.open = true; m.calls.push("open"); };
+    m.node("color-cancel").click = () => { picker.open = false; m.calls.push("cancel"); };
+    m.click("menu.pick", { index: states.PAGES.indexOf(page) });
+    m.key(4);
+    assert.deepEqual(m.calls, []);
+    m.click(prefix + ".picker");
+    await Promise.resolve();
+    assert.equal(picker.open, true);
+    m.hold(null, 0, 16);
+    await Promise.resolve();
+    assert.deepEqual(m.calls, ["open", "cancel"]);
+    assert.equal(m.state().stateName, page);
+    m.exit();
+  }
+});
+
+test("native unsaved choices own the keys above firmware and restore the underlying dialog", async () => {
+  for (const [mask, choice] of [[4, "discard"], [8, "save"], [16, "cancel"]]) {
+    const m = mount();
+    m.click("menu.pick", { index: states.PAGES.indexOf("update") });
+    const fw = m.node("fw-flash-confirm"), unsaved = m.node("unsaved-dialog");
+    fw.open = true;
+    await Promise.resolve();
+    unsaved.open = true;
+    m.receive("state");
+    await Promise.resolve();
+    m.node("unsaved-" + choice).click = () => { unsaved.open = false; m.calls.push(choice); };
+    m.hold(null, 2400, mask);
+    if (choice === "save") {
+      assert.deepEqual(m.calls, []);
+      m.hold(null, 0, mask);
+    }
+    await Promise.resolve();
+    assert.deepEqual(m.calls, [choice]);
+    assert.equal(fw.open, true);
+    m.hold(null, 0);
+    m.hold(null, 0, 16);
+    assert.equal(m.calls.at(-1), "fw-confirm-cancel");
+    m.exit();
+  }
+});
+
+test("busy rows retain focus by rowId, reject writes and survive a cooldown ending mid-hold", async () => {
+  const m = mount();
+  m.snap.updates = { studioCanInstall: true };
+  m.actions.startStudioUpdate = () => m.calls.push("install");
+  const install = m.node("update.installStudio");
+  install.dataset.cabRow = install.id;
+  m.controls.push(m.node("group"), install);
+  m.click("menu.pick", { index: states.PAGES.indexOf("update") });
+  m.key(3);
+  for (const aria of [false, true]) {
+    install.disabled = !aria;
+    install.getAttribute = (key) => key === "aria-disabled" && aria ? "true" : null;
+    m.receive("state");
+    await Promise.resolve();
+    assert.equal(m.state().cursor, 1);
+    m.key(2);
+    m.hold(null, 2500, 8);
+    m.hold(null, 0);
+    assert.deepEqual(m.calls, []);
+  }
+  install.getAttribute = () => null;
+  m.hold(null, 1800, 8);
+  const replacement = m.node("rebuilt");
+  replacement.dataset.cabRow = install.id;
+  m.controls.splice(1, 1, m.node("update.checkStudio"), replacement);
+  m.receive("state");
+  await Promise.resolve();
+  assert.equal(m.state().cursor, 2);
+  m.hold(null, 600, 8);
+  assert.deepEqual(m.calls, ["install"]);
+  m.exit();
+});
+
+test("delay writes and calibration check new dirty edits before starting", async () => {
+  const m = mount();
+  m.actions.saveDelay = () => m.calls.push("save");
+  m.click("menu.pick", { index: 1 });
+  const save = m.node("delay.save");
+  save.dataset.cabRow = save.id;
+  m.controls.push(save);
+  m.click("calibration.pick", { index: 1 });
+  m.snap.dirty = true;
+  m.hold(null, 2500, 8);
+  assert.equal(m.state().stateName, "dirty-confirm");
+  m.key(5);
+  assert.equal(m.state().stateName, "delay-config");
+  assert.deepEqual(m.calls, []);
+  m.hold(null, 0);
+  m.hold(null, 2500, 8);
+  m.key(3);
+  assert.deepEqual(m.calls, ["save"]);
+  m.key(5);
+  m.snap.dirty = false;
+  m.click("calibration.pick", { index: 2 });
+  m.snap.dirty = true;
+  m.hold(null, 0);
+  m.hold(null, 2500, 8);
+  assert.equal(m.state().stateName, "dirty-confirm");
+  m.key(5);
+  assert.equal(m.state().stateName, "auto-cal-confirm");
+  m.exit();
+});
+
+test("reader light rows share the 2/7 controls with clicks and keep their own lighting draft", () => {
+  const m = mount();
+  const colors = JSON.parse(views.match(/const SWATCHES = (\[.*\]);/)[1]);
+  const light = m.snap.readerLighting = {
+    color: colors[0], brightness: 98, flashOnScan: false, keepOn: true, idleEffect: "solid", timeout: 5,
+  };
+  m.actions.setReaderLighting = (patch) => Object.assign(light, patch);
+  m.actions.openReaderColorPicker = () => m.calls.push("picker");
+  function row(id, button, choices = []) {
+    const el = m.node("readerLight." + id);
+    el.dataset.cabRow = el.id;
+    el.querySelector = button;
+    el.querySelectorAll = () => choices;
+    m.controls.push(el);
+  }
+  function options(id, field, payload, values) {
+    row(id, () => null, values.map((value) => ({
+      getAttribute: () => String(light[field] === value),
+      click: () => m.click("readerLight." + id, { [payload]: value }),
+    })));
+  }
+  options("color", "color", "color", colors);
+  row("brightness", (selector) => ({
+    click: () => m.click("readerLight.brightness", { delta: selector.includes('="-1"') ? -5 : 5 }),
+  }));
+  for (const field of ["flashOnScan", "keepOn"])
+    row(field, () => ({ click: () => m.click("readerLight.toggle", { field }) }));
+  options("effect", "idleEffect", "effect", ["solid", "breathe", "gradient"]);
+  options("timeout", "timeout", "minutes", [1, 3, 5, 10, 30]);
+  m.click("menu.pick", { index: 3 });
+  m.click("reader.group", { index: 1 });
+  m.key(7);
+  assert.equal(light.color, colors.at(-1));
+  for (const color of colors) {
+    m.key(2);
+    assert.equal(light.color, color);
+  }
+  m.click("readerLight.picker");
+  assert.deepEqual(m.calls, ["picker"]);
+  m.key(3);
+  m.key(2);
+  assert.equal(light.brightness, 100);
+  m.key(7);
+  assert.equal(light.brightness, 95);
+  m.key(3);
+  m.key(7);
+  assert.equal(light.flashOnScan, true);
+  m.key(3);
+  m.key(3);
+  m.key(7);
+  assert.equal(light.idleEffect, "gradient");
+  m.key(6);
+  m.key(2);
+  assert.equal(light.keepOn, false);
+  m.key(3);
+  m.key(3);
+  m.key(2);
+  assert.equal(light.timeout, 10);
+  m.exit();
+});
+
+test("reader save and direct Studio install require a full key 4 hold and fire once", () => {
+  for (const [page, id] of [["reader", "readerLight.save"], ["update", "update.installStudio"]]) {
+    const m = mount();
+    m.snap.updates = { studioCanInstall: true };
+    m.actions.saveReaderLighting = () => m.calls.push("reader");
+    m.actions.startStudioUpdate = () => m.calls.push("update");
+    const row = m.node(id);
+    row.dataset.cabRow = id;
+    m.controls.push(row);
+    m.click("menu.pick", { index: states.PAGES.indexOf(page) });
+    m.click(page + ".group", { index: 1 });
+    m.click(id);
+    m.key(4);
+    m.hold(null, 2300, 8);
+    m.hold(null, 0); // release frame at 2400 ms
+    m.hold(null, 2400, 8);
+    assert.deepEqual(m.calls, []);
+    m.hold(null, 0, 8); // still down at 2500 ms
+    assert.deepEqual(m.calls, [page]);
+    m.hold(null, 3000, 8);
+    assert.deepEqual(m.calls, [page]);
+    m.exit();
+  }
+});
+
+test("Studio check is immediate, details stay inline and an unavailable offer cannot install", () => {
+  const m = mount();
+  m.snap.updates = { studioCanInstall: true, studioSummary: "新版", studioNotes: ["修复显示"] };
+  m.actions.checkStudioUpdate = () => m.calls.push("check");
+  const row = m.node("update.installStudio");
+  row.dataset.cabRow = row.id;
+  m.controls.push(row);
+  m.click("menu.pick", { index: 4 });
+  m.click("update.group", { index: 1 });
+  m.click("update.checkStudio");
+  m.click("update.openStudio");
+  assert.deepEqual(m.calls, ["check", "新版 · 修复显示"]);
+  m.hold(null, 2000, 8);
+  m.snap.updates.studioCanInstall = false;
+  m.hold(null, 500, 8);
+  assert.equal(m.calls.at(-1), "当前没有可安装的更新。");
   m.exit();
 });
 

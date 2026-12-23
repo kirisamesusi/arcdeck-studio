@@ -161,6 +161,8 @@ let inventory = { boards: [], primes: [] },
   refreshing = false,
   refreshPromise = null;
 let lightingStatus = null,
+  lightSaving = false,
+  lightApplyError = "",
   selectedEffect = "solid";
 let rpDelay = null,
   primeTouchDelayMs = 0,
@@ -293,6 +295,7 @@ const readerInitialState = () => ({
   lightTimer: 0,
   lightFlight: null,
   lightApplyError: "",
+  lightSaveError: "",
   lightSaving: false,
   lightSent: "", // JSON of the last NfcLightRequest the device holds
 });
@@ -675,6 +678,11 @@ function updatePrimeStream(forceStop = false) {
     });
 }
 let cabinetEmit, cabinetWindowState = null, startCabinet;
+// Cabinet actions resolve dirty edits before entering the native workflow.
+// If unrelated edits remain, use the existing cancel path (RAM only).
+function confirmDesktop(message) {
+  return !cabinetEmit && window.confirm(message);
+}
 // A modal would make the lower disc (including cancel) inert.
 function showToolDialog(dialog) {
   if (cabinetEmit && dialog.dataset.cabSlot === "top") dialog.show();
@@ -862,7 +870,7 @@ async function flushPrimeInline() {
     otherRamDirty || primePresetUncertain || (!!prime?.dirty && !inlineSavePending);
   let save = true;
   if (hasOtherDirty) {
-    save = window.confirm(
+    save = confirmDesktop(
       "参数与映射或高级设置中有尚未保存的试用修改，是否一并保存到触摸板 Flash？取消则仅将本次阈值应用到 RAM。",
     );
   }
@@ -1035,7 +1043,7 @@ async function flushInline() {
     otherRamDirty || (!inlineSavePending && (last === null || !!last.dirty));
   let save = true;
   if (hasOtherDirty) {
-    save = window.confirm(
+    save = confirmDesktop(
       "参数与映射中有尚未保存的试用修改，是否一并保存到设备 Flash？取消则仅将本次灵敏度应用到 RAM。",
     );
   }
@@ -2269,7 +2277,7 @@ async function applyPreset(level) {
       otherRamDirty || (!inlineSavePending && (last === null || !!last.dirty));
     let save = true;
     if (hasOtherDirty) {
-      save = window.confirm(
+      save = confirmDesktop(
         "参数与映射中有尚未保存的试用修改，是否一并保存到设备 Flash？取消则仅将本次灵敏度档位应用到 RAM。",
       );
     }
@@ -2324,7 +2332,7 @@ async function applyPreset(level) {
     prime.gains.some((g, i) => g !== P.FACTORY.gains[i]);
   if (
     custom &&
-    !window.confirm(
+    !confirmDesktop(
       "灵敏度档位使用出厂死区与增益，会覆盖当前（含自动优化得到的）死区与增益。继续吗？",
     )
   ) {
@@ -3799,7 +3807,7 @@ async function applyOptimiser() {
       otherRamDirty || (!inlineSavePending && (last === null || !!last.dirty));
     let save = true;
     if (hasOtherDirty) {
-      save = window.confirm(
+      save = confirmDesktop(
         "参数与映射中有尚未保存的试用修改，是否一并保存到设备 Flash？取消则仅将本次校准灵敏度应用到 RAM。",
       );
     }
@@ -5261,7 +5269,7 @@ async function setCurvaZoneDisabled(index, disabled, { save = false } = {}) {
     const hasOtherDirty =
       otherRamDirty || (!inlineSavePending && (last === null || !!last.dirty));
     if (hasOtherDirty)
-      doSave = window.confirm(
+      doSave = confirmDesktop(
         "参数与映射中有尚未保存的试用修改，是否一并保存到设备 Flash？取消则仅将本次分区开关应用到 RAM。",
       );
   }
@@ -8143,7 +8151,7 @@ window.addEventListener(
           (!inlineSavePending && (last === null || !!last.dirty));
         save =
           !hasOtherDirty ||
-          window.confirm(
+          confirmDesktop(
             "参数与映射中有尚未保存的试用修改，是否一并保存到设备 Flash？取消则仅将本次功能键绑定应用到 RAM。",
           );
       }
@@ -8207,9 +8215,20 @@ $("light-brightness").addEventListener("input", () =>
   text("brightness-value", $("light-brightness").value + "%"),
 );
 async function savePreferences() {
-  prefs = M.validatePreferences(
-    await api.call("save-preferences", M.validatePreferences(collectPreferences())),
-  );
+  lightSaving = true;
+  lightApplyError = "";
+  cabinetEmit?.("state");
+  try {
+    prefs = M.validatePreferences(
+      await api.call("save-preferences", M.validatePreferences(collectPreferences())),
+    );
+  } catch (error) {
+    lightApplyError = error.message;
+    throw error;
+  } finally {
+    lightSaving = false;
+    cabinetEmit?.("state");
+  }
   showPreferences();
   renderPresence();
   renderLightingNote();
@@ -8561,7 +8580,7 @@ async function applyHardwareDelay(
       !!primeChanges().length;
     primeSaved =
       !hasPrimeDirty ||
-      window.confirm(
+      confirmDesktop(
         "参数与映射或高级设置中有尚未保存的 PRIME 试用修改，是否一并保存到触摸板 Flash？取消则仅将 A 区延迟应用到 RAM。",
       );
     const arr = Array(8).fill(t);
@@ -9712,15 +9731,21 @@ async function saveReaderLight() {
   if (reader.lightSaving || !readerLinked() || !reader.light?.supported) return;
   const epoch = reader.epoch;
   reader.lightSaving = true;
+  reader.lightSaveError = "";
+  cabinetEmit?.("state");
   renderReader();
   try {
     await persistReaderLight();
   } catch (e) {
-    if (epoch === reader.epoch) toast(e.message, true);
+    if (epoch === reader.epoch) {
+      reader.lightSaveError = e.message;
+      toast(e.message, true);
+    }
   } finally {
     if (epoch === reader.epoch) {
       reader.lightSaving = false;
       renderReader();
+      cabinetEmit?.("state");
     }
   }
 }
@@ -10503,11 +10528,19 @@ window.__arcdeckCabinetBridge = (() => {
     }
   }
   function subscribe(listener) {
+    if (!listeners.size) {
+      for (const dialog of document.querySelectorAll("dialog[open]")) dialogStack.add(dialog);
+      dialogObserver.observe(document.body, { subtree: true, attributes: true, attributeFilter: ["open"] });
+    }
     listeners.add(listener);
     cabinetEmit = emit;
     return () => {
       listeners.delete(listener);
-      if (!listeners.size) cabinetEmit = undefined;
+      if (!listeners.size) {
+        cabinetEmit = undefined;
+        dialogObserver.disconnect();
+        dialogStack.clear();
+      }
     };
   }
 
@@ -10526,9 +10559,36 @@ window.__arcdeckCabinetBridge = (() => {
     }
     return codes.get(usage) ?? null;
   }
+  // DOM order is unrelated to modal stacking. Remember opening order even
+  // when the focused control is blurred or disabled during a native save.
+  const dialogStack = new Set();
+  function trackDialogs(records) {
+    for (const { target } of records) {
+      if (target.tagName !== "DIALOG") continue;
+      dialogStack.delete(target);
+      if (target.open) dialogStack.add(target);
+    }
+  }
+  const dialogObserver = new MutationObserver(trackDialogs);
   function getDialogState() {
-    const dialog = document.activeElement?.closest("dialog[open]") ?? document.querySelector("dialog[open]");
+    trackDialogs(dialogObserver.takeRecords());
+    const open = [...dialogStack].filter((el) => el.open && el.isConnected);
+    const focused = document.activeElement?.closest("dialog[open]");
+    const dialog = focused?.matches(":modal") ? focused :
+      open.findLast((el) => el.matches(":modal")) ?? focused ?? open.at(-1) ?? document.querySelector("dialog[open]");
     return dialog ? { id: dialog.id, dialog } : null;
+  }
+  function studioNotes() {
+    // Use the rendered offer so a failed refresh never exposes stale notes.
+    const notes = [];
+    for (const item of $("studio-update-changelog").children) {
+      const line = item.textContent.trim().replace(/\s+/g, " ");
+      if (!line || line === "暂无更新日志") continue;
+      const chars = Array.from(line);
+      notes.push(chars.length > 60 ? chars.slice(0, 59).join("") + "…" : line);
+      if (notes.length === 3) break;
+    }
+    return notes;
   }
   function getSnapshot(ownedDialog) {
     const ctx = curvaZoneCtx(),
@@ -10536,11 +10596,22 @@ window.__arcdeckCabinetBridge = (() => {
       keys = config?.key?.slice(0, 8) ?? [],
       fresh = buttonsFresh(),
       unsaved = unsavedState(last, true),
-      dirtyCount = M.unsavedItems(unsaved).length,
-      focused = document.activeElement;
+      items = M.unsavedItems(unsaved),
+      dirtyCount = items.length,
+      percent = onlineUpdate.studio?.job?.percent,
+      top = getDialogState(),
+      focused = document.activeElement,
+      editing = focused?.isContentEditable || focused?.matches(
+        "textarea, input:is(:not([type]), [type=text], [type=number], [type=search], [type=email], [type=password], [type=url], [type=tel])",
+      );
+    // A managed modal owns the keys even when a numeric picker field has
+    // focus. Other dialogs and ordinary editors still keep their input lock.
+    const inputLocked = top
+      ? top.id !== ownedDialog || (editing && top.id !== "color-picker")
+      : comAdapting || editing || (page === "advanced" && (busy || focused?.matches("select, input, textarea")));
     for (const zone of ctx?.isolation.zones ?? []) faults.add(zone);
     return {
-      connected, backend, page, dirty: dirtyCount > 0, dirtyCount,
+      connected, backend, page, busy, dirty: dirtyCount > 0, dirtyCount,
       last: structuredClone(last), epoch: editEpoch, selectedZone: touchSelection,
       live: structuredClone(touchFrame), meterActive: meter.active,
       meter: meter.summary && { ...meter.summary },
@@ -10562,39 +10633,55 @@ window.__arcdeckCabinetBridge = (() => {
         touchSupported: !$("delay-touch-input").disabled,
         buttonSupported: !$("delay-button-input").disabled,
         dirty: !!(unsaved.delay?.dirty || unsaved.delay?.drafts.length),
+        otherDirty: items.some(({ id }) => id !== "delay"),
       },
       lighting: {
         color: $("light-color").value, brightness: Number($("light-brightness").value),
         onConnect: $("light-on-connect").checked, keepOn: $("light-keep-on").checked,
         idleEffect: selectedEffect, timeout: Number($("light-timeout").value),
         supported: Caps.visible("leds idle", caps),
+        saving: lightSaving, error: lightApplyError || lightingStatus?.error || "",
       },
       reader: {
         moduleText: $("reader-module-pill").textContent,
         scanText: $("reader-scan-pill").textContent,
         pollPref: $("reader-poll-pref").value, mode: reader.status?.mode ?? null,
         connected: readerLinked(), lastCards: structuredClone(reader.recent),
+        busy: reader.modeBusy || reader.prefBusy || reader.probing,
+      },
+      readerLighting: {
+        color: $("reader-light-color").value,
+        brightness: Number($("reader-light-brightness").value),
+        flashOnScan: $("reader-flash-on-tap").checked,
+        keepOn: $("reader-keep-on").checked,
+        idleEffect: reader.lightEffect,
+        timeout: Number($("reader-sleep-minutes").value),
+        statusText: $("reader-light-pill").textContent,
+        supported: !$("reader-light-save").disabled,
+        saving: reader.lightSaving, error: reader.lightApplyError || reader.lightSaveError || "",
+        dirty: reader.lightPending || !!reader.lightFlight || reader.light?.dirty === true,
       },
       updates: {
         fwCurrent: $("fw-online-current").textContent, fwLatest: $("fw-online-latest").textContent,
         fwSummary: $("fw-online-status").textContent || $("fw-online-state").textContent,
         fwCanFlash: !$("fw-online-flash").disabled,
+        fwCanRetry: !$("fw-online-retry").hidden && !$("fw-online-retry").disabled,
+        studioPercent: Number.isFinite(percent) ? Math.min(100, Math.max(0, percent)) : null,
         studioCurrent: $("studio-update-current").textContent,
         studioLatest: $("studio-update-latest").textContent,
         studioState: $("studio-update-state").dataset.state,
         studioSummary: $("studio-update-status").textContent || $("studio-update-state").textContent,
+        studioNotes: studioNotes(),
+        studioMeta: $("studio-update-meta").textContent,
+        studioCanInstall: !$("studio-update-start").disabled,
+        studioStateText: $("studio-update-state").textContent,
       },
       zoneNames: [...names],
       thresholds: ctx?.thresholds.slice() ?? [],
       primeThresholds: prime?.thresholds.slice() ?? [],
       curvaMode: ctx?.status?.mode ?? null,
-      uiLocked: !!(primeTest || listening !== null || onlineUpdate.active || primeFlashing ||
-        (comAdapting && ownedDialog !== "com-confirm") ||
-        (page === "advanced" && (busy || focused?.matches("select, input, textarea"))) ||
-        [...document.querySelectorAll("dialog[open]")].some((el) => el.id !== ownedDialog) ||
-        focused?.isContentEditable || focused?.matches(
-          "textarea, input:is(:not([type]), [type=text], [type=number], [type=search], [type=email], [type=password], [type=url], [type=tel])",
-        )),
+      uiLocked: !!(onlineUpdate.active || primeFlashing || inputLocked ||
+        (!top && (primeTest || listening !== null))),
     };
   }
 
@@ -10666,14 +10753,14 @@ window.__arcdeckCabinetBridge = (() => {
   // Cabinet previews never use applyPreset(), which persists immediately.
   // Keep the exact custom thresholds, gates and gains for a lossless cancel.
   function capturePreset() {
-    if (!presetAvailable()) return null;
+    if (!presetAvailable() || inlineFlushPromise || pendingInline.size || pendingPrime.size) return null;
     if (caps.has("touch-prime")) {
       if (primeChanges().length) return null;
       return { epoch: editEpoch, zones: prime.thresholds.map((threshold, index) => ({
         index, threshold, gate: prime.gates[index], gain: prime.gains[index],
       })) };
     }
-    if (M.curvaSensitivityEdited(config.threshold, draft.threshold)) return null;
+    if (draft.threshold.some((raw, i) => raw !== config.threshold[i])) return null;
     return { epoch: editEpoch, raw: [...config.threshold], picked: curvaPickedLevel() };
   }
   function previewPreset(level, restore) {
@@ -10718,7 +10805,7 @@ window.__arcdeckCabinetBridge = (() => {
     editControl("delay-" + kind + "-input", clampDelayUi(ms), "input");
   }
   function setLighting({ color, brightness, onConnect, keepOn, idleEffect, timeout }) {
-    if (!Caps.visible("leds idle", caps)) return;
+    if (lightSaving || !Caps.visible("leds idle", caps)) return;
     if (color !== undefined) setPickerTargetColor("light", color);
     editControl("light-brightness", brightness, "input");
     editControl("light-on-connect", onConnect, "change");
@@ -10730,6 +10817,19 @@ window.__arcdeckCabinetBridge = (() => {
     editControl("light-keep-on", keepOn, "change");
     editControl("light-timeout", timeout, "change");
   }
+  function setReaderLighting({ color, brightness, flashOnScan, keepOn, idleEffect, timeout }) {
+    // The hidden colour field is output-only. Use the native picker's validator.
+    if (color !== undefined && !$("reader-open-color").disabled)
+      setPickerTargetColor("reader", color);
+    editControl("reader-light-brightness", brightness, "input");
+    editControl("reader-flash-on-tap", flashOnScan, "change");
+    // An effect wakes the light. Apply explicit sleep settings afterwards.
+    if (idleEffect !== undefined)
+      [...$("reader-effect-tabs").querySelectorAll("[data-reader-effect]")]
+        .find((el) => el.dataset.readerEffect === idleEffect)?.click();
+    editControl("reader-keep-on", keepOn, "change");
+    editControl("reader-sleep-minutes", timeout, "change");
+  }
 
   const actions = Object.freeze({
     setDelay,
@@ -10738,11 +10838,15 @@ window.__arcdeckCabinetBridge = (() => {
     setLighting,
     openColorPicker: () => $("open-color").click(),
     savePreferences: () => $("save-preferences").click(),
+    setReaderLighting,
+    openReaderColorPicker: () => $("reader-open-color").click(),
+    saveReaderLighting: () => $("reader-light-save").click(),
     setReaderPollPref: (val) => editControl("reader-poll-pref", val, "change"),
     probeReader: () => $("reader-probe").click(),
     setReaderMode: (val) => [...$("reader-mode-tabs").querySelectorAll("[data-reader-mode]")]
       .find((el) => el.dataset.readerMode === val)?.click(),
     checkStudioUpdate: () => $("update-refresh").click(),
+    startStudioUpdate: () => $("studio-update-start").click(),
     openStudioUpdate: () => $("update-badge").click(),
     startOnlineFwFlash: () => $("fw-online-flash").click(),
     chooseLocalFw() {
@@ -10781,8 +10885,8 @@ window.__arcdeckCabinetBridge = (() => {
     applyPresetLevel: (level) => previewPreset(level),
     revertPreset: (restore) => previewPreset(null, restore),
     saveToDeviceFlash: () => afterRam(() => saveConfig(true)),
-    saveChanges: () => afterRam(async () => {
-      await saveUnsavedItems(M.unsavedItems(unsavedState(last, true)));
+    saveChanges: (except) => afterRam(async () => {
+      await saveUnsavedItems(M.unsavedItems(unsavedState(last, true)).filter(({ id }) => id !== except));
     }, false),
     openFieldCheck,
     closeFieldCheck,

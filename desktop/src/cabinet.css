@@ -706,6 +706,17 @@ html[data-shell="cabinet"] dialog:is(.studio-dialog, #cab-weight) {
   transform: translate(-50%, 50%);
   animation: none;
 }
+/* Circle dialogs: centred on the disc and always narrower than the content
+   box. --cab-fit is a ratio, so it scales a length here. */
+html[data-shell="cabinet"] dialog:is(.studio-dialog, #cab-weight):not([data-cab-slot="top"]) {
+  right: auto;
+  left: var(--cab-circle-x, 50%);
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: min(920px, calc(1000px * var(--cab-fit, 1) - 40px), calc(100vw - 40px));
+  margin: 0;
+  transform: translate(-50%, 50%);
+}
 html[data-shell="cabinet"] dialog:is(.studio-dialog, #cab-weight)[data-cab-slot="top"] {
   inset: var(--cab-body-y) auto auto 24px;
   width: calc(100vw - 48px);
@@ -1814,13 +1825,23 @@ html[data-shell="cabinet"] .cab-pill-row[data-cab-focus="true"]::before {
   border-radius: 999px;
   background: var(--page-color, var(--sky));
 }
-/* Mutually exclusive options stay readable, but clearly out of play. */
+/* Unavailable rows: a dashed border and a muted title. The text on the left
+   says why, so it keeps full contrast; only the controls fade. */
 html[data-shell="cabinet"] .cab-pill-row.is-muted,
 html[data-shell="cabinet"] .cab-pill-row.is-muted:hover:not(:disabled) {
   border-style: dashed;
   box-shadow: none;
-  opacity: 0.48;
   transform: none;
+}
+html[data-shell="cabinet"] .cab-pill-row.is-muted > :not(.cab-pill-meta) {
+  opacity: 0.48;
+}
+/* The group above has faded already: do not fade its buttons twice. */
+html[data-shell="cabinet"] .cab-pill-row.is-muted > :not(.cab-pill-meta) button:disabled {
+  opacity: 1;
+}
+html[data-shell="cabinet"] .cab-pill-row.is-muted .cab-pill-meta .cab-pill-title {
+  color: var(--muted);
 }
 html[data-shell="cabinet"] .cab-pill-row.is-muted,
 html[data-shell="cabinet"] .cab-pill-row.is-muted button {
@@ -1849,6 +1870,37 @@ html[data-shell="cabinet"] :is(.cab-version, .cab-pill-row) .cab-pill-meta .cab-
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* A failed save shows its whole reason, on a second line if needed. */
+html[data-shell="cabinet"] .cab-pill-row[data-tone="error"] .cab-pill-meta .cab-pill-sub {
+  color: var(--ad-warn-ink);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+/* 66px rows + 10px gaps: 8 rows and the group tabs fit without scrolling. */
+html[data-shell="cabinet"] .cab-pill-dense {
+  gap: 10px;
+}
+html[data-shell="cabinet"] .cab-pill-dense > .cab-pill-row {
+  min-height: 66px;
+  padding-block: 6px;
+}
+html[data-shell="cabinet"] .cab-update-notes {
+  display: grid;
+  flex: 3 1 0;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 /* ---- Row controls: segment, stepper, switch, swatches, action ---- */
@@ -2010,6 +2062,21 @@ html[data-shell="cabinet"] .cab-pill-hex {
   font: 500 17px/1.2 "DM Mono", "Noto Sans SC", "Microsoft YaHei", sans-serif;
   text-align: center;
   white-space: nowrap;
+}
+/* The native #fw-online-retry moves into an info row and matches the pills. */
+html[data-shell="cabinet"] .cab-version > button {
+  flex: none;
+  min-width: 128px;
+  height: 48px;
+  min-height: 0;
+  padding: 0 20px;
+  border: 3px solid var(--cab-candy-line);
+  border-radius: 999px;
+  background: var(--page-color, var(--sky));
+  color: var(--cab-candy-ink);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1;
 }
 html[data-shell="cabinet"] .cab-pill-action {
   min-width: 128px;

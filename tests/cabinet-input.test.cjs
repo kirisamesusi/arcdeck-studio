@@ -638,6 +638,18 @@ for (const kind of ["zero-drift", "auto-cal"]) {
   });
 }
 
+test("mouse activation expires a sticky gate after a 400 ms gap without a tick", () => {
+  const r = replay();
+  r.input.startConditionGate("auto-cal");
+  r.frame([], [7]);
+  r.until(8000);
+  assert.equal(r.snapshot().view.keys[4].tap, "gate.force");
+  r.input.activateKey(4, false, 8400);
+  assert.deepEqual(r.actions(), ["gate.stickyWait"]);
+  assert.equal(r.snapshot().gate.stickyWait, false);
+  assert.equal(r.snapshot().view.keys[4], undefined);
+});
+
 test("no gate.ready from missing touch frames, even with fresh key telemetry", () => {
   const r = replay();
   r.input.startConditionGate("zero-drift");

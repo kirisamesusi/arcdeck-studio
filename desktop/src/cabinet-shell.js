@@ -3,7 +3,7 @@
   "use strict";
   const bridge = root.__arcdeckCabinetBridge;
   if (!bridge) return;
-  const { PAGES, CALIBRATION_ITEMS } = root.ArcDeckCabinetStates;
+  const { PAGES, CALIBRATION_ITEMS, resolve } = root.ArcDeckCabinetStates;
   const Input = root.ArcDeckCabinetInput;
   const actions = bridge.actions;
   const $ = (id) => document.getElementById(id);
@@ -14,11 +14,22 @@
   const forms = ["settings", "reader", "update"];
   const hasRows = (name, phase) => forms.includes(name) || name === "delay-config" ||
     (name === "latency-meter" && phase === "result");
-  const rowId = (el) => el?.dataset.cabRow || el?.dataset.cabAction;
+  const rowId = (el) => el?.dataset.cabRow || el?.dataset.cabAction || el?.id;
+  const disabled = (el) => !el || el.disabled || el.getAttribute?.("aria-disabled") === "true";
   const flash = "#fw-online-flash, #enter-boot, #install-firmware, #prime-fw-flash, #fw-online-retry";
   const save = "[data-cab-save], #reader-light-save, #save-preferences";
   const guardedButton = flash + ", " + save + ", .cab-pill-action";
-  const updateDialogs = { "fw-flash-confirm": "firmware-confirm", "studio-update-dialog": "studio-confirm" };
+  const holdRows = new Set(["light.save", "readerLight.save", "update.flashOnline", "update.installStudio"]);
+  const modal = resolve("modal-confirm");
+  const dialogViews = {
+    "fw-flash-confirm": resolve("firmware-confirm"),
+    "studio-update-dialog": resolve("studio-confirm"),
+    "unsaved-dialog": resolve("dirty-confirm", { dangerous: true }),
+    "color-picker": { ...modal, keys: { 5: modal.keys[5] } },
+  };
+  const unsavedButtons = {
+    "dirty.confirm": "unsaved-save", "dirty.discard": "unsaved-discard", "dirty.cancel": "unsaved-cancel",
+  };
   const numeric = 'input[type="number"], input[inputmode="numeric"]';
   const tools = {
     "field-check": "field-check-dialog", "latency-meter": "latency-meter",
@@ -45,7 +56,7 @@
     let snap = bridge.getSnapshot();
     const previousPage = snap.page;
     let cursor = 0, groupIndex = 0, target = null, page = "overview";
-    let tune, jelly, pending, stickyZone, owned, phase, mouse, lastHold;
+    let tune, jelly, pending, stickyZone, owned, overlay = null, phase, mouse, lastHold;
     let locked = false, disposed = false, queued = false, switching = false;
     let dangerous = false, mask = 0, keysAt = -Infinity;
     let frameId, refreshed = 0, paintedView, acceptedDirty;
@@ -62,9 +73,9 @@
       if (state() !== "advanced") document.activeElement?.blur();
     };
     function snapshot() {
-      snap = bridge.getSnapshot(owned);
+      snap = bridge.getSnapshot(overlay || owned);
       input.setZoneExclusions(snap.faultZones, snap.disabledZones);
-      input.setUiLock(locked || snap.uiLocked);
+      input.setUiLock((locked && !overlay) || snap.uiLocked);
     }
     function renderHold(hold) {
       const { state: stateName, view } = input.snapshot();
@@ -76,32 +87,40 @@
       paintedView = view;
       lastHold = hold;
     }
-    function render() {
+    function render(restoreFocus = true) {
       if (disposed) return;
       const { state: stateName, gate } = input.snapshot();
       const gateCtx = /-(wait|sampling)$/.test(stateName) ? { stickyWait: !!gate?.stickyWait } : null;
       const tuneCtx = tune && { zone: tune.zone, value: tune.values.get(tune.zone),
         dirty: tune.orig.get(tune.zone) !== tune.values.get(tune.zone) };
       const common = { stateName, snapshot: snap };
-      views.renderCircleContent({ ...common, cursor, groupIndex, alignV2,
+      const paint = () => views.renderCircleContent({ ...common, cursor, groupIndex, alignV2,
         phase, stickyZone: gate?.stickyWait || stateName === "sticky-alert" ? stickyZone : null,
         dirtyReason: pending?.reason, uacPending: false });
+      paint();
       const form = hasRows(stateName, phase);
       const list = form ? views.getFocusables() : [];
-      if (form) cursor = wrap(cursor, list.length);
+      const anchor = restoreFocus && rowId(target);
+      if (list.length) {
+        const found = anchor ? list.findIndex((el) => rowId(el) === anchor) : -1;
+        const index = found >= 0 ? found : clamp(cursor, 0, list.length - 1);
+        if (index !== cursor) {
+          cursor = index;
+          paint();
+        }
+      }
       const nextTarget = list[cursor];
       const id = rowId(nextTarget);
       const danger = stateName === "dirty-confirm" || stateName === "modal-confirm" ||
-        id === "update.flashOnline" || id === "light.save" ||
+        holdRows.has(id) ||
         !!nextTarget?.matches(stateName === "update" ? flash : save);
-      // Rebuilding a group replaces its tab bar. Preserve the 2/7 repeat
-      // only for that same, non-destructive destination.
+      // A row can be rebuilt or shifted while a key is held.
       if (danger !== dangerous || target !== nextTarget) {
-        const sameTabs = id === "group" && rowId(target) === id;
+        const sameRow = id && rowId(target) === id && danger === dangerous;
         dangerous = danger;
         target = nextTarget;
         mouse = null;
-        if (!sameTabs) input.setState(stateName, { page, dangerous, phase, row: cursor, rowId: id });
+        if (!sameRow) input.setState(stateName, { page, dangerous, phase, row: cursor, rowId: id });
       }
       const { view, activeHold } = input.snapshot();
       views.renderTopBody({ ...common, gateCtx, tuneCtx, keys: view.keys });
@@ -114,10 +133,11 @@
       switching = true;
       try { actions.setPage(name); } finally { switching = false; }
     }
-    function go(name, index = 0, group = 0) {
+    function go(name, index = 0, group = 0, nextPhase) {
       if (disposed) return;
       blur();
-      mouse = target = phase = null;
+      mouse = target = null;
+      phase = nextPhase;
       cursor = index;
       groupIndex = group;
       dangerous = false;
@@ -126,7 +146,7 @@
         page = name;
       }
       if (name === "menu") acceptedDirty = null;
-      input.setState(name, { page, row: cursor });
+      input.setState(name, { page, row: cursor, phase });
       if (!input.snapshot().view.dialog)
         nativePage(forms.includes(name) || name === "advanced" ? name : "overview");
       snapshot();
@@ -210,7 +230,7 @@
         const { key, binding, start, element, view, zone } = mouse;
         const elapsed = now - start;
         if (view !== current.view || current.uiLock || !current.foreground ||
-            !element.isConnected || element.disabled || hold) mouse = null;
+            !element.isConnected || disabled(element) || hold) mouse = null;
         else if (elapsed >= binding.holdMs) {
           mouse = null;
           consumed = element;
@@ -251,8 +271,9 @@
     }
     function guard(reason, proceed, scope) {
       snapshot();
-      if (!snap.dirty || (scope && acceptedDirty === scope)) return proceed();
-      const previous = { name: state(), cursor, groupIndex };
+      if (!snap.dirty || (scope && acceptedDirty === scope) ||
+          (scope === "delay" && snap.delays?.otherDirty === false)) return proceed();
+      const previous = { name: state(), cursor, groupIndex, phase };
       pending = { reason: reason + "前还有改动未保存。可长按 4 保存，按 3 不保存继续，按 5 取消。",
         proceed, previous, scope };
       go("dirty-confirm");
@@ -261,10 +282,10 @@
       if (!pending) return;
       const { previous, proceed, scope } = pending;
       pending = null;
-      go(previous.name, previous.cursor, previous.groupIndex);
+      go(previous.name, previous.cursor, previous.groupIndex, previous.phase);
       if (yes) {
         proceed();
-        acceptedDirty = scope;
+        acceptedDirty = scope === "delay" ? null : scope;
       }
     }
     function navigate(name) {
@@ -419,9 +440,7 @@
       const id = owned;
       if (!id) return true;
       if ($(id).open) {
-        if (id === "fw-flash-confirm") $("fw-confirm-cancel").click();
-        else if (id === "studio-update-dialog") $("studio-update-close").click();
-        else if (id === "com-confirm") $("com-confirm-cancel").click();
+        if (id === "com-confirm") $("com-confirm-cancel").click();
         else if (id === tools["field-check"]) actions.closeFieldCheck();
         else if (id === tools["latency-meter"]) actions.closeLatencyMeter();
         else $(id === tools["auto-cal"] ? "opt-cancel" : "curva-zd-cancel").click();
@@ -433,25 +452,22 @@
       return true;
     }
     function syncNative() {
+      const top = actions.getDialogState()?.id;
+      const next = Object.hasOwn(dialogViews, top) ? top : null;
+      if (overlay !== next) {
+        overlay = next;
+        mouse = null;
+        input.setDialogView(dialogViews[overlay] ?? null);
+      }
+      if (overlay || (pending && owned === tools["latency-meter"])) return;
       // The native COM preview owns the actual plan and the one-use approval.
       // Only its own confirmation may receive hardware input while it is open.
       if (!owned && state() === "settings" && $("com-confirm").open) {
         owned = "com-confirm";
         return go("modal-confirm");
       }
-      if (!owned && state() === "update") {
-        const id = Object.keys(updateDialogs).find((key) => $(key).open);
-        if (id) {
-          owned = id;
-          return go(updateDialogs[id], cursor, groupIndex);
-        }
-      }
       if (!owned) return;
       if (!$(owned).open) {
-        if (updateDialogs[owned]) {
-          closeTool();
-          return go("update", cursor, groupIndex);
-        }
         const next = owned === "com-confirm" ? "settings" :
           owned === tools["latency-meter"] ? "delay-config" : "calibration";
         closeTool();
@@ -508,18 +524,29 @@
       cursor = 0;
       groupIndex = index;
       snapshot();
-      render();
+      render(false);
+    }
+    function actionable() {
+      if (disabled(target) || !target.isConnected || views.getFocusables()[cursor] !== target) return false;
+      const id = rowId(target);
+      if (id?.startsWith("readerLight.")) return !bridge.getSnapshot().readerLighting?.saving;
+      if (id?.startsWith("light.")) return !bridge.getSnapshot().lighting?.saving;
+      return true;
     }
     function adjustControl(step) {
       const el = target;
-      if (!el || el !== views.getFocusables()[cursor]) return schedule();
+      if (!actionable()) return schedule();
       if (el.dataset.cabRow) {
         const button = el.querySelector(`[data-cab-step="${step}"], .cab-pill-switch`);
-        if (button) return button.click();
+        if (button) {
+          if (!disabled(button)) button.click();
+          return;
+        }
         const choices = [...el.querySelectorAll(".cab-pill-seg button:enabled, .cab-pill-swatch:enabled")];
         const index = choices.findIndex((b) => b.getAttribute("aria-pressed") === "true");
         const next = index < 0 && step < 0 ? choices.length - 1 : wrap(index + step, choices.length);
-        return choices[next]?.click();
+        if (!disabled(choices[next])) choices[next].click();
+        return;
       }
       if (el?.matches("select")) {
         const options = [...el.options].filter((o) => !o.disabled && !o.hidden);
@@ -553,31 +580,29 @@
         : name === "zero-drift-options" ? 2 : views.getFocusables().length;
       cursor = wrap(cursor + step, count);
       if (name === "zero-drift-options" && $(checks[cursor]).disabled) cursor = 1 - cursor;
-      render();
+      render(false);
     }
     let allowedClick;
     function clickNative(el) {
-      if (!el?.isConnected || el.disabled) return;
+      if (!el?.isConnected || disabled(el)) return;
       allowedClick = el;
       try { el.click(); } finally { allowedClick = null; }
       schedule();
     }
     function activateControl(held) {
-      if (!target || target.disabled || !target.isConnected ||
-          views.getFocusables()[cursor] !== target) return schedule();
+      if (!actionable()) return schedule();
       const el = target;
       const id = rowId(el);
-      if (id === "update.flashOnline") {
-        if (held) dispatch(id);
-        return;
-      }
-      if (id === "light.save") {
+      if (id === "light.color" || id === "readerLight.color") return;
+      if (holdRows.has(id)) {
         if (held) dispatch(id);
         return;
       }
       if (el.dataset.cabRow) {
-        const button = el.querySelector(".cab-pill-action, .cab-pill-switch, .cab-pill-swatches ~ .cab-pill-opt");
-        return button ? button.click() : adjustControl(1);
+        const button = el.querySelector(".cab-pill-action, .cab-pill-switch");
+        if (!button) return adjustControl(1);
+        if (!disabled(button)) button.click();
+        return;
       }
       if (el.matches(flash)) {
         if (held) guard("固件更新", () => clickNative(el), "update");
@@ -601,7 +626,20 @@
     }
 
     function dispatch(action, data = {}) {
-      if (disposed || locked) return;
+      if (disposed) return;
+      if (overlay) {
+        if (actions.getDialogState()?.id !== overlay) return schedule();
+        if (overlay === "unsaved-dialog") {
+          const id = unsavedButtons[action];
+          if (id) clickNative($(id));
+          return;
+        }
+        if (overlay === "color-picker") {
+          if (action === "modal.cancel") clickNative($("color-cancel"));
+          return;
+        }
+        if (!action.startsWith(overlay === "fw-flash-confirm" ? "firmware." : "studio.")) return;
+      } else if (locked) return;
       const name = state();
       switch (action) {
         case "win.min": return commit(actions.minimizeWindow);
@@ -622,6 +660,11 @@
         case "menu.prev": case "calibration.prev": case "zeroDrift.prev":
         case "settings.prev": case "reader.prev": case "update.prev": return move(-1);
         case "tune.open":
+          snapshot();
+          if (!actions.capturePreset()) {
+            go("overview");
+            return warn("请先连接触摸板并应用或保存待编辑的灵敏度参数。");
+          }
           if (!snap.connected || !Number.isInteger(data.zone) || data.zone < 0 || data.zone >= 34 ||
               snap.faultZones.includes(data.zone) || snap.disabledZones.includes(data.zone) ||
               !Number.isInteger(actions.getZoneSensitivity(data.zone))) {
@@ -659,14 +702,14 @@
           if (forms.includes(name)) return activateControl(true);
           return finishEdit(false, true);
         case "sticky.prompt":
-          if (tune) {
-            actions.finishTune();
-            tune = null;
-          }
           stickyZone = data.zone;
           return render();
-        case "sticky.dismiss": return go("overview");
+        case "sticky.dismiss": return go(tune ? "tune" : "overview");
         case "sticky.reset":
+          if (tune) {
+            input.setState("tune");
+            return finishEdit(true, false, () => dispatch("sticky.reset"));
+          }
           go("overview");
           if (snap.backend === "curva") openCalibration(CALIBRATION_ITEMS.indexOf("zero-drift"));
           else warn("该设备不支持零漂复位。");
@@ -681,13 +724,16 @@
         case "delay.inc": case "delay.dec": return adjustControl(action === "delay.inc" ? 1 : -1);
         case "delay.step": return adjustDelay(data.kind, data.delta);
         case "delay.back": return go("calibration", CALIBRATION_ITEMS.indexOf("delay-config"));
-        case "delay.reset": return actions.resetDelay();
-        case "delay.save": return actions.saveDelay();
-        case "delay.applyRecommended":
-          if (phase !== "result" || !snap.meter) return;
-          actions.previewLatencyRecommendation();
-          return actions.saveDelay();
+        case "delay.reset": case "delay.save": case "delay.applyRecommended":
+          if (!actionable() || (action === "delay.applyRecommended" && (phase !== "result" || !snap.meter))) return;
+          return guard("保存延迟", () => {
+            if (!actionable()) return;
+            if (action === "delay.reset") return actions.resetDelay();
+            if (action === "delay.applyRecommended") actions.previewLatencyRecommendation();
+            return actions.saveDelay();
+          }, "delay");
         case "delay.meter": case "latency.start":
+          if (hasRows(name, phase) && !actionable()) return;
           if (!owned) openTool("latency-meter");
           if (owned === tools["latency-meter"]) {
             actions.startLatencyMeter();
@@ -698,17 +744,25 @@
         case "delay.exit": case "latency.close":
           if (closeTool()) go("delay-config");
           return;
-        case "latency.apply": actions.previewLatencyRecommendation(); return schedule();
-        case "autoCal.confirm": return gate("auto-cal");
+        case "latency.apply": if (actionable()) actions.previewLatencyRecommendation(); return schedule();
+        case "autoCal.confirm": return guard("启动自动校准", () => gate("auto-cal"), "calibration");
         case "autoCal.cancel": return go("calibration", CALIBRATION_ITEMS.indexOf("auto-cal"));
         case "zeroDrift.set": cursor = data.index; return render();
         case "zeroDrift.toggle": $(checks[cursor]).click(); return render();
         case "zeroDrift.cancel": return go("calibration");
         // Curva already owns a three-second countdown and its own sampling
         // checks. Never arm the telemetry gate on top of that timer.
-        case "zeroDrift.confirm": return openTool("zero-drift");
+        case "zeroDrift.confirm": return guard("零漂复位", () => openTool("zero-drift"), "calibration");
         case "gate.stickyWait": stickyZone = data.zones[0]; return render();
-        case "gate.ready": return openTool(data.kind); // force also arrives here
+        case "gate.ready":
+          // A new edit during the quiet period must be resolved before the
+          // native sampler starts. Recheck quiet after the user responds.
+          snapshot();
+          if (snap.dirty && acceptedDirty !== "calibration") {
+            go("auto-cal-confirm");
+            return guard("启动自动校准", () => gate(data.kind), "calibration");
+          }
+          return openTool(data.kind);
         case "gate.retry": closeTool(); return render();
         case "gate.failed": closeTool(); warn("采样中断，请重新开始。"); return go("calibration");
         case "gate.cancel":
@@ -730,12 +784,30 @@
         case "light.effect": return actions.setLighting({ idleEffect: data.effect });
         case "light.timeout": return actions.setLighting({ timeout: data.minutes });
         case "light.save": return actions.savePreferences();
+        case "readerLight.color": return actions.setReaderLighting({ color: data.color });
+        case "readerLight.picker": return actions.openReaderColorPicker();
+        case "readerLight.brightness": {
+          const { brightness } = bridge.getSnapshot().readerLighting;
+          return actions.setReaderLighting({ brightness: clamp(brightness + data.delta, 0, 100) });
+        }
+        case "readerLight.toggle":
+          if (data.field !== "flashOnScan" && data.field !== "keepOn") return;
+          return actions.setReaderLighting({ [data.field]: !bridge.getSnapshot().readerLighting[data.field] });
+        case "readerLight.effect": return actions.setReaderLighting({ idleEffect: data.effect });
+        case "readerLight.timeout": return actions.setReaderLighting({ timeout: data.minutes });
+        case "readerLight.save": return actions.saveReaderLighting();
         case "reader.poll": return actions.setReaderPollPref(data.value);
         case "reader.mode": return actions.setReaderMode(data.value);
         case "reader.probe": return actions.probeReader();
         case "update.chooseLocal": return actions.chooseLocalFw();
         case "update.checkStudio": return actions.checkStudioUpdate();
-        case "update.openStudio": return actions.openStudioUpdate();
+        case "update.openStudio": {
+          const { studioSummary, studioNotes } = bridge.getSnapshot().updates;
+          return actions.toast([studioSummary, ...studioNotes].join(" · "));
+        }
+        case "update.installStudio":
+          if (!bridge.getSnapshot().updates.studioCanInstall) return warn("当前没有可安装的更新。");
+          return actions.startStudioUpdate();
         case "update.flashOnline": return guard("固件更新", actions.startOnlineFwFlash, "update");
         case "firmware.ack": return clickNative($("fw-confirm-ack"));
         case "firmware.go":
@@ -744,9 +816,8 @@
         case "studio.go":
           if ($("studio-update-start").disabled) return warn("当前没有可安装的更新。");
           return clickNative($("studio-update-start"));
-        case "studio.cancel": case "firmware.cancel":
-          if (closeTool()) go("update", cursor, groupIndex);
-          return;
+        case "studio.cancel": return clickNative($("studio-update-close"));
+        case "firmware.cancel": return clickNative($("fw-confirm-cancel"));
         case "settings.group": case "reader.group": case "update.group": return group(data.index);
         case "settings.inc": case "reader.inc": case "update.inc": return adjustControl(1);
         case "settings.dec": case "reader.dec": case "update.dec": return adjustControl(-1);
@@ -758,20 +829,24 @@
           if (owned === "com-confirm" && $("com-confirm").open)
             clickNative($(action === "modal.confirm" ? "com-confirm-apply" : "com-confirm-cancel"));
           return;
-        case "dirty.confirm": return commit(actions.saveChanges, () => answerDirty(true));
+        case "dirty.confirm": return commit(() => actions.saveChanges(pending?.scope === "delay" ? "delay" : undefined),
+          () => answerDirty(true));
         case "dirty.discard": return answerDirty(true);
         case "dirty.cancel": return answerDirty(false);
       }
     }
 
     function onUiAction(action, data) {
-      if (disposed || locked) return;
+      if (disposed || (locked && !overlay)) return;
+      if (overlay && action !== "arc.click") return;
       blur();
       if (action === "arc.click") return input.activateKey(data.key);
       if (action === "sticky.dismiss") return input.activateKey(5);
       if (action === "delay.exit") return input.activateKey(5);
+      // Only a completed key or pointer hold may dispatch these rows.
+      if (holdRows.has(action)) return;
       if (["sticky.reset", "dirty.confirm", "zeroDrift.confirm", "autoCal.confirm", "delay.meter",
-           "delay.reset", "delay.save", "delay.applyRecommended", "light.save", "update.flashOnline"].includes(action))
+           "delay.reset", "delay.save", "delay.applyRecommended"].includes(action))
         return input.activateKey(4);
       dispatch(action, data);
       schedule();
@@ -782,7 +857,7 @@
       const i = views.getFocusables().indexOf(row);
       if (i >= 0 && target !== row) {
         cursor = i;
-        render();
+        render(false);
       }
     }
     let consumed;
@@ -790,7 +865,7 @@
       if (event.button !== 0 || !event.isPrimary || locked) return;
       consumed = null;
       const element = event.target.closest(".cab-arc-key, button, #topology .sensor");
-      if (!element || element.disabled) return;
+      if (disabled(element)) return;
       if (element.matches("#topology .sensor") && state() === "overview") {
         if (!snap.connected || input.snapshot().uiLock || !input.snapshot().foreground) return;
         mouse = { element, zone: Number(element.dataset.index), start: performance.now(),
