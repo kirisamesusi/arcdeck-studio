@@ -53,6 +53,8 @@
     "modal-confirm": ["确认端口变更", "请核对下方端口清单，长按 4 确认应用，按 5 取消。"],
   };
   const PILL_PAGES = new Set(["delay-config", "settings", "reader", "update"]);
+  const TILE_PAGES = new Set(["menu", "calibration"]);
+  const TILE_SLACK = 12; // px around a tile that still count as a hit
   const FN_COUNT = 6;
   const DELAY_BAR_MS = 500; // full bar when the snapshot gives no delays.maxMs
   // The order matches .cab-pill-swatch[data-swatch] in cabinet.css.
@@ -627,12 +629,49 @@
         return enabled;
       });
     }
-    function tiles(items, action, cols) {
+    function tiles(items, action, backend, cols) {
+      const badge = backend === "prime-keys-only" ? "▶ 已选 · 4 进入" : "▶ 已选 · 再拍进入";
       return h("div", { class: "cab-menu-grid", "data-cols": cols },
-        ...items.map(([page, title, text, d], index) =>
+        ...items.map(([page, title, text, d], index) => div("cab-tile-slot",
           h("button", { type: "button", class: "cab-menu-tile", "data-cab-page": page, onclick: act(action, { index }) },
             h("span", { class: "cab-menu-icon", "aria-hidden": "true" }, s("svg", { viewBox: "0 0 24 24" }, s("path", { d }))),
-            h("strong", { class: "cab-menu-title" }, title), h("small", {}, text))));
+            h("strong", { class: "cab-menu-title" }, title), h("small", {}, text),
+            h("span", { class: "cab-tile-badge", "aria-hidden": "true" }, badge)))));
+    }
+    const menuTiles = () => [...content.querySelectorAll(".cab-menu-tile")];
+    /* Tile index under the touched zones, or -1. Needs a strict majority of the
+       zones that hit any tile, so a hand across two tiles picks neither. */
+    function resolveTileFromZones(zoneIndices, topologyRegions) {
+      if (!TILE_PAGES.has(state) || !zoneIndices?.length || topologyRegions?.length !== 34) return -1;
+      // Measure the fixed grid slots, independent of selection/press transforms.
+      const rects = menuTiles().map((el) => el.parentElement.getBoundingClientRect());
+      const disc = circle.getBoundingClientRect();
+      if (!rects.length || !disc.width) return -1;
+      const unit = disc.width / 800; // 900-unit topology, 800-unit disc
+      const votes = rects.map(() => 0);
+      let matched = 0;
+      for (const zone of zoneIndices) {
+        const label = topologyRegions[zone]?.label;
+        if (!label) continue;
+        const x = disc.left + (label[0] - 50) * unit;
+        const y = disc.top + (label[1] - 50) * unit;
+        let hit = -1;
+        let nearest = Infinity;
+        rects.forEach((r, i) => {
+          if (!r.width || !r.height || x < r.left - TILE_SLACK || x > r.right + TILE_SLACK ||
+              y < r.top - TILE_SLACK || y > r.bottom + TILE_SLACK) return;
+          const distance = Math.hypot(x - (r.left + r.right) / 2, y - (r.top + r.bottom) / 2);
+          if (distance < nearest) [hit, nearest] = [i, distance];
+        });
+        if (hit < 0) continue;
+        votes[hit]++;
+        matched++;
+      }
+      return votes.findIndex((count) => count > matched / 2);
+    }
+    // Pressed look while the hand is down; -1 or null clears every tile.
+    function setTouchingTile(index) {
+      menuTiles().forEach((el, i) => el.classList.toggle("is-touching", i === index));
     }
     const tabs = (labels, group, action) =>
       h("div", { class: "cab-pill-row", "data-cab-row": "group", role: "group", "aria-label": "切换分组" },
@@ -1077,7 +1116,7 @@
       if (CONFIRM[name])
         return content.append(div("cab-offline-card",
           ...confirmBody(name, name === "dirty-confirm" ? dirtyReason : null, name === "com-uac-confirm" && uacPending)));
-      if (name === "menu") return content.append(tiles(MENU, "menu.pick"));
+      if (name === "menu") return content.append(tiles(MENU, "menu.pick", snap.backend));
       const groups = States.STATES[name].groups;
       if (groups) content.append(tabs(groups, group, name + ".group"));
       if (!snap.connected && NEEDS_DEVICE.has(name))
@@ -1086,7 +1125,7 @@
         const curva = isCurva(snap);
         const items = CALIBRATION.slice(0, curva ? 4 : 3).map((item) => [...item]);
         if (!curva && !snap.primeThresholds?.length) items[1][2] = "纯键版：仅可调整主按键延迟";
-        content.append(tiles(items, "calibration.pick", 2));
+        content.append(tiles(items, "calibration.pick", snap.backend, 2));
       } else if (name === "zero-drift-options") content.append(zeroDriftOptions());
       else if (name === "delay-config") content.append(delayPage());
       else if (name === "settings") {
@@ -1112,7 +1151,7 @@
       }
     }
     function markCursor(name, cursor) {
-      const items = [...content.querySelectorAll(".cab-menu-tile")];
+      const items = menuTiles();
       if (items.length) return items.forEach((el, i) => setData(el, "aria-current", i === cursor ? "true" : null));
       if (PILL_PAGES.has(name)) focusAt(getFocusables(), cursor, content);
     }
@@ -1201,7 +1240,8 @@
       }),
       elements: Object.freeze({ top, circle, content }),
       applyGeometry, renderTopBar, renderArcKeys, renderEdgeArcs, renderZoneHoldRing,
-      renderTopBody, renderCircleContent, updateLiveLevels, getFocusables, destroy,
+      renderTopBody, renderCircleContent, updateLiveLevels, getFocusables,
+      resolveTileFromZones, setTouchingTile, destroy,
     });
   }
 

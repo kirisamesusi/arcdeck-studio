@@ -47,6 +47,8 @@ html[data-shell="cabinet"] {
   --cab-candy-line: #2b2438;
   --cab-candy-ink: var(--ad-on-candy);
   --cab-focus: #2b2438;
+  --cab-ring: #7c5cff;
+  --cab-ring-gap: var(--ad-surface);
   --cab-disc: #2b2438;
   --cab-hover: #fff6d6;
 }
@@ -56,6 +58,8 @@ html[data-shell="cabinet"][data-theme="dark"] {
   --cab-candy-line: #14101f;
   --cab-candy-ink: var(--dm-ink-candy);
   --cab-focus: var(--yellow);
+  --cab-ring: #ffe07a;
+  --cab-ring-gap: #171422;
   --cab-disc: #141021;
   --cab-hover: #3a3256;
 }
@@ -1450,14 +1454,19 @@ html[data-shell="cabinet"] .cab-menu-grid {
   grid-template-rows: repeat(2, minmax(0, 1fr));
   gap: 28px;
   height: 100%;
-  /* Room for the focus outline inside the scroll clip. */
-  padding: 4px;
+  /* Room for the lifted tile, its ring and its badge inside the scroll clip. */
+  padding: 28px 24px 16px;
 }
 html[data-shell="cabinet"] .cab-menu-grid[data-cols="2"] {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
+html[data-shell="cabinet"] .cab-tile-slot {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
 html[data-shell="cabinet"] .cab-menu-tile {
   --cab-tile: var(--pink);
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1472,6 +1481,7 @@ html[data-shell="cabinet"] .cab-menu-tile {
   box-shadow: 4px 4px 0 var(--cab-shadow);
   color: var(--cab-candy-ink);
   white-space: normal;
+  transition: transform 0.14s ease-out, box-shadow 0.14s ease-out;
 }
 html[data-shell="cabinet"] .cab-menu-tile[data-cab-page="calibration"] {
   --cab-tile: var(--mint);
@@ -1495,13 +1505,19 @@ html[data-shell="cabinet"] .cab-menu-tile:hover:not(:disabled) {
 }
 html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"],
 html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"]:hover:not(:disabled) {
-  outline: 4px solid var(--cab-focus);
-  box-shadow: 8px 8px 0 var(--cab-shadow);
-  transform: translate(-4px, -4px);
+  z-index: 3;
+  outline: none; /* the double ring replaces it */
+  box-shadow: 0 0 0 4px var(--cab-ring-gap), 0 0 0 11px var(--cab-ring), 12px 12px 0 var(--cab-shadow);
+  transform: translate(-4px, -6px) scale(1.045);
 }
 html[data-shell="cabinet"] .cab-menu-tile:active:not(:disabled) {
   box-shadow: none;
   transform: translate(4px, 4px);
+}
+/* A hand is on the tile (zones, not the pointer). Also beats hover + current. */
+html[data-shell="cabinet"] .cab-menu-tile.is-touching:not(:disabled),
+html[data-shell="cabinet"] .cab-menu-tile.is-touching[aria-current="true"]:not(:disabled) {
+  transform: translate(2px, 2px) scale(0.99);
 }
 html[data-shell="cabinet"] .cab-menu-tile:disabled {
   box-shadow: none;
@@ -1517,6 +1533,32 @@ html[data-shell="cabinet"] .cab-menu-icon {
   background: #fffdf9;
   color: #2b2438;
   font: 600 56px/1 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  transition: transform 0.14s ease-out;
+}
+html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"] .cab-menu-icon {
+  transform: rotate(-5deg) scale(1.08);
+}
+html[data-shell="cabinet"] .cab-tile-badge {
+  position: absolute;
+  top: -14px;
+  right: 12px;
+  z-index: 1;
+  padding: 4px 12px;
+  border: 3px solid var(--cab-candy-line);
+  border-radius: 999px;
+  background: #ffe07a;
+  box-shadow: 3px 3px 0 var(--cab-shadow);
+  color: #2b2438;
+  font: 800 15px/1.2 Fredoka, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  white-space: nowrap;
+  opacity: 0;
+  transform: scale(0.8);
+  transition: opacity 0.14s ease-out, transform 0.14s ease-out;
+  pointer-events: none;
+}
+html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"] .cab-tile-badge {
+  opacity: 1;
+  transform: rotate(3deg) scale(1);
 }
 html[data-shell="cabinet"] .cab-menu-icon svg {
   width: 64px;
@@ -2408,7 +2450,10 @@ html[data-shell="cabinet"][data-theme="dark"] .cab-reader-pad-slot #reader-stage
 
 /* ==================== REDUCED MOTION ==================== */
 @media (prefers-reduced-motion: reduce) {
-  html[data-shell="cabinet"] :is(.cab-win-btn, .cab-menu-tile, .cab-arc-key, .cab-pill-row, .cab-pill-action, .cab-fn-key),
+  html[data-shell="cabinet"] .cab-menu-tile.is-touching:not(:disabled) {
+    filter: brightness(0.9);
+  }
+  html[data-shell="cabinet"] :is(.cab-win-btn, .cab-menu-tile, .cab-menu-icon, .cab-tile-badge, .cab-arc-key, .cab-pill-row, .cab-pill-action, .cab-fn-key),
   html[data-shell="cabinet"] .cab-pill-switch::after {
     transition: none;
   }
@@ -2422,6 +2467,9 @@ html[data-shell="cabinet"][data-theme="dark"] .cab-reader-pad-slot #reader-stage
   html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"],
   html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"]:hover:not(:disabled),
   html[data-shell="cabinet"] .cab-menu-tile:active:not(:disabled),
+  html[data-shell="cabinet"] .cab-menu-tile.is-touching:not(:disabled),
+  html[data-shell="cabinet"] .cab-menu-tile.is-touching[aria-current="true"]:not(:disabled),
+  html[data-shell="cabinet"] .cab-menu-tile[aria-current="true"] :is(.cab-menu-icon, .cab-tile-badge),
   html[data-shell="cabinet"] .cab-arc-key.is-lit,
   html[data-shell="cabinet"] .cab-arc-key.is-lit:hover:not(:disabled),
   html[data-shell="cabinet"] .cab-arc-key:active:not(:disabled) {

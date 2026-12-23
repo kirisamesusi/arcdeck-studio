@@ -4,6 +4,7 @@
   const model = commonJS ? require("./cabinet-states.js") : root.ArcDeckCabinetStates;
   const { resolve, COMBOS, COMBO_WINDOW_MS, ZONE_HOLD } = model;
   const STALE_MS = 300,
+    TILE_SETTLE_MS = 30,
     STICKY_MS = 10000;
   const KEYS = Array.from({ length: 8 }, (_, i) => i + 1);
   const ZONES = Array.from({ length: 34 }, (_, i) => i);
@@ -37,6 +38,8 @@
     now = () => performance.now(),
     onAction = () => {},
     onStateChange = () => {},
+    resolveTile,
+    onTouchingTile = () => {},
     state = "overview",
     uiLock = false,
     faultZones = [],
@@ -55,6 +58,8 @@
     const blockedZones = new Set();
     let gesture = null,
       zoneHold = null,
+      tile = null,
+      tileEnabled = true,
       activeHold = null;
     let excluded = new Set([...faultZones, ...disabledZones]);
     const litSince = new Map(),
@@ -104,11 +109,26 @@
       if (activeHold) changed = true;
       activeHold = null;
     }
+    function clearTile() {
+      if (!tile) return;
+      tile = null;
+      onTouchingTile(-1);
+    }
+    const tilePage = () => state === "menu" || state === "calibration";
+    function disarmZones(all = false) {
+      clearTile();
+      for (const z of all ? ZONES : zones) blockedZones.add(z);
+    }
+    function setTileTouchEnabled(enabled) {
+      if (tileEnabled === enabled) return;
+      tileEnabled = enabled;
+      if (tilePage()) disarmZones();
+    }
     function disarm(all = false) {
       gesture = zoneHold = null;
+      disarmZones(all);
       clearHold();
       blockedKeys |= all ? 255 : keys;
-      for (const z of all ? ZONES : zones) blockedZones.add(z);
     }
     function lockConfirmKeys(ms = 800, t = now()) {
       lockUntil = t + ms;
@@ -176,6 +196,10 @@
     function setZoneExclusions(faults = [], disabled = []) {
       excluded = new Set([...faults, ...disabled]);
       for (const z of excluded) litSince.delete(z);
+      // An exclusion change is never a physical release. A newly faulty
+      // contact cannot confirm a vote or rearm while it is still down.
+      if (tile && [...tile.contacts, ...zones].some((z) => excluded.has(z) && !blockedZones.has(z)))
+        disarmZones();
       if (zoneHold && excluded.has(zoneHold.zone)) {
         zoneHold = null;
         clearHold();
@@ -316,6 +340,7 @@
       }
       const down = keys & ~blockedKeys;
       if (!(down & ~oldKeys)) return;
+      if (tile) disarmZones();
       const pressed = KEYS.filter((k) => down & bit(k));
       const combo = pressed.join("+");
       const first = gesture;
@@ -358,6 +383,29 @@
       }
       return rising;
     }
+    const validZone = (z) => !blockedZones.has(z) && !excluded.has(z) &&
+      !stickyZones.has(z) && !dismissedStickyZones.has(z);
+    function advanceTile(t) {
+      if (!resolveTile || !tileEnabled || !tilePage()) return;
+      if (!tile && !zones.length) return;
+      for (const z of zones) if (excluded.has(z)) blockedZones.add(z);
+      const active = zones.filter(validZone);
+      if (!tile && !active.length) return;
+      tile ??= { due: t + TILE_SETTLE_MS, contacts: new Set(), index: null };
+      // Freeze even a miss until all valid contacts lift. A partial release
+      // must not turn a tie into a second vote for the remaining tile.
+      if (tile.index === null) {
+        for (const z of active) tile.contacts.add(z);
+        if (t >= tile.due) {
+          tile.index = resolveTile([...tile.contacts]);
+          if (tile.index >= 0) onTouchingTile(tile.index);
+        }
+      }
+      if (active.length) return;
+      const { index, contacts } = tile;
+      clearTile();
+      if (Number.isInteger(index) && index >= 0) onAction("tile.tap", { index, zones: [...contacts] });
+    }
     function advanceZones(t) {
       // A single stuck channel can enter tune at 3 s. Continue watching
       // that original overview contact until release, even across this hop.
@@ -383,13 +431,7 @@
           return;
         }
       }
-      const candidates = zones.filter(
-        (z) =>
-          !blockedZones.has(z) &&
-          !excluded.has(z) &&
-          !stickyZones.has(z) &&
-          !dismissedStickyZones.has(z),
-      );
+      const candidates = zones.filter(validZone);
       const zone = candidates[0];
       const eligible = view.allowZoneHold && !gesture && candidates.length === 1;
       if (!eligible || zoneHold?.zone !== zone) {
@@ -412,7 +454,7 @@
         gesture = null;
       }
       if (touchAt !== -Infinity && t - touchAt > STALE_MS) {
-        for (const z of zones) blockedZones.add(z);
+        disarmZones();
         zones = [];
         touchAt = -Infinity;
         litSince.clear();
@@ -430,6 +472,7 @@
           if (sampling && rising && gate?.phase === "sampling") interruptGate(t);
           advanceGate(t);
           advanceZones(t);
+          advanceTile(t);
         }
       }
       publish();
@@ -486,6 +529,7 @@
       setForeground,
       resetConnection,
       setZoneExclusions,
+      setTileTouchEnabled,
       ingestTelemetry,
       tick,
       startConditionGate,

@@ -7,6 +7,7 @@ const vm = require("node:vm");
 const read = (name) => fs.readFileSync(path.join(__dirname, "../desktop/src", name), "utf8");
 const states = require("../desktop/src/cabinet-states.js");
 const input = require("../desktop/src/cabinet-input.js");
+const topology = require("../desktop/src/topology.js");
 const shell = read("cabinet-shell.js");
 const views = read("cabinet-views.js");
 const css = read("cabinet.css").replace(/\/\*[\s\S]*?\*\//g, "");
@@ -175,11 +176,64 @@ test("view classes have actual CSS selectors and native references exist", () =>
     assert.ok(html.includes('id="' + id + '"'), id);
 });
 
+// Only layout is synthetic. Build real buttons, badges and click handlers,
+// then hit-test the actual topology against fixed slots in a 1420 px disc.
+function tileDOM(onUiAction) {
+  class Element {
+    children = [];
+    dataset = {};
+    attrs = new Map();
+    classes = new Set();
+    classList = { toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name) };
+    setAttribute(name, value) {
+      this.attrs.set(name, value);
+      if (name === "class") this.classes = new Set(value.split(" "));
+    }
+    getAttribute(name) { return this.attrs.get(name); }
+    removeAttribute(name) { this.attrs.delete(name); }
+    addEventListener(name, fn) { this[name] = fn; }
+    append(...children) {
+      for (const child of children) {
+        if (typeof child === "string") this.textContent = child;
+        else { child.parentElement = this; this.children.push(child); }
+      }
+    }
+    replaceChildren(...children) { this.children = []; this.append(...children); }
+    querySelectorAll(selector) {
+      return this.children.flatMap((el) => el.classes.has(selector.slice(1)) ? [el] : el.querySelectorAll(selector));
+    }
+  }
+  const document = {
+    body: new Element(), documentElement: new Element(), querySelector: () => null,
+    getElementById: () => null, createElement: () => new Element(), createElementNS: () => new Element(),
+  };
+  const window = { ArcDeckCabinetStates: states };
+  vm.runInNewContext(views, { window, document });
+  const dom = window.ArcDeckCabinetViews.createCabinetDOM({ onUiAction });
+  const { circle, content } = dom.elements;
+  circle.getBoundingClientRect = () => ({ left: 10, top: 1127, width: 1420, height: 1420 });
+  const buttons = () => content.querySelectorAll(".cab-menu-tile");
+  function paint(ctx) {
+    if (!["menu", "calibration"].includes(ctx.stateName)) return;
+    dom.renderCircleContent(ctx);
+    dom.renderTopBody(ctx);
+    const cols = ctx.stateName === "menu" ? 3 : 2;
+    const width = (936 - (cols - 1) * 28) / cols;
+    buttons().forEach((button, i) => {
+      const left = 248 + (i % cols) * (width + 28);
+      const top = 1509 + Math.floor(i / cols) * 344;
+      button.parentElement.getBoundingClientRect = () =>
+        ({ left, top, width, height: 316, right: left + width, bottom: top + 316 });
+    });
+  }
+  return { ...dom, buttons, paint };
+}
+
 // Exercise the real controller and input engine with a deterministic clock.
 // The DOM boundary records each actual listener, cancellation and view call.
-function mount() {
+function mount({ withTiles = false } = {}) {
   const calls = [], frames = new Map(), nodes = new Map();
-  let enter, receive, click, state, time = 0, serial = 0;
+  let enter, receive, click, state, tiles, time = 0, serial = 0;
   const snap = {
     page: "overview", connected: true, backend: "curva", epoch: 1,
     faultZones: [], disabledZones: [], mappedCodes: ["KeyD"], primeThresholds: [],
@@ -238,14 +292,18 @@ function mount() {
   const noop = () => {};
   const window = Object.assign(new Target(), {
     __arcdeckCabinetBridge: bridge, ArcDeckCabinetStates: states, ArcDeckCabinetInput: input,
+    ArcDeckTopology: topology,
     localStorage: { getItem: () => '{"topY":0,"circleY":0,"circleScale":1}' },
     ArcDeckCabinetViews: { createCabinetDOM({ onUiAction }) {
       click = onUiAction;
+      if (withTiles) tiles = tileDOM(onUiAction);
       return {
         elements: { content: { contains: () => true } },
         applyGeometry: noop, renderTopBar: noop, renderArcKeys: noop, renderZoneHoldRing: noop,
         renderEdgeArcs: noop, renderTopBody: noop, updateLiveLevels(s) { state.liveKeys = s.functionKeys; },
-        renderCircleContent(ctx) { state = ctx; },
+        renderCircleContent(ctx) { state = ctx; tiles?.paint(ctx); },
+        resolveTileFromZones: (zones, regions) => tiles.resolveTileFromZones(zones, regions),
+        setTouchingTile: (index) => tiles.setTouchingTile(index),
         getFocusables: () => controls, destroy: () => calls.push("destroy"),
       };
     } },
@@ -258,7 +316,14 @@ function mount() {
   });
   enter({ shell: "cabinet" });
   return {
-    document, window, frames, calls, listeners, snap, controls, node, receive, click, actions,
+    document, window, frames, calls, listeners, snap, controls, node, receive, click, actions, tiles,
+    touch(...zones) { receive("telemetry", { active: Array.from({ length: 34 }, (_, i) => zones.includes(i)) }); },
+    tick(ms) {
+      const [[id, frame]] = frames;
+      frames.delete(id);
+      frame(time += ms);
+    },
+    tap(...zones) { this.touch(...zones); this.tick(30); this.touch(); },
     state: () => state, key: (key) => click("arc.click", { key }),
     exit: () => receive("window-state", { shell: "desktop" }),
     hold(zone, ms, buttons = 0) {
@@ -268,6 +333,172 @@ function mount() {
     },
   };
 }
+
+function menu(backend = "curva") {
+  const m = mount({ withTiles: true });
+  m.snap.backend = backend;
+  m.click("menu.show");
+  return m;
+}
+
+test("menu and calibration use the first tap to select and a fresh tap to open", () => {
+  const m = menu();
+  for (const [page, size, zone, destination] of [
+    ["menu", 6, 8, "calibration"], ["calibration", 4, 9, "delay-config"],
+  ]) {
+    const buttons = m.tiles.buttons();
+    assert.equal(buttons.length, size);
+    assert.equal(m.state().cursor, 0);
+    m.touch(zone);
+    m.tick(29);
+    assert.ok(!buttons[1].classes.has("is-touching"));
+    m.tick(1);
+    assert.ok(buttons[1].classes.has("is-touching"));
+    m.hold(zone, 1500);
+    assert.equal(m.state().stateName, page);
+    assert.equal(m.state().cursor, 0);
+    m.touch();
+    assert.ok(!buttons[1].classes.has("is-touching"));
+    assert.equal(m.state().stateName, page);
+    assert.equal(m.state().cursor, 1);
+    assert.equal(buttons[1].getAttribute("aria-current"), "true");
+    assert.equal(buttons[0].getAttribute("aria-current"), undefined);
+    assert.equal(buttons[1].querySelectorAll(".cab-tile-badge")[0].textContent, "▶ 已选 · 再拍进入");
+    m.tap(zone);
+    assert.equal(m.state().stateName, destination);
+  }
+  m.exit();
+});
+
+test("a touch follows both advanced and unsaved confirmation paths, with no taps inside dialogs", () => {
+  const m = menu();
+  m.tap(10);
+  assert.equal(m.state().cursor, 5);
+  m.tap(10);
+  assert.equal(m.state().stateName, "advanced-confirm");
+  m.tap(10);
+  assert.equal(m.state().stateName, "advanced-confirm");
+  m.key(5);
+  m.snap.dirty = true;
+  m.tap(8);
+  assert.equal(m.state().cursor, 1);
+  m.tap(8);
+  assert.equal(m.state().stateName, "dirty-confirm");
+  m.tap(8);
+  assert.equal(m.state().stateName, "dirty-confirm");
+  m.key(5);
+  assert.equal(m.state().cursor, 1);
+  m.snap.dirty = false;
+  m.tap(8);
+  m.snap.dirty = true;
+  m.tap(13);
+  m.tap(13);
+  assert.equal(m.state().stateName, "dirty-confirm");
+  m.exit();
+});
+
+test("physical keys, arc clicks, mouse tiles and PRIME touch share the cursor", () => {
+  const m = menu("prime-combo");
+  m.tap(8);
+  m.receive("telemetry", { keys: 8 });
+  m.receive("telemetry", { keys: 0 });
+  assert.equal(m.state().stateName, "calibration");
+  assert.equal(m.tiles.buttons().length, 3);
+  m.key(5);
+  m.key(6);
+  assert.equal(m.state().cursor, 0);
+  m.hold(null, 0, 4);
+  m.hold(null, 0);
+  m.key(3);
+  assert.equal(m.state().cursor, 2);
+  m.tap(9);
+  assert.equal(m.state().stateName, "settings");
+  m.tap(8);
+  assert.equal(m.state().stateName, "settings");
+  m.key(5);
+  m.tiles.buttons()[1].click();
+  assert.equal(m.state().stateName, "calibration");
+  m.exit();
+});
+
+test("tied, missed and unmapped touches stay silent, while a strict majority selects", () => {
+  const m = menu();
+  assert.equal(m.tiles.resolveTileFromZones([8, 9], topology.regions), -1);
+  assert.equal(m.tiles.resolveTileFromZones([9], undefined), -1);
+  m.touch(8, 9);
+  m.tick(30);
+  m.touch(8);
+  m.tick(60);
+  m.touch();
+  m.tap(0);
+  assert.equal(m.state().stateName, "menu");
+  assert.equal(m.state().cursor, 0);
+  assert.deepEqual(m.calls, []);
+  m.tap(8, 9, 27);
+  assert.equal(m.state().cursor, 2);
+  m.exit();
+});
+
+test("old, faulty and disabled contacts never leak into a menu vote", () => {
+  const m = mount({ withTiles: true });
+  m.snap.disabledZones = [8];
+  m.snap.faultZones = [15];
+  m.touch(10);
+  m.click("menu.show");
+  m.tick(60);
+  m.touch();
+  m.tap(8, 15);
+  assert.equal(m.state().cursor, 0);
+  m.tap(8, 15, 9);
+  assert.equal(m.state().cursor, 2);
+  m.exit();
+});
+
+test("a held tile loses its pressed class immediately on blur, expiry, UI lock or navigation", async () => {
+  for (const reason of ["blur", "stale", "lock", "navigate"]) {
+    const m = menu();
+    const button = m.tiles.buttons()[1];
+    m.touch(8);
+    m.tick(30);
+    assert.ok(button.classes.has("is-touching"));
+    if (reason === "blur") m.window.dispatchEvent(new Event("blur"));
+    if (reason === "stale") m.tick(271);
+    if (reason === "navigate") m.key(5);
+    if (reason === "lock") {
+      m.snap.uiLocked = true;
+      m.receive("state");
+      await Promise.resolve();
+    }
+    assert.ok(!button.classes.has("is-touching"), reason);
+    m.touch();
+    assert.equal(m.state().cursor, 0);
+    assert.equal(m.state().stateName, reason === "navigate" ? "overview" : "menu");
+    m.exit();
+  }
+});
+
+test("keys-only PRIME ignores even injected touch frames and updates badges on backend change", async () => {
+  const m = menu("prime-keys-only");
+  const badge = () => m.tiles.buttons()[0].querySelectorAll(".cab-tile-badge")[0].textContent;
+  assert.equal(badge(), "▶ 已选 · 4 进入");
+  m.tap(8);
+  assert.equal(m.state().cursor, 0);
+  m.key(3);
+  m.key(4);
+  assert.equal(m.state().stateName, "calibration");
+  assert.equal(badge(), "▶ 已选 · 4 进入");
+  m.touch(9);
+  m.snap.backend = "prime-combo";
+  m.receive("capabilities");
+  await Promise.resolve();
+  assert.equal(badge(), "▶ 已选 · 再拍进入");
+  m.tick(60);
+  m.touch();
+  assert.equal(m.state().cursor, 0);
+  m.tap(9);
+  assert.equal(m.state().cursor, 1);
+  m.exit();
+});
 
 test("desktop transition aborts listeners, cancels the latest frame and disposes exactly once", async () => {
   const m = mount();

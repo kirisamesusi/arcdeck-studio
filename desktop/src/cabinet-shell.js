@@ -62,6 +62,8 @@
     let frameId, refreshed = 0, paintedView, acceptedDirty;
     const input = Input.createCabinetInput({
       now: () => performance.now(), state: saved ? "overview" : "align", onAction: dispatch,
+      resolveTile: (zones) => views.resolveTileFromZones(zones, root.ArcDeckTopology?.regions),
+      onTouchingTile: (index) => views.setTouchingTile(index),
     });
     const state = () => input.snapshot().state;
     const views = root.ArcDeckCabinetViews.createCabinetDOM({ onUiAction });
@@ -72,8 +74,10 @@
     const blur = () => {
       if (state() !== "advanced") document.activeElement?.blur();
     };
+    const tileTouchEnabled = () => snap.connected && snap.backend !== "prime-keys-only";
     function snapshot() {
       snap = bridge.getSnapshot(overlay || owned);
+      input.setTileTouchEnabled(tileTouchEnabled());
       input.setZoneExclusions(snap.faultZones, snap.disabledZones);
       input.setUiLock((locked && !overlay) || snap.uiLocked);
     }
@@ -652,6 +656,17 @@
           return go("menu", PAGES.indexOf(page));
         case "advanced.enter": return go("advanced");
         case "menu.close": return go("overview");
+        case "tile.tap": {
+          if (name !== "menu" && name !== "calibration") return;
+          // A dialog, device change or ITO fault can precede the next scheduled refresh.
+          const { epoch, backend } = snap;
+          snapshot();
+          if (snap.uiLocked || !tileTouchEnabled() || snap.epoch !== epoch || snap.backend !== backend ||
+              data.zones.some((z) => snap.faultZones.includes(z) || snap.disabledZones.includes(z))) return;
+          if (data.index === cursor) return dispatch(name === "menu" ? "menu.open" : "calibration.open");
+          cursor = data.index;
+          return render(false);
+        }
         case "menu.pick": case "menu.open": return navigate(PAGES[data.index ?? cursor]);
         case "page.prev": case "page.next":
           return navigate(PAGES[wrap(PAGES.indexOf(page) + (action === "page.next" ? 1 : -1), PAGES.length)]);

@@ -54,6 +54,150 @@ function replay(state = "overview", options = {}) {
   };
 }
 
+function replayTiles(state = "menu", result = 2) {
+  const votes = [], pressed = [];
+  const r = replay(state, {
+    resolveTile(zones) { votes.push(zones); return result; },
+    onTouchingTile(index) { pressed.push(index); },
+  });
+  return { ...r, votes, pressed };
+}
+
+test("tile voting collects staggered contacts for 30 ms, locks once and commits on full release", () => {
+  const r = replayTiles();
+  r.frame([], [8]);
+  r.until(12);
+  r.frame([], [8, 9]);
+  r.until(29);
+  r.frame([], [9, 27]);
+  assert.deepEqual(r.votes, []);
+  r.until(30);
+  assert.deepEqual(r.votes, [[8, 9, 27]]);
+  assert.deepEqual(r.pressed, [2]);
+  r.frame([], [27]);
+  r.until(11000);
+  r.frame([], [11]);
+  assert.deepEqual(r.actions(), []);
+  assert.equal(r.votes.length, 1);
+  r.frame([]);
+  assert.deepEqual(r.pressed, [2, -1]);
+  assert.deepEqual(r.actions(), ["tile.tap"]);
+  assert.equal(r.events[0].payload.index, 2);
+  r.frame([], [9]);
+  r.until(11029);
+  r.frame([]);
+  assert.equal(r.votes.length, 1, "discard noise shorter than the window");
+});
+
+test("a miss stays locked through partial release and split PRIME key reports", () => {
+  const r = replayTiles("calibration", -1);
+  r.frame([], [8, 14]);
+  r.until(30);
+  r.input.ingestTelemetry({ keys: 0 }, 35);
+  r.input.ingestTelemetry({ touch: flags([8]) }, 40);
+  r.input.tick(100);
+  r.input.ingestTelemetry({ touch: flags([]) }, 110);
+  assert.deepEqual(r.votes, [[8, 14]]);
+  assert.deepEqual(r.actions(), []);
+  assert.ok(r.pressed.every((i) => i === -1));
+});
+
+test("only the two tile pages vote, and contacts from the previous page stay blocked individually", () => {
+  for (const state of Object.keys(States.STATES)) {
+    if (state === "menu" || state === "calibration") continue;
+    const r = replayTiles(state);
+    r.frame([], [8]);
+    r.until(60);
+    r.frame([]);
+    assert.deepEqual(r.votes, [], state);
+  }
+  const r = replayTiles("overview");
+  r.frame([], [8]);
+  r.input.setState("menu");
+  r.until(80);
+  assert.deepEqual(r.votes, []);
+  r.frame([], [8, 9]);
+  r.until(110);
+  assert.deepEqual(r.votes, [[9]]);
+  r.input.setState("calibration");
+  assert.deepEqual(r.pressed, [2, -1]);
+  r.until(180);
+  r.frame([]);
+  assert.deepEqual(r.actions(), []);
+  r.frame([], [8]);
+  r.until(210);
+  r.frame([]);
+  assert.deepEqual(r.votes, [[9], [8]]);
+  assert.deepEqual(r.actions(), ["tile.tap"]);
+});
+
+test("fault, disabled and sticky channels cannot vote, confirm or keep a good tap down", () => {
+  const r = replayTiles("overview");
+  r.frame([], [7]);
+  r.until(10000);
+  assert.deepEqual(r.snapshot().stickyZones, [7]);
+  r.input.setState("menu");
+  r.input.setZoneExclusions([8], [9]);
+  r.frame([], [7, 8, 9, 10]);
+  r.until(10030);
+  r.frame([], [7, 8, 9]);
+  assert.deepEqual(r.votes, [[10]]);
+  assert.equal(r.actions().at(-1), "tile.tap");
+  r.input.setZoneExclusions();
+  r.until(10100);
+  assert.equal(r.votes.length, 1);
+  r.frame([]);
+  r.frame([], [8]);
+  r.until(10130);
+  r.input.setZoneExclusions([8]);
+  assert.equal(r.pressed.at(-1), -1);
+  r.frame([]);
+  assert.equal(r.actions().filter((a) => a === "tile.tap").length, 1);
+});
+
+test("blur, UI lock, overlay, disconnect and backend changes cancel tile presses until release", () => {
+  for (const interrupt of [
+    (i, on) => i.setForeground(!on),
+    (i, on) => i.setUiLock(on),
+    (i, on) => i.setDialogView(on ? States.resolve("dirty-confirm") : null),
+    (i, on) => { if (on) i.resetConnection(); },
+    (i, on) => i.setTileTouchEnabled(!on),
+  ]) {
+    const r = replayTiles();
+    r.frame([], [9]);
+    r.until(30);
+    interrupt(r.input, true);
+    assert.deepEqual(r.pressed, [2, -1]);
+    r.until(100);
+    interrupt(r.input, false);
+    r.until(160);
+    r.frame([]);
+    assert.deepEqual(r.actions(), []);
+    assert.equal(r.votes.length, 1);
+    r.frame([], [9]);
+    r.until(190);
+    r.frame([]);
+    assert.deepEqual(r.actions(), ["tile.tap"]);
+  }
+});
+
+test("touch expiry clears feedback before a late tick or reconnect can synthesize a tap", () => {
+  for (const reconnect of [false, true]) {
+    const r = replayTiles();
+    r.frame([], [9]);
+    r.skipTo(30);
+    r.input.ingestTelemetry({ keys: 0 }, 300);
+    assert.deepEqual(r.pressed, [2]);
+    if (reconnect) r.input.ingestTelemetry({ touch: flags([9]) }, 301);
+    else r.skipTo(301);
+    assert.deepEqual(r.pressed, [2, -1]);
+    r.input.ingestTelemetry({ touch: flags([9]) }, 360);
+    r.input.ingestTelemetry({ touch: flags([]) }, 400);
+    assert.equal(r.votes.length, 1);
+    assert.deepEqual(r.actions(), []);
+  }
+});
+
 test("cabinet modules also load as browser globals without DOM or require", () => {
   const context = vm.createContext({ window: {} });
   for (const name of ["cabinet-states", "cabinet-input"])
