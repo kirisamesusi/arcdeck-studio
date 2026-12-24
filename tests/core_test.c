@@ -369,10 +369,10 @@ static void test_ito_hold_and_gaps(void) {
   touch_poll(&t, start + 15035);
   assert(t.active[2] && t.below[2] == 1 && !t.gap_8ms_count);
   touch_poll(&t, start + 15036);
-  assert(t.active[2] && !t.below[2] && t.gap_8ms_count == 1);
+  assert(t.active[2] && t.below[2] == 1 && t.gap_broken && t.gap_8ms_count == 1);
   next_frame(&t, &c, start + 15037);
-  assert(t.active[2] && t.below[2] == 1);
-  t.raw[2] = 11300;
+  assert(!t.active[2] && !t.below[2]);
+  t.raw[2] = 12500;
   next_frame(&t, &c, start + 15038);
   assert(t.active[2] && !t.below[2]);
   touch_poll(&t, start + 15138);
@@ -803,7 +803,7 @@ static void test_ito_panel_rebuild(void) {
     assert(touch_calibration_request(&t, now, false, wrong, 2, old) == 2);
     assert(touch_calibration_request(&t, now, false, wrong, 3, old) == 2);
     assert(touch_calibration_request(&t, now, true, rebuild, 2, old) == 3);
-    assert(touch_calibration_request(&t, now + 15, false, rebuild, 2, old) == 4);
+    assert(touch_calibration_request(&t, now + 17, false, rebuild, 2, old) == 4);
     assert(!t.calibrating && t.active[18]);
     t.base_sources &= ~(UINT64_C(1) << 11);
     t.base_q8[11] = 0;
@@ -969,18 +969,23 @@ static void test_ito_slow_gaps_and_window(void) {
   touch_window_sample(&w, &t, &c, now + 12);
   polled_frame(&t, &c, now += 12);
   assert(t.active[0] && t.below[0] == 1);
-  touch_poll(&t, now + 14);
-  touch_window_encode(&w, out, 2, now + 14);
+  touch_poll(&t, now + 16);
+  touch_window_encode(&w, out, 2, now + 16);
   assert(t.below[0] == 1 && out[6] && w.history.count == 3);
-  touch_poll(&t, now + 15);
-  touch_window_encode(&w, out, 3, now + 34);
-  assert(!out[6] && !w.history.count && t.active[0] && !t.below[0]);
+  touch_poll(&t, now + 17);
+  touch_window_encode(&w, out, 3, now + 38);
+  assert(!out[6] && !w.history.count && t.gap_broken);
+  assert(t.active[0] && t.below[0] == 1 && t.slow_intervals == 4);
   next_frame(&t, &c, now += 24);
-  assert(t.active[0] && t.below[0] == 1);
-  next_frame(&t, &c, now += 3);
-  assert(!t.active[0]);
+  assert(!t.active[0] && !t.below[0] && t.slow_intervals == 4);
+  polled_frame(&t, &c, now += 12);
+  assert(!t.active[0] && t.slow_intervals == 4);
+  polled_frame(&t, &c, now += 38);
+  assert(t.slow_intervals == 4);
+  polled_frame(&t, &c, now += 39);
+  assert(!t.slow_intervals);
 
-  // Return to 300 Hz: a single 9 ms stall clears the release streak again.
+  // Back at 300 Hz, a 9 ms stall breaks the window but preserves release progress.
   for (unsigned i = 0; i < 5; i++)
     polled_frame(&t, &c, now += 12);
   t.raw[0] += 5000;
@@ -989,7 +994,7 @@ static void test_ito_slow_gaps_and_window(void) {
   polled_frame(&t, &c, now += 3);
   assert(t.active[0] && t.below[0] == 1);
   touch_poll(&t, now + 9);
-  assert(t.active[0] && !t.below[0]);
+  assert(t.gap_broken && t.active[0] && t.below[0] == 1);
 
   t.raw[0] += 5000;
   for (unsigned i = 0; i < 5; i++)
@@ -999,6 +1004,130 @@ static void test_ito_slow_gaps_and_window(void) {
   touch_poll(&t, now + 101);
   assert(!t.active[0] && t.stream_lost && t.gap_100ms_count == 1);
   assert(touch_has_base(&t));
+}
+
+static void test_ito_runtime_cadence(void) {
+  Config c;
+  weak_config(&c);
+  Touch t = {0};
+  const TouchSettings settings = {.mode = TOUCH_ITO};
+  assert(touch_configure(&t, &c, &settings, 0));
+  fill_raw(&t);
+  uint32_t now = finish_cal(&t, &c, 0, 3);
+  assert(t.cal_succeeded && (t.weak_boost_mask & E7_BIT));
+  t.raw[0] += c.threshold[0] + 1;
+  t.raw[1] -= c.threshold[1] / 2;
+  for (unsigned i = 0; i < 50; ++i)
+    polled_frame(&t, &c, now += 15);
+  assert(t.active[0] && t.slow_intervals == 4 && !t.gap_broken);
+  // Negative idle step > T/4 still tracks downward at the capped 16 Q8/frame
+  // rate (prevents permanent high-baseline lock while moving only ~3 RAW in 750 ms).
+  assert(!t.active[1] && t.base_q8[1] == RAW_BASE * Q8 - 50 * 16);
+  t.raw[CH9] += 50;
+  t.raw[0] = RAW_BASE + c.threshold[0] / 2;
+  polled_frame(&t, &c, now += 15);
+  assert(t.base_q8[CH9] == RAW_BASE * Q8 + 50 * Q8 * 15 / 3000);
+  assert(t.active[0] && t.below[0] == 1);
+  polled_frame(&t, &c, now += 15);
+  assert(!t.active[0] && !t.below[0]);
+}
+
+static void test_ito_invalid_samples(void) {
+  Config c;
+  weak_config(&c);
+  Touch t = {0};
+  const TouchSettings settings = {.mode = TOUCH_ITO};
+  assert(touch_configure(&t, &c, &settings, 0));
+  fill_raw(&t);
+  uint32_t now = finish_cal(&t, &c, 0, 3);
+  t.raw[0] += c.threshold[0] + 1;
+  t.raw[CH9] += c.threshold[E7] + 1;
+  next_frame(&t, &c, ++now);
+  assert(t.active[0] && t.active[E7]);
+
+  // Ordinary zone: half, invalid, half. Mapped weak zone: invalid, half, invalid, invalid.
+  t.raw[0] = RAW_BASE + c.threshold[0] / 2;
+  t.raw[CH9] = UINT16_MAX;
+  next_frame(&t, &c, ++now);
+  assert(t.active[0] && t.below[0] == 1);
+  assert(t.active[E7] && !t.below[E7] && t.bad_mask == E7_BIT);
+  t.raw[0] = 0;
+  t.raw[CH9] = RAW_BASE + c.threshold[E7] / 2;
+  next_frame(&t, &c, ++now);
+  assert(t.active[0] && t.below[0] == 1 && t.bad_mask == 1);
+  assert(t.active[E7] && t.below[E7] == 1);
+  t.raw[0] = RAW_BASE + c.threshold[0] / 2;
+  t.raw[CH9] = 0;
+  next_frame(&t, &c, ++now);
+  assert(!t.active[0] && !t.below[0]);
+  assert(t.active[E7] && t.below[E7] == 1 && t.bad_mask == E7_BIT);
+  t.raw[CH9] = UINT16_MAX;
+  polled_frame(&t, &c, now += 12);
+  assert(!t.active[E7] && !t.below[E7] && !t.bad_mask);
+  assert(t.base_q8[CH9] == RAW_BASE * Q8);
+
+  // Disabled, isolated and unbased zones never get a grace frame.
+  t.raw[0] = t.raw[1] = t.raw[2] = RAW_BASE + 5000;
+  next_frame(&t, &c, ++now);
+  assert(t.active[0] && t.active[1] && t.active[2]);
+  c.threshold[0] = UINT16_MAX;
+  t.isolated_phys_mask |= UINT64_C(1) << 1;
+  t.base_sources &= ~(UINT64_C(1) << 2);
+  t.raw[0] = t.raw[1] = t.raw[2] = 0;
+  next_frame(&t, &c, ++now);
+  assert(touch_idle(&t) && !t.bad_mask && !t.near_on);
+}
+
+static void test_ito_fault_holdover(void) {
+  Config c;
+  config_defaults(&c);
+  Touch t = {0};
+  const TouchSettings settings = {.mode = TOUCH_ITO};
+  assert(touch_configure(&t, &c, &settings, 0));
+  fill_raw(&t);
+  uint32_t now = finish_cal(&t, &c, 0, 3);
+  t.raw[0] += 5000;
+  next_frame(&t, &c, ++now);
+  t.raw[0] = RAW_BASE;
+  next_frame(&t, &c, ++now);
+  t.raw[0] = 0;
+  next_frame(&t, &c, ++now);
+  t.near_on = E7_BIT;
+  t.correlation[E7] = (TouchCorrelation){.agreement = 4, .seen = true};
+  t.recovery_history.count = 3;
+  // Within 38 ms holdover: preserves Hold, agreement, and marks fault_pending.
+  assert(touch_fault_error(&t, now + 12));
+  assert(t.fault_pending && t.active[0] && t.below[0] == 1 && t.bad_mask == 1);
+  assert(t.base_q8[0] == RAW_BASE * Q8 && t.stream_seen && !t.stream_lost);
+  assert(t.stream_ms == now && !t.near_on && !t.recovery_history.count);
+  assert(t.correlation[E7].agreement == 4 && !t.correlation[E7].seen);
+  // Consecutive bad frame at 38 ms still holds over without extending deadline.
+  assert(touch_fault_error(&t, now + 38));
+  assert(t.fault_pending && t.active[0] && !touch_fault_expire(&t, now + 38));
+  // At 39 ms (> TOUCH_FAULT_HOLDOVER_MS): expires and releases Hold.
+  assert(touch_fault_expire(&t, now + 39));
+  assert(!t.fault_pending && !t.active[0] && !t.below[0] && !t.bad_mask);
+  // Re-press, verify silent gap > 38 ms clears stale below streak (no false release).
+  t.raw[0] = RAW_BASE + 5000;
+  next_frame(&t, &c, now += 50);
+  t.raw[0] = RAW_BASE;
+  next_frame(&t, &c, ++now);
+  assert(t.active[0] && t.below[0] == 1);
+  touch_poll(&t, now + 39);
+  assert(t.active[0] && t.below[0] == 0 && !t.bad_mask);
+  touch_poll(&t, now + 100);
+  assert(t.gap_broken && t.active[0] && !t.below[0] && !t.bad_mask);
+  t.near_on = E7_BIT;
+  t.correlation[E7].seen = true;
+  touch_poll(&t, now += 101);
+  assert(t.stream_lost && touch_idle(&t) && !t.below[0] && !t.bad_mask);
+  assert(!t.near_on && !t.correlation[E7].seen);
+  t.raw[0] = RAW_BASE + 5000;
+  next_frame(&t, &c, ++now);
+  assert(t.active[0] && !t.below[0]);
+  t.raw[0] = RAW_BASE;
+  next_frame(&t, &c, ++now);
+  assert(t.active[0] && t.below[0] == 1);
 }
 
 static int packets;
@@ -1287,6 +1416,9 @@ int main(int argc, char **argv) {
   test_ito_panel_rebuild();
   test_ito_slow_calibration();
   test_ito_slow_gaps_and_window();
+  test_ito_runtime_cadence();
+  test_ito_invalid_samples();
+  test_ito_fault_holdover();
   puts("WEAK PASS: E7, lamp settling, soft faults, Flash, CMRR, hysteresis, recovery and cmd30/32");
   puts("CORE PASS: CRC, config validation, framed commands, both PSoC formats, "
        "resync, timeout, Classic, Enhanced valley lock and idle drift, ITO "

@@ -1,7 +1,7 @@
 {
   "name": "arcdeck-studio",
   "productName": "ArcDeck Studio",
-  "version": "0.1.0-alpha.22",
+  "version": "0.1.0-alpha.23",
   "private": true,
   "description": "ArcDeck Studio controller setup and diagnostics",
   "main": "src/main.cjs",

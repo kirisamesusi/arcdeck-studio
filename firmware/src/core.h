@@ -21,6 +21,7 @@
 #define INPUT_DELAY_SLOTS 1024u
 #define PSOC_IDLE_US 100
 enum { TOUCH_CLASSIC, TOUCH_ENHANCED, TOUCH_ITO };
+enum { TOUCH_FAULT_HOLDOVER_MS = 38 };
 enum {
   TOUCH_FAULT_OK, TOUCH_FAULT_TIMEOUT, TOUCH_FAULT_BAD_VALUE,
   TOUCH_FAULT_RANGE, TOUCH_FAULT_DRIFT
@@ -106,6 +107,7 @@ typedef struct {
   uint16_t valley[16];
   int32_t base_q8[CHANNELS], confirmed_base[CHANNELS];
   uint8_t below[CHANNELS]; // Logical zone order.
+  uint64_t bad_mask; // Held logical zones with one invalid sample.
   uint64_t weak_mask, weak_boost_mask, boost_override, boost_on, near_on; // Logical.
   uint64_t noisy_phys_mask;
   uint16_t noise_floor;
@@ -120,6 +122,7 @@ typedef struct {
   bool have_base, calibrating, cal_retry, cal_succeeded, have_confirmed;
   bool cal_blocked, cal_rebuild, cal_interrupted;
   bool stream_seen, stream_lost, gap_8ms_seen, gap_100ms_seen, gap_broken;
+  bool fault_pending;
   uint8_t slow_intervals;
   uint64_t cal_fault_mask;
   uint8_t cal_fault_code[CHANNELS];
@@ -177,6 +180,9 @@ uint8_t touch_calibration_request(Touch *t, uint32_t now_ms, bool busy,
                                   const uint8_t *request, size_t len, uint8_t *out);
 void touch_interrupt_rebuild(Touch *t);
 void touch_poll(Touch *t, uint32_t now_ms);
+void touch_fault_holdover(Touch *t);
+bool touch_fault_error(Touch *t, uint32_t now_ms);
+bool touch_fault_expire(Touch *t, uint32_t now_ms);
 void touch_stream_reset(Touch *t, uint32_t now_ms);
 bool touch_has_base(const Touch *t);
 uint16_t touch_baseline_raw(const Touch *t, unsigned source);

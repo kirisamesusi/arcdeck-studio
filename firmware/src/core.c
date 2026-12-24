@@ -6,6 +6,7 @@ enum {
   TOUCH_Q8 = 256,
   FAST_GAP_MS = 8,
   SLOW_GAP_MS = 14, // 12 ms PSoC + jitter, well below a missed 12 ms frame.
+  RUNTIME_SLOW_GAP_MS = 16,
   SLOW_LOCK_INTERVALS = 4,
   CAL_WARMUP_MS = 1000,
   CAL_ESTIMATE_MS = 2000,
@@ -166,12 +167,43 @@ void touch_record_encode(const TouchSettings *s, uint8_t out[TOUCH_RECORD_SIZE])
       wr32(out + 8 + 4 * p, s->ref_base[p]);
   wr32(out + TOUCH_RECORD_SIZE - 4, crc32(out, TOUCH_RECORD_SIZE - 4));
 }
+static void reset_idle_streaks(Touch *t) {
+  t->near_on = 0;
+  for (unsigned i = 0; i < CHANNELS; i++)
+    t->correlation[i].seen = false;
+}
 static void reset_streaks(Touch *t) {
   t->near_on = 0;
-  memset(t->below, 0, sizeof t->below);
   memset(t->correlation, 0, sizeof t->correlation);
+  memset(t->below, 0, sizeof t->below);
+  t->bad_mask = 0;
+}
+void touch_fault_holdover(Touch *t) {
+  reset_idle_streaks(t);
+  t->recovery_history.count = 0;
+}
+bool touch_fault_expire(Touch *t, uint32_t now_ms) {
+  if (!t->fault_pending ||
+      (int32_t)(now_ms - t->stream_ms) <= TOUCH_FAULT_HOLDOVER_MS)
+    return false;
+  touch_stream_reset(t, now_ms);
+  return true;
+}
+bool touch_fault_error(Touch *t, uint32_t now_ms) {
+  if (touch_fault_expire(t, now_ms))
+    return false;
+  if (!t->calibrating && !t->cal_blocked && t->mode == TOUCH_ITO &&
+      t->stream_seen && !t->stream_lost &&
+      (int32_t)(now_ms - t->stream_ms) <= TOUCH_FAULT_HOLDOVER_MS) {
+    t->fault_pending = true;
+    touch_fault_holdover(t);
+    return true;
+  }
+  touch_stream_reset(t, now_ms);
+  return false;
 }
 void touch_release(Touch *t) {
+  t->fault_pending = false;
   reset_streaks(t);
   memset(t->follow_remainder, 0, sizeof t->follow_remainder);
   memset(t->active, 0, 34);
@@ -397,14 +429,22 @@ bool touch_reference_for_save(const Touch *t, const Config *c,
 // A single long interval on a 300 Hz board is still a discontinuity.
 static uint8_t next_slow_intervals(const Touch *t, uint32_t now) {
   uint32_t gap = now - t->stream_ms;
-  if ((!t->calibrating && t->mode == TOUCH_CLASSIC) || !t->stream_seen ||
-      gap <= FAST_GAP_MS || gap > SLOW_GAP_MS)
+  if (!t->stream_seen || gap <= FAST_GAP_MS)
     return 0;
+  if (!t->calibrating && t->mode == TOUCH_ITO) {
+    if (gap > RUNTIME_SLOW_GAP_MS)
+      return gap <= TOUCH_FAULT_HOLDOVER_MS ? t->slow_intervals : 0;
+  } else if ((!t->calibrating && t->mode == TOUCH_CLASSIC) || gap > SLOW_GAP_MS) {
+    return 0;
+  }
   return t->slow_intervals < SLOW_LOCK_INTERVALS ? t->slow_intervals + 1
                                                  : SLOW_LOCK_INTERVALS;
 }
-static uint32_t gap_limit(bool slow) {
-  return slow ? SLOW_GAP_MS : FAST_GAP_MS;
+static uint32_t gap_limit(const Touch *t, bool slow) {
+  if (!slow)
+    return FAST_GAP_MS;
+  return !t || (!t->calibrating && t->mode == TOUCH_ITO) ? RUNTIME_SLOW_GAP_MS
+                                                         : SLOW_GAP_MS;
 }
 bool touch_idle(const Touch *t) {
   for (unsigned i = 0; i < CHANNELS; i++)
@@ -423,7 +463,7 @@ uint8_t touch_calibration_request(Touch *t, uint32_t now, bool busy,
     return 3;
   if (rebuild && (t->disabled_mask == ALL_ZONES || !t->stream_seen ||
                   t->stream_lost || t->gap_broken ||
-                  now - t->stream_ms > gap_limit(t->slow_intervals == SLOW_LOCK_INTERVALS)))
+                  now - t->stream_ms > gap_limit(t, t->slow_intervals == SLOW_LOCK_INTERVALS)))
     return 4;
   if (len)
     touch_encode_base(t, out);
@@ -453,20 +493,27 @@ void touch_poll(Touch *t, uint32_t now) {
       t->gap_8ms_seen = true;
       t->gap_8ms_count++;
     }
-    if (gap > gap_limit(slow) && !t->gap_broken) {
+    if (gap > gap_limit(t, slow) && !t->gap_broken) {
       t->gap_broken = true;
       if (t->calibrating)
         restart_window(t, now);
       t->recovery_history.count = 0;
       t->cal_n = 0;
-      reset_streaks(t);
+      if (!t->calibrating && t->mode == TOUCH_ITO)
+        reset_idle_streaks(t);
+      else
+        reset_streaks(t);
+    }
+    if (gap > TOUCH_FAULT_HOLDOVER_MS) {
+      memset(t->below, 0, sizeof t->below);
+      t->bad_mask = 0;
     }
     if (gap > 100 && !t->gap_100ms_seen) {
       t->gap_100ms_seen = true;
       t->gap_100ms_count++;
       t->stream_lost = true;
       memset(t->active, 0, sizeof t->active);
-
+      reset_streaks(t);
     }
   }
   // Bound work per main-loop pass so USB, UART and key scanning stay live.
@@ -848,6 +895,8 @@ static void boosted_touch(Touch *t, unsigned i, int32_t raw_d, int32_t d, int32_
     }
   } else if (raw_d > on || d > on || (5 * d > 4 * on && (t->near_on & bit))) {
     t->active[i] = 1;
+    t->below[i] = 0;
+    t->bad_mask &= ~bit;
   } else if (5 * d > 4 * on) {
     t->near_on |= bit;
     return;
@@ -864,13 +913,25 @@ static void ito_touch(Touch *t, const Config *c, uint32_t dt) {
   common_mode(t, c, correction);
   for (unsigned i = 0; i < CHANNELS; i++) {
     unsigned p = c->map[i];
+    uint64_t bit = zone_bit(i);
     if (zone_disabled(t, c, i) || (t->isolated_phys_mask & zone_bit(p)) ||
-        !(t->base_sources & zone_bit(p)) ||
-        !raw_valid(t->raw[p])) {
+        !(t->base_sources & zone_bit(p))) {
       t->active[i] = t->below[i] = 0;
-      t->near_on &= ~zone_bit(i);
+      t->near_on &= ~bit;
+      t->bad_mask &= ~bit;
       continue;
     }
+    if (!raw_valid(t->raw[p])) {
+      t->near_on &= ~bit;
+      if (t->active[i] && !(t->bad_mask & bit)) {
+        t->bad_mask |= bit;
+        continue;
+      }
+      t->active[i] = t->below[i] = 0;
+      t->bad_mask &= ~bit;
+      continue;
+    }
+    t->bad_mask &= ~bit;
     int32_t d = (int32_t)t->raw[p] * TOUCH_Q8 - t->base_q8[p];
     int32_t on = (int32_t)c->threshold[i] * TOUCH_Q8;
     if (t->weak_boost_mask & zone_bit(i)) {
@@ -892,6 +953,8 @@ static void ito_touch(Touch *t, const Config *c, uint32_t dt) {
     }
     if (d > on) {
       t->active[i] = 1;
+      t->below[i] = 0;
+      t->bad_mask &= ~bit;
       continue;
     }
     if (d > on / 4) continue;
@@ -1019,7 +1082,7 @@ void touch_window_break(TouchWindow *w) {
 void touch_window_sample(TouchWindow *w, const Touch *t, const Config *c,
                          uint32_t now) {
   // main.c samples the window before touch_tick commits this frame.
-  if (w->seen && now - w->last_ms > gap_limit(w->slow_cadence))
+  if (w->seen && now - w->last_ms > gap_limit(NULL, w->slow_cadence))
     touch_window_break(w);
   w->slow_cadence = next_slow_intervals(t, now) == SLOW_LOCK_INTERVALS;
   w->seen = true;
@@ -1066,7 +1129,7 @@ void touch_window_sample(TouchWindow *w, const Touch *t, const Config *c,
 }
 void touch_window_encode(TouchWindow *w, uint8_t out[TOUCH_WINDOW_SIZE],
                          uint32_t seq, uint32_t now) {
-  if (w->seen && now - w->last_ms > gap_limit(w->slow_cadence))
+  if (w->seen && now - w->last_ms > gap_limit(NULL, w->slow_cadence))
     touch_window_break(w);
   bool valid = w->samples && !w->broken && w->sources;
   wr32(out, seq);
@@ -1264,7 +1327,9 @@ static void classic_tick(Touch *t, const Config *c, uint32_t now, uint32_t dt) {
 void touch_tick(Touch *t, const Config *c, uint32_t now) {
   t->config = c;
   uint32_t dt = now - t->stream_ms;
-  if (!t->stream_seen || dt > SLOW_GAP_MS) dt = 0;
+  uint32_t limit = !t->calibrating && t->mode == TOUCH_ITO
+                       ? RUNTIME_SLOW_GAP_MS : SLOW_GAP_MS;
+  if (!t->stream_seen || dt > limit) dt = 0;
   bool collecting = t->calibrating;
   touch_poll(t, now);
   if (t->stream_frames != t->frames) {

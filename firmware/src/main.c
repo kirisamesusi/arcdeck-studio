@@ -467,6 +467,7 @@ static uint16_t button_levels(void) {
 }
 #if !ARCDECK_PRIME_KEYS
 static void touch_path_invalidate(void) {
+  touch.fault_pending = false; // Stream resets, configuration changes and calibration.
   touch_delay_reset(&touch_a_delay);
   if (live == STREAM_EXTENDED) {
     touch_window_break(&touch_window);
@@ -476,6 +477,20 @@ static void touch_path_invalidate(void) {
 static void reset_psoc_stream(uint32_t now) {
   touch_stream_reset(&touch, now);
   touch_path_invalidate();
+}
+static bool expire_psoc_fault(uint32_t at_ms) {
+  if (!touch_fault_expire(&touch, at_ms))
+    return false;
+  touch_path_invalidate();
+  return true;
+}
+static void handle_psoc_error(uint32_t at_ms) {
+  if (touch_fault_error(&touch, at_ms)) {
+    if (live == STREAM_EXTENDED)
+      touch_window_break(&touch_window);
+  } else {
+    touch_path_invalidate();
+  }
 }
 static uint8_t delayed_touch_a(void) {
   return touch_delay_output(&touch_a_delay, &touch, touch_delay_ms);
@@ -1712,7 +1727,7 @@ int main(void) {
       psoc = (PsocParser){.discard = true, .last_us = time_us_32()};
       dropped = uart_dropped;
       errors = uart_errors;
-      reset_psoc_stream(now);
+      handle_psoc_error(now);
     }
     while (tail != head) {
       uint16_t pos = tail;
@@ -1723,12 +1738,15 @@ int main(void) {
         uint64_t sample_us = time_us_64();
         uint32_t age_us = (uint32_t)sample_us - ring[pos].us;
         frame_ms = (uint32_t)((sample_us - age_us) / 1000u);
+        // Reset before psoc_feed counts the first recovered frame.
+        expire_psoc_fault(frame_ms);
         if (live == STREAM_EXTENDED)
           stream_tick(frame_ms);
       }
       uint32_t previous_errors = touch.errors;
       if (psoc_feed(&psoc, &touch, ring[pos].byte, ring[pos].us,
                     config.psoc_format)) {
+        touch.fault_pending = false;
         if (live == STREAM_EXTENDED)
           touch_window_sample(&touch_window, &touch, &config, frame_ms);
         if (rebuilding() && rebuild_busy(now))
@@ -1740,11 +1758,12 @@ int main(void) {
         if (gaps != touch.gap_100ms_count || (collecting && !touch.calibrating))
           touch_delay_reset(&touch_a_delay);
       } else if (previous_errors != touch.errors) {
-        reset_psoc_stream(frame_ms);
+        handle_psoc_error(frame_ms);
       }
       tail = (pos + 1) & 511;
     }
     now = to_ms_since_boot(get_absolute_time());
+    expire_psoc_fault(now);
     uint32_t gaps = touch.gap_100ms_count;
     touch_poll(&touch, now);
     if (gaps != touch.gap_100ms_count)
