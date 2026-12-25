@@ -431,6 +431,10 @@ function main() {
   const studioLog = splitLog(o.changelog);
   const changelogArr = studioLog.length ? studioLog : ["初始在线更新基线版本"];
   const fwLog = splitLog(o["fw-changelog"]);
+  const perTargetLog = {
+    "curva-zero": splitLog(o["curva-changelog"]),
+    "prime-keys": splitLog(o["prime-changelog"]),
+  };
   const studio = {
     latest: version,
     releases: [
@@ -459,6 +463,7 @@ function main() {
     // Same version with the same bytes as already published (firmware not
     // rebuilt): keep its signed compatibility fields and changelog.
     const prev = oldList.find((r) => validFwEntry(r) && r.version === fw.version && r.sha256 === h.sha256);
+    const targetLog = perTargetLog[target].length ? perTargetLog[target] : fwLog;
     const releases = [
       {
         version: fw.version,
@@ -467,8 +472,8 @@ function main() {
         ...h,
         minStudioVersion: prev ? prev.minStudioVersion : version,
         minProtocol: prev ? prev.minProtocol : 1,
-        changelog: fwLog.length
-          ? fwLog
+        changelog: targetLog.length
+          ? targetLog
           : prev
             ? prev.changelog
             : [

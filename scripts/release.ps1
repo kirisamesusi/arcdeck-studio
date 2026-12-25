@@ -42,6 +42,10 @@ param(
     [string] $FirmwareVersion,
     # 本次更新日志，多条用 ";" 或换行分隔；省略则交互输入
     [string] $Changelog,
+    # 可选：Curva Zero 固件专属更新日志（省略则沿用 $Changelog）
+    [string] $CurvaChangelog,
+    # 可选：Prime Keys 固件专属更新日志（省略则使用独立精简基线文案，不再把 Curva/Studio 日志抄给 Prime）
+    [string] $PrimeChangelog,
     # 只在本地完成构建与签名，不提交/推送、不校验线上
     [switch] $SkipPush,
     # 不重编固件（非交互时使用）
@@ -467,13 +471,18 @@ $changelogItems = @($Changelog -split "\r?\n|;" | ForEach-Object { $_.Trim() } |
 if (!$changelogItems.Count) { Stop-Release '更新日志不能为空' }
 $changelogArg = ($changelogItems | ForEach-Object { $_ -replace '"', '”' }) -join ';'
 
-$fwChangelogArg = $null
+$curvaChangelogArg = $null
+$primeChangelogArg = $null
 if ($buildFw) {
-    $fwAns = $null
-    if (!$Yes -and !$FirmwareVersion) { $fwAns = Read-Host '固件更新日志（多条用 ; 分隔，回车沿用上面的更新日志）' }
-    $fwItems = @(("$fwAns") -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if (!$fwItems.Count) { $fwItems = $changelogItems }
-    $fwChangelogArg = ($fwItems | ForEach-Object { $_ -replace '"', '”' }) -join ';'
+    $cleanJoin = {
+        param([string]$raw, [string[]]$fallback)
+        $items = @(("$raw") -split "\r?\n|;" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if (!$items.Count) { $items = $fallback }
+        return ($items | ForEach-Object { $_ -replace '"', '”' }) -join ';'
+    }
+    $curvaChangelogArg = & $cleanJoin $CurvaChangelog $changelogItems
+    $primeFallback = @("同步 $newFw 公共固件基线与按键/灯光稳定维护")
+    $primeChangelogArg = & $cleanJoin $PrimeChangelog $primeFallback
 }
 
 # 固件工具链
@@ -506,7 +515,8 @@ Write-Info "上位机：$curStudio -> $StudioVersion"
 Write-Info ("固件：  {0}" -f $(if ($buildFw) { "$curFw -> $newFw（重编 curva-zero + prime-keys）" } else { "$curFw（不重编，沿用 release/firmware 中的 UF2）" }))
 Write-Info "seq：   $newSeq"
 Write-Info "日志：  $($changelogItems -join ' / ')"
-if ($fwChangelogArg) { Write-Info "固件日志：$($fwChangelogArg -replace ';', ' / ')" }
+if ($curvaChangelogArg) { Write-Info "Curva 固件日志：$($curvaChangelogArg -replace ';', ' / ')" }
+if ($primeChangelogArg) { Write-Info "Prime 固件日志：$($primeChangelogArg -replace ';', ' / ')" }
 Write-Info "更新仓库：$UpdateRepo"
 if ($TestChannel) { Write-Info "通道：  测试（输出 $TestOut，固件目录 $fwOutDir，--allow-prerelease）" }
 Write-Info ("推送：  {0}" -f $(if ($SkipPush) { '跳过（-SkipPush）' } else { 'arcdeck-studio + arcdeck-update，并校验线上' }))
@@ -670,7 +680,8 @@ Invoke-Step "签名 manifest（seq=$newSeq）" {
     $argv = @((Join-Path $root 'scripts\sign-release.mjs'), '--out', $UpdateRepo, '--seq', "$newSeq",
         '--key', $SigningKey, '--changelog', $changelogArg,
         '--studio-installer', (Join-Path $root "release\ArcDeckStudio-Setup-$StudioVersion.exe"))
-    if ($fwChangelogArg) { $argv += @('--fw-changelog', $fwChangelogArg) }
+    if ($curvaChangelogArg) { $argv += @('--curva-changelog', $curvaChangelogArg) }
+    if ($primeChangelogArg) { $argv += @('--prime-changelog', $primeChangelogArg) }
     if ($TestChannel) { $argv += @('--allow-prerelease', '--fw-dir', $fwOutDir) }
     Invoke-Native 'sign-release.mjs' 'node' $argv $root
     $signedSeq = Get-ManifestSeq $localManifest
